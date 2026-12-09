@@ -118,3 +118,15 @@ def test_logger_spends_a_drive_on_the_survey(tmp_path, monkeypatch):
     meta = json.loads((folder / "meta.json").read_text())
     assert meta["kind"] == "full data survey"
     assert (folder / "survey-catalog.json").exists() and lg.store.pending() == [folder]
+
+
+def test_progress_text_counts_items_asked():
+    state = survey.new_state()
+    state["stage"] = "map"
+    state["sweep_next"] = survey.SWEEP_FIRST + 64
+    m = survey._module(state, 0x7E0, 0x7E8)
+    m["done"]["21"] = True
+    m["next"]["22"] = 0x1000
+    m["items"] = {"21:01": "00"}
+    text = survey.progress_text(state)
+    assert "addresses 64/248" in text and "items asked 4,352/65,792" in text and "1 answered" in text
