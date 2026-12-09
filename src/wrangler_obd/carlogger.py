@@ -686,6 +686,11 @@ class CarLogger:
             return False
         return survey_mod.work_left(survey_mod.load_state(self._survey_state()))
 
+    def _survey_progress(self, text: str) -> None:
+        """Log survey progress and put it in the state the check-ins send to the PC."""
+        log.info("survey: %s", text)
+        self.state = f"full data survey (no normal log this drive): {text}"
+
     def survey(self, elm: Elm327) -> Path | None:
         """Carry the full survey forward for one drive (see ``survey.py``). Sent to the PC like a drive."""
         self._survey_state().parent.mkdir(parents=True, exist_ok=True)
@@ -700,7 +705,7 @@ class CarLogger:
             job = survey_mod.Survey(
                 elm, self._survey_state(), folder,
                 keep_going=lambda: not (self.quit.is_set() or self.power_lost.is_set()),
-                listen_s=float(self.cfg.get("survey_listen_s") or 30), log=lambda s: log.info("survey: %s", s))
+                listen_s=float(self.cfg.get("survey_listen_s") or 30), log=self._survey_progress)
             reason = job.run(lambda ctx: ctx.get("rpm", 0) >= on_rpm)
             if self.power_lost.is_set():
                 reason = "key off (power went off)"

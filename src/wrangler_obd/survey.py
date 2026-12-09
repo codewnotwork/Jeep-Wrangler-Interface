@@ -72,6 +72,27 @@ def _module(state: dict, req: int, resp: int) -> dict:
     })
 
 
+def progress_text(state: dict) -> str:
+    """One line on how far the survey has got, for the Pi's check-ins."""
+    stage = state["stage"]
+    if stage in ("obd", "listen"):
+        return f"stage 1-2 of 4 ({stage})"
+    if stage in ("watch", "done"):
+        return "mapping finished; " + (f"watch passes {state['watch_passes']}" if stage == "watch" else "survey done")
+    total_ids = SWEEP_LAST - SWEEP_FIRST + 1
+    swept = min(state["sweep_next"], SWEEP_LAST + 1) - SWEEP_FIRST
+    asked = total = 0
+    for m in state["modules"].values():
+        for service, last in (("21", LAST_21), ("22", LAST_22)):
+            size = last + 1
+            total += size
+            asked += size if m["done"][service] else min(m["next"][service], size)
+    found = sum(len(m["items"]) for m in state["modules"].values())
+    pct = f" ({100 * asked / total:.0f}%)" if total else ""
+    return (f"mapping: addresses {swept}/{total_ids} checked, {len(state['modules'])} modules, "
+            f"items asked {asked:,}/{total:,}{pct}, {found:,} answered")
+
+
 def work_left(state: dict) -> bool:
     if state["stage"] in ("obd", "listen", "watch"):
         return True
@@ -154,7 +175,7 @@ class Survey:
 
     def note(self, text: str) -> None:
         self.this_drive["did"].append(f"{time.monotonic() - self.t0:.0f}s {text}")
-        self.log(text)
+        self.log(f"{progress_text(self.state)} | last: {text}")
 
     def context(self) -> dict[str, float]:
         """Read the basics (also how the survey notices the engine stopping)."""
