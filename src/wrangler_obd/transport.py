@@ -88,6 +88,14 @@ class SerialTransport:
                     return bytes(buf)
         raise TransportError(f"timed out waiting for adapter prompt (got {bytes(buf)!r})")
 
+    def read_for(self, seconds: float) -> bytes:
+        """Everything the adapter sends for ``seconds`` (used while it monitors the bus)."""
+        buf = bytearray()
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            buf.extend(self._ser.read(self._ser.in_waiting or 1))
+        return bytes(buf)
+
     def close(self) -> None:
         self._ser.close()
 
@@ -121,6 +129,21 @@ class TcpTransport:
             buf.extend(chunk)
             if PROMPT in chunk:
                 return bytes(buf)
+
+    def read_for(self, seconds: float) -> bytes:
+        """Everything the adapter sends for ``seconds`` (used while it monitors the bus)."""
+        buf = bytearray()
+        deadline = time.monotonic() + seconds
+        while (remaining := deadline - time.monotonic()) > 0:
+            self._sock.settimeout(remaining)
+            try:
+                chunk = self._sock.recv(4096)
+            except socket.timeout:
+                break
+            if not chunk:
+                break
+            buf.extend(chunk)
+        return bytes(buf)
 
     def close(self) -> None:
         self._sock.close()

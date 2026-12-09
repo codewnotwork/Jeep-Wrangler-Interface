@@ -43,7 +43,7 @@ from glob import glob
 from pathlib import Path
 from typing import Callable
 
-from . import __version__, economy, report, scan as scan_mod, sync
+from . import __version__, economy, report, scan as scan_mod, survey as survey_mod, sync
 from .elm327 import Elm327, ElmError
 from .monitor import Monitor
 from .transport import SerialTransport, TransportError
@@ -75,7 +75,12 @@ DEFAULTS: dict = {
     #: Spend the next drive hunting for transmission temperature instead of logging it:
     #: repeated scans of the manufacturer data items, cold at the start and warmer later.
     #: Runs once; the file "trans-hunt.done" in data_dir records that it ran (delete it to repeat).
-    "trans_hunt": True,
+    "trans_hunt": False,
+    #: Spend drives on a full survey of every module and data item instead of the
+    #: normal log, until it finishes (several drives). Progress lives in
+    #: data_dir/survey/state.json; delete that folder to start over.
+    "survey": True,
+    "survey_listen_s": 30,
     "trans_hunt_ranges": [["trans", "21", "00", "FF"], ["trans", "22", "0400", "04FF"],
                           ["engine", "21", "00", "FF"]],
 }
@@ -533,7 +538,9 @@ class CarLogger:
         quiet_since = time.monotonic()
         while not self.quit.is_set() and not self.power_lost.is_set():
             if self._engine_running(elm):
-                if self._hunt_wanted():
+                if self._survey_wanted():
+                    self.survey(elm)
+                elif self._hunt_wanted():
                     self.hunt(elm)
                 else:
                     self.record(elm)
@@ -666,6 +673,49 @@ class CarLogger:
             log.info("saved transmission hunt %s (%d passes, %s)", final.name, len(passes), reason)
             return final
         finally:
+            self.idle.set()
+            self.kick.set()
+
+    # -- full data survey ----------------------------------------------------
+
+    def _survey_state(self) -> Path:
+        return Path(self.cfg.get("data_dir") or DEFAULTS["data_dir"]) / "survey" / "state.json"
+
+    def _survey_wanted(self) -> bool:
+        if not self.cfg.get("survey"):
+            return False
+        return survey_mod.work_left(survey_mod.load_state(self._survey_state()))
+
+    def survey(self, elm: Elm327) -> Path | None:
+        """Carry the full survey forward for one drive (see ``survey.py``). Sent to the PC like a drive."""
+        self._survey_state().parent.mkdir(parents=True, exist_ok=True)
+        drive_id, folder = self.store.new()
+        start_epoch, synced, t0 = time.time(), clock_synced(), time.monotonic()
+        self.idle.clear()
+        self.state = "full data survey (no normal log this drive)"
+        self.led.recording(True)
+        log.info("survey drive %s", drive_id)
+        on_rpm = float(self.cfg["engine_on_rpm"])
+        try:
+            job = survey_mod.Survey(
+                elm, self._survey_state(), folder,
+                keep_going=lambda: not (self.quit.is_set() or self.power_lost.is_set()),
+                listen_s=float(self.cfg.get("survey_listen_s") or 30), log=lambda s: log.info("survey: %s", s))
+            reason = job.run(lambda ctx: ctx.get("rpm", 0) >= on_rpm)
+            if self.power_lost.is_set():
+                reason = "key off (power went off)"
+            meta = {
+                "drive_id": drive_id, "start_epoch": start_epoch, "end_epoch": time.time(),
+                "duration_s": round(time.monotonic() - t0, 1), "samples": 0, "end_reason": reason,
+                "kind": "full data survey", "survey_stage": job.state["stage"],
+                "clock_synced_at_start": synced, "error": None, "recovered": False,
+                "logger_version": __version__, "pi": socket.gethostname(),
+            }
+            final = self.store.finish(folder, meta)
+            log.info("saved survey drive %s (%s)", final.name, reason)
+            return final
+        finally:
+            self.led.recording(False)
             self.idle.set()
             self.kick.set()
 
