@@ -197,6 +197,9 @@ def _encode_dtc(code: str) -> list[int]:
     return [a, int(code[3:5], 16)]
 
 
+CR = "\r"
+
+
 class SimulatedTransport:
     """Implements the Transport protocol on top of a SimulatedVehicle."""
 
@@ -210,6 +213,11 @@ class SimulatedTransport:
         self.protocol = "0"
         self._pending = b""
         self.header = 0x7DF
+        self.headers = False
+        #: Frames the simulated modules broadcast to each other, shown by ATMA.
+        self.bus_frames = ["1A0 08 00 12 34 56 78 9A BC", "2C2 00 00 05 7D", "1A0 08 00 12 34 56 78 9A BD"]
+        #: Modules that answer diagnostic requests (request id -> reply id).
+        self.modules = {0x7E0: 0x7E8, 0x7E1: 0x7E9, 0x740: 0x748}
         self._supported = {p.pid for p in PIDS.values()} | {0x01, 0x03}
 
     # Transport protocol --------------------------------------------------
@@ -223,6 +231,11 @@ class SimulatedTransport:
     def read_until_prompt(self, timeout: float) -> bytes:
         data, self._pending = self._pending, b""
         return data
+
+    def read_for(self, seconds: float) -> bytes:
+        """While monitoring (ATMA): the bus traffic."""
+        self._pending = b""
+        return (CR.join(self.bus_frames) + CR).encode("ascii")
 
     def close(self) -> None:
         pass
@@ -245,6 +258,10 @@ class SimulatedTransport:
         return "\r".join(lines)
 
     def _reply(self, data: list[int]) -> str:
+        if self.headers:  # only single frames are shown with their header here
+            data = data[:7]
+            sep = " " if self.spaces else ""
+            return f"{self.modules.get(self.header, 0x7E8):03X}{sep}" + self._hex([len(data), *data])
         return self._hex(data) if len(data) <= 7 else self._multiframe(data)
 
     def _handle(self, cmd: str) -> str:
@@ -259,6 +276,12 @@ class SimulatedTransport:
         v = self.vehicle
         if mode in (0x21, 0x22):
             return self._manufacturer_data(mode, cmd[2:])
+        if mode in (0x3E, 0x1A):
+            if self.header not in self.modules or self.header == 0x7E1:
+                return "NO DATA"  # like the truck: nothing answers at 7E1
+            if mode == 0x3E:
+                return self._reply([0x7E, 0x00])
+            return self._reply([0x5A, int(cmd[2:4], 16), 0x31, 0x32, 0x33])
         if mode == 0x01 and len(cmd) == 5:
             cmd = cmd[:4]  # trailing digit: number of replies to wait for
         if mode == 0x01 and len(cmd) == 4:
@@ -367,10 +390,13 @@ class SimulatedTransport:
             # Engine oil temperature is byte 7: value * 9/5 - 83 °F.
             (0x7E0, 0x21, 0x2D): [0] * 7 + [int((coolant * 1.8 + 32 + 83) * 5 / 9)],
             (0x7E0, 0x22, 0x022A): [69],                               # oil pressure, 40 psi
+            (0x740, 0x22, 0x1234): [int(coolant) + 40],                # a body module item
         }
         data = items.get((self.header, service, ident))
         if data is None:
-            return self._hex([0x7F, service, 0x31]) if self.header in (0x7E0, 0x7E1) else "NO DATA"
+            if self.header == 0x740 and service == 0x21:
+                return self._reply([0x7F, service, 0x11])  # service not supported
+            return self._reply([0x7F, service, 0x31]) if self.header in (0x7E0, 0x7E1, 0x740) else "NO DATA"
         return self._reply([service + 0x40, *bytes.fromhex(rest), *data])
 
     def _at(self, cmd: str) -> str:
@@ -394,7 +420,10 @@ class SimulatedTransport:
         if cmd.startswith("SP"):
             self.protocol = cmd[2:].lstrip("A") or "0"
             return "OK"
-        if cmd in ("L0", "L1", "H0", "H1") or cmd.startswith("ST"):
+        if cmd in ("H0", "H1"):
+            self.headers = cmd == "H1"
+            return "OK"
+        if cmd in ("L0", "L1") or cmd.startswith(("ST", "CRA", "CF", "CM", "FCS")):
             return "OK"
         if cmd == "DPN":
             return "A6"

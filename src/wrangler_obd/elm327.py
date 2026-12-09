@@ -373,6 +373,33 @@ class Elm327:
                 return m[skip:]
         return None
 
+    def monitor(self, seconds: float) -> list[str] | None:
+        """Listen to all traffic on the bus for ``seconds`` without sending anything.
+
+        Returns one line per frame, "IIIDDDD..." (11-bit id, then data bytes in
+        hex), or None if this connection cannot listen.
+        """
+        read_for = getattr(self.transport, "read_for", None)
+        if read_for is None:
+            return None
+        self.command("ATH1")
+        try:
+            self.transport.write(b"ATMA\r")
+            raw = read_for(seconds)
+            self.transport.write(b"\r")  # any character stops monitoring
+            try:
+                raw += self.transport.read_until_prompt(3.0)
+            except TransportError:
+                pass
+        finally:
+            self.command("ATH0")
+        lines = []
+        for line in raw.decode("ascii", errors="replace").replace("\r", "\n").split("\n"):
+            line = line.replace(" ", "").replace(">", "").strip().upper()
+            if len(line) >= 3 and _HEX_LINE.match(line):
+                lines.append(line)
+        return lines
+
     # -- Mode 09 ---------------------------------------------------------
 
     def vin(self) -> str | None:

@@ -106,7 +106,8 @@ def _free_udp_port():
 def logger_for(tmp_path, port=1, **cfg):
     vehicle = StoppableVehicle()
     config = {**carlogger.DEFAULTS, "data_dir": str(tmp_path / "pi"), "token": TOKEN, "pc_hosts": ["127.0.0.1"],
-              "receiver_port": port, "led": False, "engine_off_s": 2, "min_drive_s": 1, **cfg}
+              "receiver_port": port, "led": False, "engine_off_s": 2, "min_drive_s": 1, "survey": False,
+              **cfg}
     lg = carlogger.CarLogger(config, open_elm=lambda: Elm327(SimulatedTransport(vehicle)),
                              power=carlogger.NoPowerBoard(), poweroff=lambda: None)
     lg.uploader.discover = lambda wait_s=2.0: []  # no broadcasting from tests
