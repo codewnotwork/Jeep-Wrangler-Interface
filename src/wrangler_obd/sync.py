@@ -34,6 +34,47 @@ FILE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,60}$")
 MAX_FILE_BYTES = 200 * 1024 * 1024
 
 
+MAC = re.compile(r"^[0-9A-Fa-f]{2}([-:]?[0-9A-Fa-f]{2}){5}$")
+
+
+def parse_mac(text: str) -> bytes | None:
+    """A network card address such as ``A1-B2-C3-D4-E5-F6`` (Windows) or ``a1:b2:...``, as 6 bytes."""
+    text = (text or "").strip()
+    if not MAC.match(text):
+        return None
+    return bytes.fromhex(re.sub(r"[-:]", "", text))
+
+
+def magic_packet(mac: bytes) -> bytes:
+    """Wake-on-LAN: 6 bytes of FF, then the card's address 16 times."""
+    return b"\xff" * 6 + mac * 16
+
+
+def wake(mac_text: str, port: int = 9) -> bool:
+    """Broadcast a Wake-on-LAN packet for a sleeping PC on this network. True if it went out."""
+    mac = parse_mac(mac_text)
+    if mac is None:
+        return False
+    packet = magic_packet(mac)
+    sent = False
+    try:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    except OSError:
+        return False
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        for target in ("255.255.255.255", "<broadcast>"):
+            for p in dict.fromkeys((port, 7)):
+                try:
+                    sock.sendto(packet, (target, p))
+                    sent = True
+                except OSError:
+                    pass
+    finally:
+        sock.close()
+    return sent
+
+
 def sha256_file(path: Path) -> str:
     h = hashlib.sha256()
     with open(path, "rb") as fh:

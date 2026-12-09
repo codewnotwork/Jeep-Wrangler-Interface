@@ -56,6 +56,11 @@ DEFAULTS: dict = {
     "power": "none",             #: "lifepo4wered", "gpio:<pin>" (low = power lost) or "none"
     "token": "",                 #: pairing code from the PC
     "pc_hosts": [],              #: PC addresses to try before broadcasting
+    #: Network card address (MAC) of a PC that sleeps between drives. When drives are waiting
+    #: and no receiver answers, the Pi wakes that PC with Wake-on-LAN and waits for it.
+    "wake_mac": "",
+    "wake_wait_s": 90,           #: how long to keep trying after a wake-up before giving up
+    "wake_every_s": 300,         #: at most one wake-up this often
     "receiver_port": sync.HTTP_PORT,
     "discovery_port": sync.DISCOVERY_PORT,
     "speed_factor": 1.0,         #: tire size correction, from the app's settings
@@ -726,9 +731,19 @@ class CarLogger:
 
     # -- uploading ----------------------------------------------------------
 
+    _woke_at: float | None = None  #: time.monotonic() of the last Wake-on-LAN packet
+
+    def waiting_for_wake(self, now: float | None = None) -> bool:
+        """A sleeping PC was woken a moment ago and may still be starting up."""
+        if self._woke_at is None:
+            return False
+        now = time.monotonic() if now is None else now
+        return now - self._woke_at < float(self.cfg.get("wake_wait_s") or 0)
+
     def _upload_loop(self) -> None:
         while not self.quit.is_set():
-            self.kick.wait(float(self.cfg["upload_every_s"]))
+            every = float(self.cfg["retry_s"]) if self.waiting_for_wake() else float(self.cfg["upload_every_s"])
+            self.kick.wait(every)
             self.kick.clear()
             if self.quit.is_set():
                 return
@@ -767,6 +782,13 @@ class CarLogger:
                     self.uploader.send_status(self.status())
                 except sync.ReceiverError:
                     pass
+            elif pending and self.cfg.get("wake_mac"):
+                now = time.monotonic()
+                if self._woke_at is None or now - self._woke_at >= float(self.cfg.get("wake_every_s") or 0):
+                    if sync.wake(str(self.cfg["wake_mac"])):
+                        self._woke_at = now
+                        result["woke"] = True
+                        log.info("no receiver answered; sent a wake-up to %s", self.cfg["wake_mac"])
             self.store.prune(int(self.cfg["keep_sent"]), int(self.cfg["min_free_mb"]))
             self.last_upload = result
             return result
@@ -819,6 +841,8 @@ class CarLogger:
         tried = self.last_upload.get("at") is not None
         if tried and not self.store.pending():
             return True  # everything is on the PC
+        if self.waiting_for_wake(now):
+            return False  # a sleeping PC was just woken: give it time to answer
         return tried and not self.last_upload.get("found") and now - lost >= 30  # no PC here
 
 

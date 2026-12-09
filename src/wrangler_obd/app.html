@@ -343,8 +343,10 @@
       <label>Pi's name <input id="pi-host" value="wrangler-pi.local"></label>
       <label>User name <input id="pi-user" autocomplete="off"></label>
       <label>Password <input id="pi-pass" type="password" autocomplete="off"></label>
+      <label title="Fill this in on a PC that sleeps between drives (with Wake-on-LAN turned on). The Pi then wakes it when it has drives to send. Leave it empty if this PC stays on.">Wake this PC (network card address) <input id="pi-wake" placeholder="A1-B2-C3-D4-E5-F6" autocomplete="off"></label>
       <label>Power board <select id="pi-power"><option value="lifepo4wered">LiFePO4wered/Pi+</option><option value="none">None (just a USB charger)</option></select></label>
     </div>
+    <div class="muted" id="pi-wake-hint" hidden>This PC's network card address is <b id="pi-wake-mac"></b>. <a href="#" id="pi-wake-use">Use it</a> if this PC sleeps and should be woken by the Pi.</div>
     <div class="row"><button class="primary" id="pi-install">Install on Pi</button><span class="muted">Run it again any time to update the Pi to this app's version.</span></div>
     <div class="error" id="pi-err"></div>
     <div id="pi-job" hidden>
@@ -856,6 +858,8 @@ async function pollPi() {
   $("rcv-start").hidden = r.receiver_running;
   $("rcv-auto-row").hidden = !r.autostart_supported;
   $("rcv-auto").checked = r.autostart;
+  $("pi-wake-hint").hidden = !r.mac;
+  $("pi-wake-mac").textContent = r.mac || "";
   const s = r.status || {};
   if (s.heard_at) {
     const bits = [`Last checked in <b>${ago(s.heard_at, r.now)}</b>`];
@@ -893,15 +897,16 @@ function renderPiJob() {
 $("pi-install").onclick = async () => {
   $("pi-err").textContent = "";
   try {
-    await api("/api/pi/install", { host: $("pi-host").value, user: $("pi-user").value, password: $("pi-pass").value, power: $("pi-power").value });
-    try { localStorage.setItem("pi-user", $("pi-user").value); localStorage.setItem("pi-host", $("pi-host").value); localStorage.setItem("pi-power", $("pi-power").value); } catch (e) {}
+    await api("/api/pi/install", { host: $("pi-host").value, user: $("pi-user").value, password: $("pi-pass").value, power: $("pi-power").value, wake_mac: $("pi-wake").value });
+    try { localStorage.setItem("pi-user", $("pi-user").value); localStorage.setItem("pi-host", $("pi-host").value); localStorage.setItem("pi-power", $("pi-power").value); localStorage.setItem("pi-wake", $("pi-wake").value); } catch (e) {}
   } catch (e) { $("pi-err").textContent = e.message; }
   poll();
 };
+$("pi-wake-use").onclick = (e) => { e.preventDefault(); $("pi-wake").value = $("pi-wake-mac").textContent; };
 $("rcv-start").onclick = () => api("/api/pi/receiver", {}).then(() => setTimeout(pollPi, 1500)).catch(e => { $("pi-err").textContent = e.message; });
 $("rcv-auto").onchange = () => api("/api/pi/autostart", { on: $("rcv-auto").checked }).then(() => setTimeout(pollPi, 1500)).catch(e => { $("pi-err").textContent = e.message; });
 try {
-  for (const k of ["pi-user", "pi-host", "pi-power"]) { const v = localStorage.getItem(k); if (v) $(k).value = v; }
+  for (const k of ["pi-user", "pi-host", "pi-power", "pi-wake"]) { const v = localStorage.getItem(k); if (v) $(k).value = v; }
 } catch (e) {}
 setInterval(pollPi, 5000);
 $("mon-view").onclick = () => window.open(`/view?f=${encodeURIComponent(mon.folder + "/report.md")}`, "_blank");

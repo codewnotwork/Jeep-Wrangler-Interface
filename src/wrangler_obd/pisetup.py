@@ -15,7 +15,9 @@ from __future__ import annotations
 
 import importlib
 import json
+import platform
 import posixpath
+import re
 import shlex
 import site
 import socket
@@ -131,6 +133,31 @@ def local_addresses() -> list[str]:
     return [a for a in dict.fromkeys(found) if not a.startswith("127.")]
 
 
+def mac_for_address(ipconfig_text: str, address: str) -> str:
+    """The network card address (MAC) of the adapter holding ``address``, from ``ipconfig /all`` output."""
+    for block in re.split(r"\r?\n(?=\S)", ipconfig_text):
+        if re.search(rf"IPv4 Address[ .]*:\s*{re.escape(address)}\b", block):
+            m = re.search(r"Physical Address[ .]*:\s*([0-9A-Fa-f]{2}(?:-[0-9A-Fa-f]{2}){5})", block)
+            if m:
+                return m.group(1).upper()
+    return ""
+
+
+def local_mac() -> str:
+    """This PC's network card address on the home network, for Wake-on-LAN. Windows only; '' if unknown."""
+    if platform.system() != "Windows":
+        return ""
+    addresses = local_addresses()
+    if not addresses:
+        return ""
+    try:
+        out = subprocess.run(["ipconfig", "/all"], capture_output=True, text=True, timeout=10,
+                             creationflags=0x08000000).stdout  # CREATE_NO_WINDOW
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return mac_for_address(out, addresses[0])
+
+
 def package_files() -> dict[str, bytes]:
     """The files the Pi needs: this app's Python modules (the same version as the PC's)."""
     files = {f"wrangler_obd/{p.name}": p.read_bytes() for p in sorted(PACKAGE_DIR.glob("*.py"))}
@@ -140,10 +167,11 @@ def package_files() -> dict[str, bytes]:
     return files
 
 
-def logger_config(data_dir: Path, power: str, settings: dict, speed_factor: float) -> dict:
+def logger_config(data_dir: Path, power: str, settings: dict, speed_factor: float, wake_mac: str = "") -> dict:
     return {
         "token": receiver.pairing_token(data_dir),
         "pc_hosts": local_addresses(),
+        "wake_mac": wake_mac,
         "receiver_port": sync.HTTP_PORT,
         "discovery_port": sync.DISCOVERY_PORT,
         "power": power,
@@ -154,8 +182,10 @@ def logger_config(data_dir: Path, power: str, settings: dict, speed_factor: floa
 
 def install(host: str, user: str, password: str, power: str, data_dir: Path, settings: dict,
             speed_factor: float, echo: Callable[[str], None] = print,
-            connect: Callable[..., Remote] | None = None) -> None:
-    host, user = host.strip(), user.strip()
+            connect: Callable[..., Remote] | None = None, wake_mac: str = "") -> None:
+    host, user, wake_mac = host.strip(), user.strip(), wake_mac.strip()
+    if wake_mac and sync.parse_mac(wake_mac) is None:
+        raise SetupError(f"{wake_mac!r} doesn't look like a network card address (like A1-B2-C3-D4-E5-F6)")
     if not host or not user or not password:
         raise SetupError("fill in the Pi's name, user name and password")
     if power not in POWER_CHOICES:
@@ -167,7 +197,9 @@ def install(host: str, user: str, password: str, power: str, data_dir: Path, set
         remote.run(f"rm -rf {REMOTE_TMP} && mkdir -p {REMOTE_TMP}/wrangler_obd {REMOTE_TMP}/pi", echo=lambda _: None)
         for rel, data in package_files().items():
             remote.put(data, posixpath.join(REMOTE_TMP, rel))
-        config = logger_config(data_dir, power, settings, speed_factor)
+        config = logger_config(data_dir, power, settings, speed_factor, wake_mac)
+        if wake_mac:
+            echo(f"The Pi will wake this PC ({wake_mac}) when it has drives to send.")
         remote.put(json.dumps(config, indent=2).encode(), f"{REMOTE_TMP}/wrangler-logger.json")
         echo(f"Running the setup on the Pi (power board: {power}). This can take 5 to 15 minutes…")
         args = " ".join(shlex.quote(a) for a in ["--power", power])
