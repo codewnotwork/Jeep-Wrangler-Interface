@@ -107,6 +107,29 @@ That's it. While a drive is being recorded, the Pi's green light blinks like a h
 - To update the Pi after the app updates, press **Install on Pi** again. Recorded
   drives are kept.
 
+## A PC that sleeps (Wake-on-LAN)
+
+The receiver can run on a PC that sleeps between drives. When the Pi has drives waiting and no
+receiver answers, it wakes that PC over the network, keeps trying for up to 90 seconds (still
+inside its 150 seconds on battery), and sends the drives. Afterwards the receiver keeps Windows
+awake for 10 minutes, so a sync program such as Google Drive can copy the new drive, and then
+the PC sleeps on its usual schedule. The Pi only wakes the PC when it has drives to send.
+
+1. Plug the PC into the router with a cable. Waking over WiFi works on few PCs.
+2. In the PC's BIOS, turn on "Wake on LAN" (sometimes "Power On by PCI-E" or "Resume by LAN").
+   Turn off "ErP" or "Deep Sleep" if it's there.
+3. In Windows: Device Manager > Network adapters > the Ethernet adapter > Properties.
+   On Power Management, tick "Allow this device to wake the computer" and "Only allow a magic
+   packet to wake the computer". On Advanced, set "Wake on Magic Packet" to Enabled.
+4. Test it: put the PC to sleep and wake it from a free Wake-on-LAN phone app on home WiFi.
+5. In the app on that PC, open **In-Jeep logger**. Under Set up the Pi, press **Use it** next to
+   "This PC's network card address" (or type it in the "Wake this PC" box), then press
+   **Install on Pi**.
+
+Waking works from sleep. From a full shutdown it depends on the PC. The receiver starts when
+you sign in, so after a Windows Update restart, turn on Settings > Accounts > Sign-in options >
+"Use my sign-in info to automatically finish setting up after an update".
+
 ## How it works (for the curious, or an AI helper)
 
 - Pi: `wrangler_obd/carlogger.py`, run by the systemd service `wrangler-logger`

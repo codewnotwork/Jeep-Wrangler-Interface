@@ -64,14 +64,61 @@ def pairing_token(data_dir: Path) -> str:
     return token
 
 
+STAY_AWAKE_S = 600  #: after a drive arrives, keep a woken PC up this long (for Google Drive and the like)
+
+
+class KeepAwake:
+    """Hold off Windows sleep for a while after a drive arrives.
+
+    When the Pi wakes a sleeping PC with Wake-on-LAN and nobody touches it, Windows goes
+    back to sleep after about 2 minutes. That's enough for the upload, but not for a sync
+    program such as Google Drive to copy the new drive to the cloud. ``poke()`` asks
+    Windows to stay up for ``seconds`` more; afterwards the PC sleeps on its normal schedule.
+    Does nothing on other systems.
+    """
+
+    ES_CONTINUOUS, ES_SYSTEM_REQUIRED = 0x80000000, 0x00000001
+
+    def __init__(self, seconds: float = STAY_AWAKE_S, setter=None) -> None:
+        self.seconds = seconds
+        self.until = 0.0
+        self.cond = threading.Condition()
+        self.thread: threading.Thread | None = None
+        if setter is None and sys.platform == "win32":
+            import ctypes
+            setter = ctypes.windll.kernel32.SetThreadExecutionState  # type: ignore[attr-defined]
+        self.setter = setter  #: None = not Windows, nothing to do
+
+    def poke(self) -> None:
+        if self.setter is None or self.seconds <= 0:
+            return
+        with self.cond:
+            self.until = time.monotonic() + self.seconds
+            if self.thread is None or not self.thread.is_alive():
+                self.thread = threading.Thread(target=self._hold, daemon=True)
+                self.thread.start()
+            self.cond.notify_all()
+
+    def _hold(self) -> None:
+        # The request belongs to the thread that makes it, so one thread holds it and lets it go.
+        self.setter(self.ES_CONTINUOUS | self.ES_SYSTEM_REQUIRED)
+        try:
+            with self.cond:
+                while (left := self.until - time.monotonic()) > 0:
+                    self.cond.wait(min(left, 60))
+        finally:
+            self.setter(self.ES_CONTINUOUS)
+
+
 class Receiver:
     """Where received drives go, separate from the web server so it can be tested directly."""
 
-    def __init__(self, data_dir: Path, token: str) -> None:
+    def __init__(self, data_dir: Path, token: str, awake: KeepAwake | None = None) -> None:
         self.data_dir = Path(data_dir)
         self.token = token
         self.incoming = self.data_dir / ".incoming"
         self.lock = threading.Lock()
+        self.awake = awake or KeepAwake()
 
     def allowed(self, token: str | None) -> bool:
         return bool(token) and hmac.compare_digest(token.encode(), self.token.encode())
@@ -82,6 +129,7 @@ class Receiver:
         if digest and hashlib.sha256(data).hexdigest() != digest.lower():
             raise ValueError(f"{name} arrived damaged")
         folder = self.incoming / drive
+        self.awake.poke()
         folder.mkdir(parents=True, exist_ok=True)
         tmp = folder / (name + ".part")
         tmp.write_bytes(data)
@@ -113,6 +161,7 @@ class Receiver:
             _write_json(target / "pi-drive.json", {**info, "received_at": datetime.now().isoformat(timespec="seconds")})
             index[drive] = target.name
             _write_json(self.data_dir / INDEX_FILE, index)
+            self.awake.poke()
             return target.name
 
     @staticmethod

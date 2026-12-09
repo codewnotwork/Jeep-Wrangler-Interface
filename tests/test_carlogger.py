@@ -277,3 +277,104 @@ def test_installer_copies_the_logger_and_pairs_it(tmp_path):
     assert stdin == "s3cret pass\n"
     with pytest.raises(pisetup.SetupError):
         pisetup.install("pi", "bryan", "", "none", tmp_path, {}, 1.0, connect=FakeRemote)
+
+
+# -- Wake-on-LAN: the Pi wakes a sleeping PC when it has drives to send --------------------
+
+def test_magic_packet_and_mac_parsing():
+    mac = sync.parse_mac("a1-B2-c3-D4-e5-F6")
+    assert mac == bytes.fromhex("a1b2c3d4e5f6")
+    assert sync.parse_mac("a1:b2:c3:d4:e5:f6") == mac
+    assert sync.parse_mac("not a mac") is None and sync.parse_mac("") is None
+    packet = sync.magic_packet(mac)
+    assert len(packet) == 102 and packet[:6] == b"\xff" * 6 and packet[6:12] == mac and packet[-6:] == mac
+
+
+def test_wake_sends_a_magic_packet(monkeypatch):
+    sent = []
+
+    class FakeSocket:
+        def __init__(self, *a): pass
+        def setsockopt(self, *a): pass
+        def sendto(self, data, addr): sent.append((data, addr))
+        def close(self): pass
+
+    monkeypatch.setattr(sync.socket, "socket", FakeSocket)
+    assert sync.wake("A1-B2-C3-D4-E5-F6")
+    assert sent and all(d == sync.magic_packet(bytes.fromhex("a1b2c3d4e5f6")) for d, _ in sent)
+    assert {a[1] for _, a in sent} == {9, 7}
+    assert not sync.wake("nonsense")
+
+
+def test_pi_wakes_the_pc_when_drives_wait_and_nobody_answers(tmp_path, monkeypatch):
+    woken = []
+    monkeypatch.setattr(sync, "wake", lambda mac, port=9: woken.append(mac) or True)
+    lg, _ = logger_for(tmp_path, wake_mac="A1-B2-C3-D4-E5-F6", wake_wait_s=90, wake_every_s=300)
+    lg.uploader.find = lambda: None
+    assert not lg.upload_round().get("woke") and not woken  # nothing to send: let the PC sleep
+    make_drive(lg.store.root)
+    (lg.store.root / "pi-20261120-081500" / "meta.json").write_text("{}")
+    assert lg.upload_round()["woke"] and woken == ["A1-B2-C3-D4-E5-F6"]
+    assert lg.waiting_for_wake()
+    assert not lg.upload_round().get("woke") and len(woken) == 1  # once per wake_every_s
+
+
+def test_key_off_waits_for_a_woken_pc(tmp_path):
+    off = []
+    lg, _ = logger_for(tmp_path, grace_s=150, wake_mac="A1-B2-C3-D4-E5-F6", wake_wait_s=90)
+    lg.poweroff = lambda: off.append(True)
+    make_drive(lg.store.root)
+    (lg.store.root / "pi-20261120-081500" / "meta.json").write_text("{}")
+    lg.check_power(1000, False)
+    lg.check_power(1004, False)
+    lg.last_upload = {"at": 1, "found": False}
+    lg._woke_at = 1005
+    lg.check_power(1040, False)
+    assert not off  # 36 s without an answer, but the PC was just woken: keep waiting
+    lg.check_power(1096, False)
+    assert off == [True]  # wake window over and still nobody: give up
+
+
+def test_receiver_keeps_windows_awake_after_a_drive(tmp_path):
+    calls = []
+    awake = receiver.KeepAwake(seconds=0.2, setter=calls.append)
+    rcv = receiver.Receiver(tmp_path, TOKEN, awake=awake)
+    data = b"x"
+    rcv.put_file("pi-1", "log.csv", data, None)
+    time.sleep(0.05)
+    assert calls == [awake.ES_CONTINUOUS | awake.ES_SYSTEM_REQUIRED]
+    time.sleep(0.4)
+    assert calls[-1] == awake.ES_CONTINUOUS  # let go afterwards
+    receiver.KeepAwake(setter=None).poke()  # not Windows: nothing happens
+
+
+IPCONFIG = """
+Windows IP Configuration
+
+Ethernet adapter Ethernet:
+
+   Description . . . . . . . . . . . : Realtek PCIe GbE Family Controller
+   Physical Address. . . . . . . . . : 1C-69-7A-00-11-22
+   IPv4 Address. . . . . . . . . . . : 10.0.0.210(Preferred)
+
+Wireless LAN adapter Wi-Fi:
+
+   Physical Address. . . . . . . . . : 3C-22-FB-33-44-55
+   IPv4 Address. . . . . . . . . . . : 10.0.0.202(Preferred)
+"""
+
+
+def test_finds_this_pcs_network_card_address():
+    assert pisetup.mac_for_address(IPCONFIG, "10.0.0.210") == "1C-69-7A-00-11-22"
+    assert pisetup.mac_for_address(IPCONFIG.replace("\n", "\r\n"), "10.0.0.202") == "3C-22-FB-33-44-55"
+    assert pisetup.mac_for_address(IPCONFIG, "10.0.0.2") == ""
+
+
+def test_installer_passes_the_wake_address(tmp_path):
+    pisetup.install("10.0.0.29", "bryan", "pw", "lifepo4wered", tmp_path, {}, 1.0,
+                    echo=lambda _: None, connect=FakeRemote, wake_mac="1c-69-7a-00-11-22")
+    cfg = json.loads(FakeRemote.last.files[f"{pisetup.REMOTE_TMP}/wrangler-logger.json"])
+    assert cfg["wake_mac"] == "1c-69-7a-00-11-22"
+    with pytest.raises(pisetup.SetupError):
+        pisetup.install("10.0.0.29", "bryan", "pw", "none", tmp_path, {}, 1.0,
+                        echo=lambda _: None, connect=FakeRemote, wake_mac="garbage")

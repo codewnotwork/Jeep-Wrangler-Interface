@@ -406,8 +406,17 @@ class App:
             "status": receiver.status(self.data_dir),
             "drives": receiver.received_drives(self.data_dir),
             "addresses": pisetup.local_addresses(),
+            "mac": self._mac(),
             "now": time.time(),
         }
+
+    _mac_cache: str | None = None
+
+    def _mac(self) -> str:
+        """This PC's network card address, for the Pi's wake-up. Looked up once."""
+        if self._mac_cache is None:
+            self._mac_cache = pisetup.local_mac()
+        return self._mac_cache
 
     def start_receiver(self) -> None:
         """Start the drive receiver in the background, unless it is already running."""
@@ -421,6 +430,7 @@ class App:
         user = str(body.get("user") or "").strip()
         password = str(body.get("password") or "")
         power = str(body.get("power") or "lifepo4wered")
+        wake_mac = str(body.get("wake_mac") or "").strip()
         if not host or not user or not password:
             raise ValueError("Fill in the Pi's name, user name and password.")
         job = Job("pi-install", "Install the in-Jeep logger on the Pi", None, None)
@@ -433,7 +443,8 @@ class App:
             echo = lambda line: writer.write(line + "\n")  # noqa: E731
             try:
                 self.start_receiver()
-                pisetup.install(host, user, password, power, self.data_dir, settings, factor, echo=echo)
+                pisetup.install(host, user, password, power, self.data_dir, settings, factor, echo=echo,
+                                wake_mac=wake_mac)
                 job.ok = True
             except pisetup.SetupError as exc:
                 echo(f"\nCould not finish: {exc}.")
