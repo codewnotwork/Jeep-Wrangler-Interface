@@ -132,6 +132,39 @@ def test_records_a_drive_until_the_engine_stops_then_sends_it(tmp_path, pc):
     assert json.loads((data / receiver.STATUS_FILE).read_text())["drives_waiting"] == 0
 
 
+def test_transmission_hunt_runs_once_and_is_sent(tmp_path, pc):
+    data, port = pc
+    lg, vehicle = logger_for(tmp_path, port, trans_hunt=True,
+                             trans_hunt_ranges=[["trans", "21", "2E", "32"], ["trans", "22", "04FC", "04FF"]])
+    assert lg._hunt_wanted()
+    elm = lg._connect()
+    threading.Timer(3, lambda: setattr(vehicle, "engine_off", True)).start()
+    folder = lg.hunt(elm)
+    assert folder is not None and not lg._hunt_wanted()
+    names = {p.name for p in folder.iterdir()}
+    assert {"hunt-pass-01.json", "hunt-summary.json", "report.md", "meta.json"} <= names
+    first = json.loads((folder / "hunt-pass-01.json").read_text())
+    items = first["scans"]["trans-21-2E-32"]["items"]
+    assert "21:30" in items and "21:31" in items
+    meta = json.loads((folder / "meta.json").read_text())
+    assert meta["kind"] == "transmission temperature hunt" and meta["passes"] >= 1
+    assert lg.upload_round()["sent"] == 1
+    got = list(data.glob("* jeep drive"))
+    assert len(got) == 1 and (got[0] / "hunt-summary.json").exists()
+
+
+def test_hunt_summary_ranks_steady_risers_first():
+    def p(n, t30, t31):
+        return {"pass": n, "started_s": n * 60.0,
+                "scans": {"trans-21-0-FF": {"engine_readings_at_start": {"coolant_temp": 20 + n},
+                                            "items": {"21:30": t30, "21:31": t31}}}}
+    s = carlogger.hunt_summary([p(1, "0A50", "07"), p(2, "0A60", "03"), p(3, "0A78", "05")])
+    top = s["changed_bytes"][0]
+    assert top["item"] == "21:30" and top["byte"] == 1 and top["steady_rise"] and top["rise"] == 0x28
+    assert not any(r["item"] == "21:30" and r["byte"] == 0 for r in s["changed_bytes"])
+    assert "Transmission temperature hunt" in carlogger.hunt_markdown(s, "engine off")
+
+
 def test_short_drive_is_not_kept(tmp_path):
     lg, vehicle = logger_for(tmp_path, min_drive_s=600)
     elm = lg._connect()
