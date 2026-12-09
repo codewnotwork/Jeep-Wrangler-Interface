@@ -21,11 +21,12 @@ step() { echo; echo "== $*"; }
 
 if [ "$(id -u)" -ne 0 ]; then echo "Run this with sudo."; exit 1; fi
 
-step "Installing what the logger needs (Python serial support)"
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -q
-apt-get install -y -q python3 python3-serial
 
+# The power board comes first. Until its daemon runs, the board assumes the Pi
+# never finished starting and cuts power a few minutes after power-on, which
+# can land in the middle of a slow install.
 if [ "$POWER" = "lifepo4wered" ]; then
   step "Installing the LiFePO4wered/Pi+ power board software"
   apt-get install -y -q build-essential git libsystemd-dev
@@ -35,8 +36,30 @@ if [ "$POWER" = "lifepo4wered" ]; then
     git clone -q https://github.com/xorbit/LiFePO4wered-Pi.git /opt/LiFePO4wered-Pi
   fi
   make -C /opt/LiFePO4wered-Pi all
-  make -C /opt/LiFePO4wered-Pi user-install
+  # Not "make user-install": its enable-bus step also turns on the serial port
+  # with raspi-config, which fails on current Raspberry Pi OS. The board only
+  # needs I2C, so install the files and turn on I2C and the daemon here.
+  make -C /opt/LiFePO4wered-Pi install
+  if command -v raspi-config >/dev/null 2>&1; then
+    raspi-config nonint do_i2c 0 || true
+  fi
+  for f in /boot/firmware/config.txt /boot/config.txt; do
+    if [ -f "$f" ]; then
+      grep -q "^dtparam=i2c_arm=on" "$f" || echo "dtparam=i2c_arm=on" >> "$f"
+      break
+    fi
+  done
+  modprobe i2c-dev 2>/dev/null || true
+  modprobe i2c-bcm2835 2>/dev/null || true
+  # The daemon tells the board the Pi is running. Without it the board cuts
+  # power a few minutes after every start.
+  systemctl daemon-reload
+  systemctl enable lifepo4wered-daemon.service
+  systemctl restart lifepo4wered-daemon.service || echo "The power board daemon will start after the restart."
 fi
+
+step "Installing what the logger needs (Python serial support)"
+apt-get install -y -q python3 python3-serial
 
 step "Copying the logger"
 systemctl stop wrangler-logger 2>/dev/null || true

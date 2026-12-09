@@ -43,7 +43,7 @@ from glob import glob
 from pathlib import Path
 from typing import Callable
 
-from . import __version__, economy, report, sync
+from . import __version__, economy, report, scan as scan_mod, sync
 from .elm327 import Elm327, ElmError
 from .monitor import Monitor
 from .transport import SerialTransport, TransportError
@@ -72,6 +72,12 @@ DEFAULTS: dict = {
     "min_free_mb": 500,
     "retry_s": 10,
     "led": True,
+    #: Spend the next drive hunting for transmission temperature instead of logging it:
+    #: repeated scans of the manufacturer data items, cold at the start and warmer later.
+    #: Runs once; the file "trans-hunt.done" in data_dir records that it ran (delete it to repeat).
+    "trans_hunt": True,
+    "trans_hunt_ranges": [["trans", "21", "00", "FF"], ["trans", "22", "0400", "04FF"],
+                          ["engine", "21", "00", "FF"]],
 }
 
 
@@ -339,6 +345,69 @@ def find_adapter() -> str | None:
     return None
 
 
+# -- transmission temperature hunt results --------------------------------------------
+
+
+def hunt_summary(passes: list[dict]) -> dict:
+    """Which single bytes changed between passes, rising ones first (the likely temperatures)."""
+    context = [{"pass": p["pass"], "started_s": p["started_s"],
+                **next(iter(p["scans"].values()), {}).get("engine_readings_at_start", {})} for p in passes]
+    rows = []
+    for key in passes[0]["scans"]:
+        series: dict[str, list[str | None]] = {}
+        for i, p in enumerate(passes):
+            for item, value in p["scans"].get(key, {}).get("items", {}).items():
+                series.setdefault(item, [None] * len(passes))[i] = value
+        for item, values in sorted(series.items()):
+            present = [v for v in values if v is not None]
+            if len(present) < 2 or len(set(present)) == 1:
+                continue
+            width = min(len(v) for v in present) // 2
+            for b in range(width):
+                nums = [int(v[2 * b: 2 * b + 2], 16) if v is not None else None for v in values]
+                got = [x for x in nums if x is not None]
+                if len(set(got)) < 2:
+                    continue
+                rise = got[-1] - got[0]
+                steady = all(y >= x for x, y in zip(got, got[1:]))
+                rows.append({
+                    "module": key.split("-")[0], "item": item, "byte": b, "values": nums, "rise": rise,
+                    "steady_rise": steady and rise > 0,
+                    "if_minus_40_F": [None if x is None else round((x - 40) * 9 / 5 + 32) for x in nums],
+                    "if_minus_50_F": [None if x is None else round((x - 50) * 9 / 5 + 32) for x in nums],
+                })
+    rows.sort(key=lambda r: (not r["steady_rise"], -r["rise"]))
+    return {"schema": "wrangler-trans-hunt/1", "passes": len(passes), "engine_readings": context,
+            "changed_bytes": rows}
+
+
+def hunt_markdown(summary: dict, reason: str | None) -> str:
+    lines = ["# Transmission temperature hunt", "",
+             "No normal log for this drive: the logger asked the truck for every manufacturer item",
+             f"in its list, {summary['passes']} time(s), from cold to warm. Ended: {reason}.", "",
+             "## Engine readings at each pass", "", "| Pass | Minutes in | Coolant °F | Intake air °F |",
+             "|---|---|---|---|"]
+    for c in summary["engine_readings"]:
+        def f(key):
+            v = c.get(key)
+            return "" if v is None else f"{v * 9 / 5 + 32:.0f}"
+        lines.append(f"| {c['pass']} | {c['started_s'] / 60:.1f} | {f('coolant_temp')} | {f('intake_temp')} |")
+    lines += ["", "## Bytes that changed (steady risers first)", "",
+              "Values are raw bytes per pass. The °F columns show what the bytes would mean if the",
+              "item were a temperature stored as value minus 40 or minus 50 °C.", "",
+              "| Module | Item | Byte | Raw per pass | As −40 °C, in °F | As −50 °C, in °F | Steady rise |",
+              "|---|---|---|---|---|---|---|"]
+    for r in summary["changed_bytes"][:60]:
+        raw = " → ".join("-" if v is None else str(v) for v in r["values"])
+        a = " → ".join("-" if v is None else str(v) for v in r["if_minus_40_F"])
+        b = " → ".join("-" if v is None else str(v) for v in r["if_minus_50_F"])
+        lines.append(f"| {r['module']} | {r['item']} | {r['byte']} | {raw} | {a} | {b} | "
+                     f"{'yes' if r['steady_rise'] else ''} |")
+    if not summary["changed_bytes"]:
+        lines.append("| | nothing changed between passes | | | | | |")
+    return "\n".join(lines) + "\n"
+
+
 # -- the status light -------------------------------------------------------------
 
 
@@ -464,7 +533,10 @@ class CarLogger:
         quiet_since = time.monotonic()
         while not self.quit.is_set() and not self.power_lost.is_set():
             if self._engine_running(elm):
-                self.record(elm)
+                if self._hunt_wanted():
+                    self.hunt(elm)
+                else:
+                    self.record(elm)
                 quiet_since = time.monotonic()
                 self.state = "waiting for the engine to start"
             elif time.monotonic() - quiet_since > 120:
@@ -521,6 +593,79 @@ class CarLogger:
         finally:
             self.monitor = None
             self.led.recording(False)
+            self.idle.set()
+            self.kick.set()
+
+    # -- transmission temperature hunt -------------------------------------
+
+    def _hunt_marker(self) -> Path:
+        return Path(self.cfg.get("data_dir") or DEFAULTS["data_dir"]) / "trans-hunt.done"
+
+    def _hunt_wanted(self) -> bool:
+        return bool(self.cfg.get("trans_hunt")) and not self._hunt_marker().exists()
+
+    def hunt(self, elm: Elm327) -> Path | None:
+        """Use one drive to find where the truck reports transmission temperature.
+
+        Scans the manufacturer data items over and over while the engine runs: the
+        first pass is cold, later ones warmer. The items whose value climbs with
+        time are the candidates. Read-only requests, one at a time. No normal log
+        is recorded for this drive. Saved and sent to the PC like any drive.
+        """
+        ranges = []
+        for module, service, start, end in self.cfg.get("trans_hunt_ranges") or DEFAULTS["trans_hunt_ranges"]:
+            ranges.append((module, int(service, 16), int(start, 16), int(end, 16)))
+        drive_id, folder = self.store.new()
+        start_epoch, synced, t0 = time.time(), clock_synced(), time.monotonic()
+        self.idle.clear()
+        self.state = "transmission temperature hunt (no normal log this drive)"
+        self.led.recording(True)
+        log.info("transmission hunt %s", drive_id)
+        passes: list[dict] = []
+        reason = None
+        try:
+            while reason is None:
+                n = len(passes) + 1
+                one = {"pass": n, "started_s": round(time.monotonic() - t0, 1), "scans": {}}
+                for module, service, a, b in ranges:
+                    if self.quit.is_set() or self.power_lost.is_set():
+                        break
+                    result = scan_mod.run(elm, module, [(service, a, b)], label=f"pass {n}")
+                    one["scans"][f"{module}-{service:02X}-{a:X}-{b:X}"] = result
+                one["ended_s"] = round(time.monotonic() - t0, 1)
+                if one["scans"]:
+                    passes.append(one)
+                    _write_durable(folder / f"hunt-pass-{n:02d}.json", json.dumps(one, indent=2))
+                if self.quit.is_set():
+                    reason = "logger stopped"
+                elif self.power_lost.is_set():
+                    reason = "key off (power went off)"
+                elif not self._engine_running(elm):
+                    reason = "engine off"
+        except (ElmError, TransportError, OSError) as exc:
+            reason = f"lost contact with the truck: {exc}"
+        finally:
+            self.led.recording(False)
+        try:
+            if not passes:
+                self.store.discard(folder)
+                return None
+            summary = hunt_summary(passes)
+            _write_durable(folder / "hunt-summary.json", json.dumps(summary, indent=2))
+            _write_durable(folder / "report.md", hunt_markdown(summary, reason))
+            duration = time.monotonic() - t0
+            meta = {
+                "drive_id": drive_id, "start_epoch": start_epoch, "end_epoch": time.time(),
+                "duration_s": round(duration, 1), "samples": 0, "end_reason": reason,
+                "kind": "transmission temperature hunt", "passes": len(passes),
+                "clock_synced_at_start": synced, "error": None, "recovered": False,
+                "logger_version": __version__, "pi": socket.gethostname(),
+            }
+            final = self.store.finish(folder, meta)
+            _write_durable(self._hunt_marker(), json.dumps({"drive_id": drive_id, "at": time.time()}))
+            log.info("saved transmission hunt %s (%d passes, %s)", final.name, len(passes), reason)
+            return final
+        finally:
             self.idle.set()
             self.kick.set()
 
