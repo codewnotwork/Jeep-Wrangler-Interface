@@ -7,15 +7,21 @@ got to in ``<data_dir>/survey/state.json``. Stages:
    lists as supported.
 2. ``listen``: listen to the bus without sending anything, to see what the
    modules broadcast to each other (and which ids carry that traffic).
-3. ``map``: find modules by asking every diagnostic address (0x700-0x7F7)
-   who is there, then ask each module that answers for every item it has:
-   identification, stored codes, service 0x21 (00-FF) and service 0x22
-   (0000-FFFF). Saved in 256-item chunks, so it carries on next drive.
+3. ``map``: find modules by asking every 11-bit address (0x000-0x7FF) who
+   is there, then ask each module that answers for every item it has:
+   identification, stored codes, service 0x21 (00-FF) and service 0x22.
+   For 0x22 it first finds which blocks of 256 (hh00-hhFF) exist, by asking
+   a few items in each, then reads those blocks in full. Saved in 256-item
+   chunks, so it carries on next drive.
 4. ``watch``: one drive that re-reads every item found, cold to warm, so
    the items that move with temperature, speed and load stand out.
 
 Read-only throughout: services 0x01, 0x09, 0x1A, 0x18, 0x19, 0x21, 0x22 and
-tester present (0x3E). Nothing that changes a module, no security access, no
+tester present (0x3E). Chrysler modules of this era only answer some requests
+after a tester present that asks for a reply (3E 01; they refuse 3E 00), so
+every conversation with a module starts with one and repeats it every two
+seconds. Multi-frame replies need the adapter's flow control aimed at the
+module (ATFCSH), which the 2010 ABS module (784) showed. Nothing that changes a module, no security access, no
 session changes. The address sweep only sends while the truck is stopped,
 and never on an id the listen stage saw carrying the modules' own traffic.
 """
@@ -31,9 +37,13 @@ from typing import Callable
 
 from .elm327 import BROADCAST, Elm327, ElmError
 
-SCHEMA = "wrangler-survey/1"
-SWEEP_FIRST, SWEEP_LAST = 0x700, 0x7F7
-SWEEP_PROBES = ("3E00", "1A87", "22F190")
+SCHEMA = "wrangler-survey/2"
+SWEEP_FIRST, SWEEP_LAST = 0x000, 0x7FF
+SWEEP_PROBES = ("3E01", "1A87", "22F190")
+WAKE = "3E01"         #: tester present, reply wanted
+WAKE_EVERY_S = 2.0
+#: Items asked in each 22 block (hh00..hhFF) to see whether the block exists.
+BLOCK_PROBES = (0x00, 0x01, 0x02, 0x80)
 LAST_21, LAST_22 = 0xFF, 0xFFFF
 CHUNK = 256
 #: Negative answers that only mean "no such item"; anything else is worth noting.
@@ -52,7 +62,33 @@ def _write(path: Path, text: str) -> None:
 
 def new_state() -> dict:
     return {"schema": SCHEMA, "stage": "obd", "drives": 0, "obd": {}, "bus": {},
-            "sweep_next": SWEEP_FIRST, "sweep_mode": None, "modules": {}, "watch_passes": 0}
+            "sweep_next": SWEEP_FIRST, "sweep_skip": [], "sweep_mode": None, "modules": {}, "watch_passes": 0}
+
+
+def _new_b22() -> dict:
+    return {"probe": 0, "live": []}
+
+
+def migrate_v1(state: dict) -> dict:
+    """A first-version survey: keep what it found, add what it could not see.
+
+    Version 1 swept only 0x700-0x7F7, and its service 0x22 pass never woke
+    the modules, so every 22 item was refused. Sweep the other addresses,
+    redo 0x22 by blocks, and watch again afterwards.
+    """
+    state["schema"] = SCHEMA
+    state["sweep_skip"] = [[0x700, 0x7F7]]
+    state["sweep_next"] = SWEEP_FIRST
+    for mod in state["modules"].values():
+        mod["b22"] = _new_b22()
+        mod["next"]["22"] = 0
+        mod["done"]["22"] = False
+        mod["refused"] = {k: v for k, v in mod["refused"].items() if not k.startswith("22:")}
+        mod["notes"].append("survey v2: service 22 asked again, with a wake-up first")
+    if state["stage"] in ("map", "watch", "done"):
+        state["stage"] = "map"
+    state["watch_passes"] = 0
+    return state
 
 
 def load_state(path: Path) -> dict:
@@ -60,15 +96,22 @@ def load_state(path: Path) -> dict:
         state = json.loads(path.read_text(encoding="utf-8"))
         if state.get("schema") == SCHEMA:
             return state
+        if state.get("schema") == "wrangler-survey/1":
+            return migrate_v1(state)
     except (OSError, ValueError):
         pass
     return new_state()
+
+
+def _skipped(state: dict, ident: int) -> bool:
+    return any(a <= ident <= b for a, b in state.get("sweep_skip", []))
 
 
 def _module(state: dict, req: int, resp: int) -> dict:
     return state["modules"].setdefault(f"{req:03X}", {
         "resp": f"{resp:03X}", "found_by": [], "ident": {}, "dtcs": {}, "items": {}, "refused": {},
         "next": {"21": 0, "22": 0}, "done": {"ident": False, "21": False, "22": False}, "notes": [],
+        "b22": _new_b22(),
     })
 
 
@@ -79,18 +122,36 @@ def progress_text(state: dict) -> str:
         return f"stage 1-2 of 4 ({stage})"
     if stage in ("watch", "done"):
         return "mapping finished; " + (f"watch passes {state['watch_passes']}" if stage == "watch" else "survey done")
-    total_ids = SWEEP_LAST - SWEEP_FIRST + 1
-    swept = min(state["sweep_next"], SWEEP_LAST + 1) - SWEEP_FIRST
+    swept, total_ids = sweep_counts(state)
     asked = total = 0
     for m in state["modules"].values():
-        for service, last in (("21", LAST_21), ("22", LAST_22)):
-            size = last + 1
-            total += size
-            asked += size if m["done"][service] else min(m["next"][service], size)
+        a, t = items_progress(m)
+        asked, total = asked + a, total + t
     found = sum(len(m["items"]) for m in state["modules"].values())
     pct = f" ({100 * asked / total:.0f}%)" if total else ""
     return (f"mapping: addresses {swept}/{total_ids} checked, {len(state['modules'])} modules, "
             f"items asked {asked:,}/{total:,}{pct}, {found:,} answered")
+
+
+def sweep_counts(state: dict) -> tuple[int, int]:
+    """(addresses checked, addresses in all), counting skipped ones as checked."""
+    total = SWEEP_LAST - SWEEP_FIRST + 1
+    done = sum(1 for i in range(SWEEP_FIRST, SWEEP_LAST + 1) if i < state["sweep_next"] or _skipped(state, i))
+    return done, total
+
+
+def items_progress(m: dict) -> tuple[int, int]:
+    """(items asked, items to ask) for one module, as far as is known yet."""
+    size21 = LAST_21 + 1
+    asked = size21 if m["done"]["21"] else min(m["next"]["21"], size21)
+    total = size21
+    b = m.get("b22") or _new_b22()
+    probes = 256 * len(BLOCK_PROBES)
+    if m["done"]["22"] and b["probe"] < 256:  # the module does not take service 22 at all
+        return asked + probes, total + probes
+    total += probes + 256 * len(b["live"])
+    asked += b["probe"] * len(BLOCK_PROBES) + (256 * len(b["live"]) if m["done"]["22"] else m["next"]["22"])
+    return asked, total
 
 
 def work_left(state: dict) -> bool:
@@ -122,6 +183,7 @@ class Talker:
 
     def __init__(self, elm: Elm327, req: int, resp: int):
         self.elm, self.req, self.resp = elm, req, resp
+        self.woke = 0.0
 
     def __enter__(self):
         e = self.elm
@@ -130,8 +192,17 @@ class Talker:
         e.command(f"ATFCSH{self.req:03X}")
         e.command("ATFCSD300000")
         e.command("ATFCSM1")
-        e.command("ATST19")  # wait at most about 100 ms for an answer
+        e.command("ATST32")  # wait at most about 200 ms for an answer
+        self.wake()
         return self
+
+    def wake(self) -> None:
+        """Tester present, reply wanted. Some modules answer nothing much without it."""
+        self.woke = time.monotonic()
+        try:
+            self.elm.command(WAKE)
+        except ElmError:
+            pass
 
     def __exit__(self, *exc):
         e = self.elm
@@ -142,6 +213,8 @@ class Talker:
                 pass
 
     def ask(self, request: str) -> tuple[str, object]:
+        if time.monotonic() - self.woke > WAKE_EVERY_S:
+            self.wake()
         kind, value = classify(self.elm.query(request + "1"), request)
         if kind == "neg" and value == 0x78:  # "busy, answer coming": wait for it
             kind, value = classify(self.elm.query(request, timeout=3.0), request)
@@ -303,7 +376,7 @@ class Survey:
         e.command("ATST19")
         try:
             for req in ids:
-                if req == BROADCAST or req in busy or 0x7E8 <= req <= 0x7EF:
+                if req == BROADCAST or req in busy or 0x7E8 <= req <= 0x7EF or _skipped(self.state, req):
                     continue
                 e.command(f"ATSH{req:03X}")
                 if self.state["sweep_mode"] == "all":
@@ -342,7 +415,10 @@ class Survey:
                 mod["done"]["ident"] = True
                 self.note(f"{req:03X}: identification and codes read")
                 return
-            for service, width, last in (("21", 2, LAST_21), ("22", 4, LAST_22)):
+            if mod["done"]["21"] and not mod["done"]["22"]:
+                self._map_22(t, req, mod)
+                return
+            for service, width, last in (("21", 2, LAST_21),):
                 if mod["done"][service]:
                     continue
                 start = mod["next"][service]
@@ -375,6 +451,51 @@ class Survey:
                 self.note(f"{req:03X} service {service} {start:0{width}X}-{end:0{width}X}: "
                           f"{answered} answered, {len(mod['items'])} items so far")
                 return
+
+    def _map_22(self, t: Talker, req: int, mod: dict) -> None:
+        """One chunk of service 22: first find the blocks that exist, then read them in full."""
+        b = mod.setdefault("b22", _new_b22())
+        if b["probe"] < 256:
+            first = b["probe"]
+            last = min(first + 63, 255)
+            b["probe"] = last + 1
+            self.save()  # move on first, so a block that upsets the adapter is not retried forever
+            for hh in range(first, last + 1):
+                hits = 0
+                for lo in BLOCK_PROBES:
+                    kind = self._record(t, mod, "items", f"22{hh:02X}{lo:02X}")
+                    if kind == "unsupported":
+                        mod["done"]["22"] = True
+                        mod["notes"].append("service 22 not supported")
+                        self.note(f"{req:03X}: no service 22")
+                        return
+                    hits += kind == "ok"
+                if hits and hh not in b["live"]:
+                    b["live"].append(hh)
+            self.note(f"{req:03X} service 22 blocks {first:02X}-{last:02X} checked: "
+                      f"{len(b['live'])} blocks with data so far")
+            if b["probe"] >= 256 and not b["live"]:
+                mod["done"]["22"] = True
+            return
+        i = mod["next"]["22"]
+        if i >= 256 * len(b["live"]):
+            mod["done"]["22"] = True
+            return
+        hh = b["live"][i // 256]
+        tries = mod.setdefault("tries", {})
+        tag = f"22:{hh:02X}"
+        tries[tag] = tries.get(tag, 0) + 1
+        mod["next"]["22"] = i + 256 if tries[tag] > 3 else i
+        self.save()
+        if tries[tag] > 3:
+            mod["notes"].append(f"service 22 block {hh:02X} skipped after 3 failed tries")
+        else:
+            answered = 0
+            for lo in range(256):
+                answered += self._record(t, mod, "items", f"22{hh:02X}{lo:02X}") == "ok"
+            mod["next"]["22"] = i + 256
+            self.note(f"{req:03X} service 22 block {hh:02X}: {answered} answered, {len(mod['items'])} items so far")
+        mod["done"]["22"] = mod["next"]["22"] >= 256 * len(b["live"])
 
     def _record(self, t: Talker, mod: dict, where: str, request: str) -> str:
         if not self.keep_going():
@@ -457,14 +578,18 @@ def report_markdown(state: dict, drive: dict) -> str:
     if bus:
         lines.append(f"- Bus listen: {bus.get('frames', 0)} frames in {bus.get('listened_s', 0):.0f} s "
                      f"on {len(bus.get('ids', {}))} ids.")
-    swept = min(state["sweep_next"], SWEEP_LAST + 1) - SWEEP_FIRST
-    lines.append(f"- Address sweep: {swept} of {SWEEP_LAST - SWEEP_FIRST + 1} addresses checked "
+    swept, total_ids = sweep_counts(state)
+    lines.append(f"- Address sweep: {swept} of {total_ids} addresses checked "
                  "(only while stopped).")
     lines += ["", "## Modules found", "", "| Asks on | Replies on | Items | Refused | 21 | 22 | Notes |",
               "|---|---|---|---|---|---|---|"]
     for key in sorted(state["modules"]):
         m = state["modules"][key]
         def prog(s):
+            if s == "22" and not m["done"]["22"]:
+                b = m.get("b22") or _new_b22()
+                return (f"finding blocks {b['probe']}/256" if b["probe"] < 256
+                        else f"{m['next']['22'] // 256}/{len(b['live'])} blocks")
             return "done" if m["done"][s] else f"{m['next'][s]:X}"
         lines.append(f"| {key} | {m['resp']} | {len(m['items'])} | {len(m['refused'])} | {prog('21')} | "
                      f"{prog('22')} | {'; '.join(m['notes'])} |")

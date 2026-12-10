@@ -112,6 +112,7 @@ class Monitor:
         values: dict[str, float] = {}
         for module in sorted({e.module for e in found}):
             with self.elm.ecu(module):
+                extras.wake(self.elm)
                 for e in found:
                     if e.module == module:
                         data = self.elm.read_data(e.service, e.ident)

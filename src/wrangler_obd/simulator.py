@@ -219,6 +219,8 @@ class SimulatedTransport:
         #: Modules that answer diagnostic requests (request id -> reply id).
         self.modules = {0x7E0: 0x7E8, 0x7E1: 0x7E9, 0x740: 0x748}
         self._supported = {p.pid for p in PIDS.values()} | {0x01, 0x03}
+        #: Modules woken with tester present (3E 01) since the last adapter reset.
+        self.woken: set[int] = set()
 
     # Transport protocol --------------------------------------------------
 
@@ -280,6 +282,11 @@ class SimulatedTransport:
             if self.header not in self.modules or self.header == 0x7E1:
                 return "NO DATA"  # like the truck: nothing answers at 7E1
             if mode == 0x3E:
+                if cmd[2:4] == "01":
+                    self.woken.add(self.header)
+                    return self._reply([0x7E, 0x01])
+                if self.header == 0x7E0:
+                    return self._reply([0x7F, 0x3E, 0x12])  # like the truck: only 3E 01
                 return self._reply([0x7E, 0x00])
             return self._reply([0x5A, int(cmd[2:4], 16), 0x31, 0x32, 0x33])
         if mode == 0x01 and len(cmd) == 5:
@@ -390,8 +397,17 @@ class SimulatedTransport:
             # Engine oil temperature is byte 7: value * 9/5 - 83 °F.
             (0x7E0, 0x21, 0x2D): [0] * 7 + [int((coolant * 1.8 + 32 + 83) * 5 / 9)],
             (0x7E0, 0x22, 0x022A): [69],                               # oil pressure, 40 psi
+            (0x7E0, 0x22, 0x0200): [0x00, 0x02],                       # start of a block
+            (0x740, 0x22, 0x1200): [0x01],                             # start of a block
             (0x740, 0x22, 0x1234): [int(coolant) + 40],                # a body module item
         }
+        if self.header == 0x7E0 and service == 0x22 and ident >> 8 == 0xB0:
+            # The B0xx block (live readings) like the truck: only after a wake-up (3E 01).
+            # B010 is the transmission fluid temperature candidate, two bytes on a 12-count grid.
+            if self.header not in self.woken:
+                return self._reply([0x7F, service, 0x12])
+            items[(0x7E0, 0x22, 0xB000)] = [0x54]
+            items[(0x7E0, 0x22, 0xB010)] = list((0x2100 + 12 * int(coolant // 4)).to_bytes(2, "big"))
         data = items.get((self.header, service, ident))
         if data is None:
             if self.header == 0x740 and service == 0x21:
