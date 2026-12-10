@@ -45,6 +45,10 @@ class Extra:
 _F = 5.0 / 9.0  # the set gives some temperatures in °F; they are stored here in °C
 
 EXTRAS = [
+    # Found on Bryan's 2010 (live session 2026-12-10): answers only after a wake-up (3E 01),
+    # tracks coolant with a lag. Logged raw until a cold start settles the scale.
+    Extra("trans_temp_b010", "Transmission fluid temperature candidate (22 B010, raw)", ENGINE, 0x22, 0xB010,
+          0, 2, 1, 0, "raw", 0, 65535),
     Extra("trans_temp", "Transmission fluid temperature", TRANSMISSION, 0x21, 0x30, 11, 1, 1, -50, "°C", -40, 160),
     Extra("trans_temp_5c", "Transmission fluid temperature (variant 21 5C)", TRANSMISSION, 0x21, 0x5C, 4, 1, 1, -50, "°C", -40, 160),
     Extra("trans_temp_04fe", "Transmission fluid temperature (variant 22 04FE)", TRANSMISSION, 0x22, 0x04FE, 0, 1, 1, -40, "°C", -40, 160),
@@ -61,6 +65,15 @@ EXTRAS = [
 ]
 
 
+def wake(elm: Elm327) -> None:
+    """Tester present, reply wanted (3E 01). The 2010 engine computer refuses many of its
+    own items until it has had one; it refuses the usual 3E 00 outright."""
+    try:
+        elm.command("3E01")
+    except ElmError:
+        pass
+
+
 def probe(elm: Elm327) -> list[dict]:
     """Ask for every candidate once. Returns the ones the truck answered sensibly."""
     found = []
@@ -68,6 +81,7 @@ def probe(elm: Elm327) -> list[dict]:
         wanted = [e for e in EXTRAS if e.module == module]
         try:
             with elm.ecu(module):
+                wake(elm)
                 for e in wanted:
                     data = elm.read_data(e.service, e.ident)
                     value = e.decode(data) if data is not None else None

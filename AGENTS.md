@@ -97,6 +97,18 @@ lists any that answer under "Manufacturer readings". If one answers, confirm it:
 read near ambient after sitting overnight and 70-95 °C after a drive. Then set
 `confirmed=True` on that entry and delete the variants that did not answer.
 
+**Found on the owner's 2010 (live session, 2026-12-10):** engine computer 7E0, service 22
+B010, two bytes, e.g. `21 62`. It answers only after a tester present that asks for a reply
+(`3E01`; the engine computer refuses `3E00` with 7F 3E 12), and it moved with coolant with a
+lag (fan cycle), in steps of 12 counts. Logged raw on every drive as `x_trans_temp_b010`.
+The scale is not settled: first byte in °C gives about 91 °F warm; both bytes / 64 gives about
+134 °F. A cold start (fluid at outside air temperature) decides it. Nothing answers at 7E1:
+on the 2010 the engine computer runs the 42RLE.
+
+The same wake-up opens about 1,800 other service-22 items in the engine computer (blocks 01-07,
+11, 20, 2A, 30, 80, 9E, 9F, B0, B1, D0). The ABS module answers at 784 (replies 785) with
+service 21 and 1A only, and its multi-frame replies need `ATFCSH784 ATFCSD300000 ATFCSM1`.
+
 If none answers, find it on the truck:
 
 1. Cold (sat overnight), key on, engine off: `scan --out scans/cold.json --label cold`.

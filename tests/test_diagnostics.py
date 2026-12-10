@@ -285,7 +285,8 @@ def test_manufacturer_readings(elm, clock):
 
     clock.t = 200  # warm: coolant 96 °C, simulated fluids at 86 °C
     found = {x["key"]: x for x in extras.probe(elm)}
-    assert set(found) == {"trans_temp", "trans_temp_04fe", "oil_temp", "oil_pressure"}
+    assert set(found) == {"trans_temp", "trans_temp_04fe", "oil_temp", "oil_pressure", "trans_temp_b010"}
+    assert found["trans_temp_b010"]["request"] == "7E0 22B010"  # answered because probe woke the module
     assert found["trans_temp"]["value"] == 86 and found["trans_temp"]["request"] == "7E1 2130"
     assert found["trans_temp_04fe"]["value"] == 86
     assert found["oil_temp"]["value"] == pytest.approx(96, abs=1.5)
@@ -295,8 +296,9 @@ def test_manufacturer_readings(elm, clock):
     md = report.to_markdown(report.build_report(elm))
     assert "## Manufacturer readings" in md and "Transmission fluid temperature" in md
     # An answer that decodes to nonsense is dropped, not reported.
-    assert extras.EXTRAS[0].decode([0] * 11 + [255]) is None
-    assert extras.EXTRAS[0].decode([0, 1]) is None
+    trans = next(e for e in extras.EXTRAS if e.key == "trans_temp")
+    assert trans.decode([0] * 11 + [255]) is None
+    assert trans.decode([0, 1]) is None
 
 
 def test_new_standard_pids(elm, clock):

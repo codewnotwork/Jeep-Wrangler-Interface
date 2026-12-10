@@ -126,7 +126,55 @@ def test_progress_text_counts_items_asked():
     state["sweep_next"] = survey.SWEEP_FIRST + 64
     m = survey._module(state, 0x7E0, 0x7E8)
     m["done"]["21"] = True
-    m["next"]["22"] = 0x1000
+    m["b22"] = {"probe": 256, "live": [0x02, 0xB0]}  # blocks found; the first one read
+    m["next"]["22"] = 256
     m["items"] = {"21:01": "00"}
     text = survey.progress_text(state)
-    assert "addresses 64/248" in text and "items asked 4,352/65,792" in text and "1 answered" in text
+    assert "addresses 64/2048" in text and "items asked 1,536/1,792" in text and "1 answered" in text
+
+
+def test_first_version_survey_is_carried_forward(tmp_path, monkeypatch):
+    """A finished v1 survey keeps what it found, sweeps the addresses it skipped, and
+    asks service 22 again with a wake-up first (the truck's B0xx block needs one)."""
+    monkeypatch.setattr(survey, "SWEEP_FIRST", 0x6F8)
+    monkeypatch.setattr(survey, "BLOCK_PROBES", (0x00, 0x10))
+    v1 = survey.new_state()
+    v1.pop("sweep_skip")
+    v1.update(schema="wrangler-survey/1", stage="watch", watch_passes=1, sweep_mode="all", bus={"ids": {}},
+              sweep_next=0x7F8)
+    m = survey._module(v1, 0x7E0, 0x7E8)
+    m.pop("b22")
+    m["done"] = {"ident": True, "21": True, "22": True}
+    m["next"] = {"21": 256, "22": 65536}
+    m["items"] = {"21:2D": "00"}
+    m["refused"] = {"22:B010": "12", "21:99": "22"}
+    state_path = tmp_path / "state.json"
+    state_path.write_text(json.dumps(v1))
+
+    state = survey.load_state(state_path)
+    assert state["schema"] == survey.SCHEMA and state["stage"] == "map" and state["watch_passes"] == 0
+    assert state["sweep_skip"] == [[0x700, 0x7F7]] and state["sweep_next"] == 0x6F8
+    mod = state["modules"]["7E0"]
+    assert mod["items"] == {"21:2D": "00"} and mod["refused"] == {"21:99": "22"} and not mod["done"]["22"]
+
+    elm = connected(ParkedVehicle())
+    folder = tmp_path / "d"
+    folder.mkdir()
+    holder = {}
+    job = survey.Survey(elm, state_path, folder, keep_going=lambda: holder["job"].state["stage"] != "watch")
+    holder["job"] = job
+    job.run(lambda ctx: True)
+    state = json.loads(state_path.read_text())
+    assert state["stage"] == "watch"
+    mod = state["modules"]["7E0"]
+    assert 0xB0 in mod["b22"]["live"]
+    assert mod["items"]["22:B010"] and mod["items"]["21:2D"] == "00"
+    assert all(not (0x700 <= int(k, 16) <= 0x7F7) for k in state["modules"] if k not in ("7E0", "740", "7E1"))
+
+
+def test_talker_wakes_the_module_first():
+    vehicle = ParkedVehicle()
+    elm = connected(vehicle)
+    with survey.Talker(elm, 0x7E0, 0x7E8) as t:
+        assert t.ask("22B010")[0] == "ok"
+    assert 0x7E0 in elm.transport.woken
