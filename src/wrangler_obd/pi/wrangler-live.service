@@ -1,0 +1,13 @@
+[Unit]
+Description=Wrangler live console (read-only requests to the truck; pauses the logger)
+Conflicts=wrangler-logger.service
+After=wrangler-logger.service
+
+[Service]
+Type=simple
+Environment=PYTHONPATH=/opt/wrangler/src
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/usr/bin/python3 -m wrangler_obd.live serve --config /etc/wrangler-logger.json
+# However the session ends (idle, time limit, stop, crash), the logger comes back.
+ExecStopPost=/bin/systemctl --no-block start wrangler-logger.service
+Restart=no

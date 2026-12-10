@@ -161,10 +161,28 @@ def local_mac() -> str:
 def package_files() -> dict[str, bytes]:
     """The files the Pi needs: this app's Python modules (the same version as the PC's)."""
     files = {f"wrangler_obd/{p.name}": p.read_bytes() for p in sorted(PACKAGE_DIR.glob("*.py"))}
-    for name in ("install.sh", "wrangler-logger.service"):
+    for name in ("install.sh", "wrangler-logger.service", "wrangler-live.service"):
         data = resources.files("wrangler_obd").joinpath("pi", name).read_bytes()
         files[f"pi/{name}"] = data.replace(b"\r\n", b"\n")  # a Windows copy may have CRLF line ends; bash can't run those
     return files
+
+
+def pc_public_key(echo: Callable[[str], None] = print, home: Path | None = None) -> str:
+    """This PC's SSH public key, made once if there is none (so the PC can log in to the Pi
+    without the password, for live sessions). Empty if this PC has no ssh-keygen."""
+    ssh_dir = (home or Path.home()) / ".ssh"
+    for name in ("id_ed25519.pub", "id_ecdsa.pub", "id_rsa.pub"):
+        if (ssh_dir / name).exists():
+            return (ssh_dir / name).read_text(encoding="utf-8").strip()
+    try:
+        ssh_dir.mkdir(mode=0o700, exist_ok=True)
+        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "wrangler-pc",
+                        "-f", str(ssh_dir / "id_ed25519")], capture_output=True, timeout=60, check=True,
+                       creationflags=0x08000000 if platform.system() == "Windows" else 0)
+        echo("Made a login key for this PC (for live sessions with the Pi).")
+        return (ssh_dir / "id_ed25519.pub").read_text(encoding="utf-8").strip()
+    except (OSError, subprocess.SubprocessError):
+        return ""
 
 
 def logger_config(data_dir: Path, power: str, settings: dict, speed_factor: float, wake_mac: str = "") -> dict:
@@ -182,7 +200,8 @@ def logger_config(data_dir: Path, power: str, settings: dict, speed_factor: floa
 
 def install(host: str, user: str, password: str, power: str, data_dir: Path, settings: dict,
             speed_factor: float, echo: Callable[[str], None] = print,
-            connect: Callable[..., Remote] | None = None, wake_mac: str = "") -> None:
+            connect: Callable[..., Remote] | None = None, wake_mac: str = "",
+            pc_key: Callable[[], str] | None = None) -> None:
     host, user, wake_mac = host.strip(), user.strip(), wake_mac.strip()
     if wake_mac and sync.parse_mac(wake_mac) is None:
         raise SetupError(f"{wake_mac!r} doesn't look like a network card address (like A1-B2-C3-D4-E5-F6)")
@@ -201,6 +220,15 @@ def install(host: str, user: str, password: str, power: str, data_dir: Path, set
         if wake_mac:
             echo(f"The Pi will wake this PC ({wake_mac}) when it has drives to send.")
         remote.put(json.dumps(config, indent=2).encode(), f"{REMOTE_TMP}/wrangler-logger.json")
+        key = (pc_key or (lambda: pc_public_key(echo)))()
+        if key:
+            # Lets this PC log in to the Pi without the password (live sessions). Added once.
+            remote.put((key + "\n").encode(), f"{REMOTE_TMP}/pc-key.pub")
+            remote.run(f"mkdir -p ~/.ssh && chmod 700 ~/.ssh && touch ~/.ssh/authorized_keys && "
+                       f"(grep -qxF \"$(cat {REMOTE_TMP}/pc-key.pub)\" ~/.ssh/authorized_keys || "
+                       f"cat {REMOTE_TMP}/pc-key.pub >> ~/.ssh/authorized_keys) && chmod 600 ~/.ssh/authorized_keys",
+                       echo=lambda _: None)
+            echo("This PC can now reach the Pi for live sessions without the password.")
         echo(f"Running the setup on the Pi (power board: {power}). This can take 5 to 15 minutes…")
         args = " ".join(shlex.quote(a) for a in ["--power", power])
         # sudo reads the password from the first line of input, so it never appears in a command line.

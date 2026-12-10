@@ -146,3 +146,33 @@ you sign in, so after a Windows Update restart, turn on Settings > Accounts > Si
   a few minutes resets them.
 - Installer: `wrangler_obd/pisetup.py` (SSH via `paramiko`, installed on first
   use) and `wrangler_obd/pi/install.sh`.
+
+## Live sessions (hands-on, read-only)
+
+For exploring the truck's data with the Jeep idling in the driveway: a person
+(or Claude, working through the PC) sends one request at a time and sees the
+truck's answer within seconds.
+
+**Setup:** nothing extra. "Install on Pi" from the PC installs the live
+service, lets the Pi's user start and stop it without a password, and gives the
+PC a login key for the Pi (made once, in the PC user's `.ssh` folder), so
+`ssh <user>@<pi address>` from that PC no longer asks for the password.
+
+**A session**, from the PC:
+
+    ssh bryandew@10.0.0.29 "sudo systemctl start wrangler-live"
+    ssh bryandew@10.0.0.29 "python3 -m wrangler_obd.live ask ATSH7E0 2101 2102"
+    ssh bryandew@10.0.0.29 "sudo systemctl stop wrangler-live"
+
+(`PYTHONPATH=/opt/wrangler/src` may be needed in front of `python3`.)
+
+- Starting a session pauses the logger (a drive in progress is saved first).
+  Stopping it, 10 minutes without a request, or 2 hours in all, starts the
+  logger again.
+- Only read-only requests reach the truck: services 01-03, 05-07, 09, 0A, 18,
+  19, 1A, 21, 22, 3E, and 10 01 / 10 81 (stay in the normal session). Anything
+  that writes, clears codes, resets, changes session or asks for security
+  access is refused before it is sent, and so are adapter commands that change
+  the adapter's stored settings or send raw frames (`STPX`). `monitor N`
+  listens to the bus for N seconds (60 at most).
+- Every request and answer is logged in `/var/lib/wrangler/live/`.
