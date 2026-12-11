@@ -11,6 +11,7 @@ import random
 import time
 from typing import Callable
 
+from . import vehicles
 from .pids import PIDS
 
 DEFAULT_VIN = "1J4AA2D10AL000000"  # placeholder JK-style VIN, not a real vehicle
@@ -216,8 +217,10 @@ class SimulatedTransport:
         self.headers = False
         #: Frames the simulated modules broadcast to each other, shown by ATMA.
         self.bus_frames = ["1A0 08 00 12 34 56 78 9A BC", "2C2 00 00 05 7D", "1A0 08 00 12 34 56 78 9A BD"]
-        #: Modules that answer diagnostic requests (request id -> reply id).
-        self.modules = {0x7E0: 0x7E8, 0x7E1: 0x7E9, 0x740: 0x748}
+        #: Modules that answer diagnostic requests (request id -> reply id). The transmission
+        #: computer sits where the active vehicle profile says (7E1 Jeep, 7E2 Trax).
+        self.trans = vehicles.current().transmission
+        self.modules = {0x7E0: 0x7E8, self.trans: self.trans + 8, 0x740: 0x748}
         self._supported = {p.pid for p in PIDS.values()} | {0x01, 0x03}
         #: Modules woken with tester present (3E 01) since the last adapter reset.
         self.woken: set[int] = set()
@@ -394,6 +397,8 @@ class SimulatedTransport:
             (0x7E1, 0x21, 0x30): [0] * 11 + [int(coolant * 0.9) + 50],
             (0x7E1, 0x21, 0x31): [0x03],                               # something that does not change
             (0x7E1, 0x22, 0x04FE): [int(coolant * 0.9) + 40],
+            # Trax (GM 6-speed): transmission fluid temperature at 7E2, 22 1940, one byte minus 40.
+            (0x7E2, 0x22, 0x1940): [int(coolant * 0.9) + 40],
             # Engine oil temperature is byte 7: value * 9/5 - 83 °F.
             (0x7E0, 0x21, 0x2D): [0] * 7 + [int((coolant * 1.8 + 32 + 83) * 5 / 9)],
             (0x7E0, 0x22, 0x022A): [69],                               # oil pressure, 40 psi
@@ -412,7 +417,7 @@ class SimulatedTransport:
         if data is None:
             if self.header == 0x740 and service == 0x21:
                 return self._reply([0x7F, service, 0x11])  # service not supported
-            return self._reply([0x7F, service, 0x31]) if self.header in (0x7E0, 0x7E1, 0x740) else "NO DATA"
+            return self._reply([0x7F, service, 0x31]) if self.header in (0x7E0, self.trans, 0x740) else "NO DATA"
         return self._reply([service + 0x40, *bytes.fromhex(rest), *data])
 
     def _at(self, cmd: str) -> str:

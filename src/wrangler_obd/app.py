@@ -26,7 +26,7 @@ from importlib import resources
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-from . import cli, drives, economy, pisetup, receiver, updater
+from . import cli, drives, economy, pisetup, receiver, updater, vehicles
 from .elm327 import Elm327, ElmError
 from .monitor import Monitor
 from .simulator import SimulatedTransport
@@ -52,7 +52,9 @@ APP_DIR = Path(__file__).resolve().parents[2]
 
 
 def default_data_dir() -> Path:
-    return Path.home() / "Documents" / "jeep-data"
+    """Documents/jeep-data for the Jeep, Documents/trax-data for the Trax: each car keeps its own
+    recordings, settings, dashboard layout and progress."""
+    return Path.home() / "Documents" / vehicles.current().data_folder
 
 
 def list_ports() -> list[dict]:
@@ -205,6 +207,8 @@ class App:
     def settings(self) -> dict:
         """Tire diameters in inches (on the truck, and what the PCM is set up for), and auto-update."""
         out = dict(DEFAULT_SETTINGS)
+        stock = vehicles.current().tire_in
+        out["tire_in"] = out["pcm_tire_in"] = stock
         try:
             saved = json.loads(self._settings_file().read_text(encoding="utf-8"))
         except (OSError, ValueError):
@@ -461,7 +465,7 @@ class App:
 
     def make_zip(self) -> Path:
         stamp = f"{datetime.now():%Y-%m-%d %H%M}"
-        target = self.data_dir.parent / f"jeep-data {stamp}"
+        target = self.data_dir.parent / f"{self.data_dir.name} {stamp}"
         return Path(shutil.make_archive(str(target), "zip", root_dir=self.data_dir))
 
     def open_folder(self, path: Path | None = None) -> None:
@@ -478,7 +482,10 @@ class App:
             subprocess.Popen(["xdg-open", str(path.parent if path.is_file() else path)])
 
     def state(self) -> dict:
+        v = vehicles.current()
         return {
+            # The Pi logger tab is Jeep-only until the receiver can tell two cars' drives apart.
+            "app": {"title": v.app_title, "vehicle": v.key, "name": v.name, "pi_logger": v.key == "jeep"},
             "connected": self.elm is not None, "port": self.port, "vehicle": self.vehicle,
             "job": self.job.as_dict() if self.job else None,
             "progress": self.progress, "data_dir": str(self.data_dir),
@@ -679,7 +686,11 @@ def _watchdog(app: App, server: ThreadingHTTPServer) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
-    no_browser = "--no-browser" in (argv or sys.argv[1:])
+    args = list(argv if argv is not None else sys.argv[1:])
+    no_browser = "--no-browser" in args
+    if "--vehicle" in args:
+        i = args.index("--vehicle")
+        vehicles.use(args[i + 1] if i + 1 < len(args) else None)
     app = App()
     server = serve(app)
     if (app.data_dir / receiver.PAIRING_FILE).exists():
@@ -692,7 +703,7 @@ def main(argv: list[str] | None = None) -> int:
     if not no_browser:
         threading.Timer(0.5, webbrowser.open, args=(url,)).start()
     if sys.stdout:
-        print(f"Wrangler Diagnostics is running at {url}  (close this window to quit)")
+        print(f"{vehicles.current().app_title} is running at {url}  (close this window to quit)")
     try:
         server.serve_forever()
     except KeyboardInterrupt:

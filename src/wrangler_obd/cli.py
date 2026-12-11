@@ -10,6 +10,7 @@ import time
 
 from . import alerts, economy, idle as idle_mod, pedal as pedal_mod, report as report_mod, scan as scan_mod
 from . import dtc as dtc_mod
+from . import vehicles
 from .elm327 import Elm327, ElmError
 from .logger import CsvLogger, record
 from .pids import DEFAULT_LIVE, PIDS, PIDS_BY_NUMBER, to_imperial
@@ -312,6 +313,8 @@ def build_parser() -> argparse.ArgumentParser:
     conn.add_argument("--sim", action="store_true", help="use the built-in simulator instead of a real adapter")
     conn.add_argument("--timeout", type=float, default=5.0, help="seconds to wait for each reply")
     parser.add_argument("--metric", action="store_true", help="show °C, km/h, kPa instead of US units")
+    parser.add_argument("--vehicle", choices=sorted(vehicles.VEHICLES), default=vehicles.DEFAULT,
+                        help="which car's profile to use: its report name, module addresses and extra readings (default: jeep)")
 
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("info", help="adapter, protocol, VIN, battery and check engine light")
@@ -372,6 +375,7 @@ COMMANDS = {
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    vehicles.use(args.vehicle)
     if args.command == "ports":
         return cmd_ports()
     try:

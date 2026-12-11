@@ -17,9 +17,16 @@ import time
 from datetime import datetime, timezone
 from typing import Callable
 
+from . import vehicles
 from .elm327 import ENGINE, TRANSMISSION, Elm327
 
+#: The Jeep's addresses. ``address`` gives the ones for the vehicle profile in use.
 MODULES = {"engine": ENGINE, "trans": TRANSMISSION}
+
+
+def address(module: str) -> int:
+    v = vehicles.current()
+    return {"engine": v.engine, "trans": v.transmission}[module]
 CONTEXT_PIDS = ["coolant_temp", "intake_temp", "ambient_temp", "rpm"]
 
 
@@ -36,7 +43,7 @@ def scan(
     width = 2 if service == 0x21 else 4
     elm.fast = True
     try:
-        with elm.ecu(MODULES[module]):
+        with elm.ecu(address(module)):
             for n, ident in enumerate(range(start, end + 1), 1):
                 data = elm.read_data(service, ident)
                 if data is not None:

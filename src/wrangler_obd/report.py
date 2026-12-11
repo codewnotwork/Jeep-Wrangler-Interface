@@ -13,13 +13,12 @@ import statistics
 from datetime import datetime, timezone
 from typing import Iterable, Mapping
 
-from . import __version__, alerts, extras
+from . import __version__, alerts, extras, vehicles
 from . import dtc as dtc_mod
 from .elm327 import DtcReport, Elm327, ElmError
 from .pids import PIDS
 
 SCHEMA = "wrangler-obd-report/1"
-VEHICLE = "2010 Jeep Wrangler JK 2-door, 3.8L V6 (EGH)"
 
 #: Readings that barely change during a drive. They are in the snapshot but
 #: left out of the recorded log so the fast-moving ones are sampled more often.
@@ -32,7 +31,7 @@ def _label(key: str) -> tuple[str, str]:
     """(name, unit) for a standard PID key or an ``x_`` manufacturer reading."""
     if key in PIDS:
         return PIDS[key].name, PIDS[key].unit
-    for e in extras.EXTRAS:
+    for e in extras.active():
         if key == f"x_{e.key}":
             return e.name, e.unit
     return key, ""
@@ -71,7 +70,7 @@ def summarize_log(samples: Iterable, duration_s: float | None = None) -> dict:
 
     def collect(part: list[Sample]) -> dict:
         out = {}
-        for key in list(PIDS) + [f"x_{e.key}" for e in extras.EXTRAS]:
+        for key in list(PIDS) + [f"x_{e.key}" for e in extras.active()]:
             vals = [r[key] for r in part if key in r]
             if vals:
                 out[key] = _stats(vals)
@@ -209,7 +208,7 @@ def assemble_report(
         "tool_version": __version__,
         "units": "metric (°C, km/h, kPa, g/s, km)",
         "vehicle": {
-            "description": VEHICLE,
+            "description": vehicles.current().description,
             "vin": info.get("vin"),
             "protocol": info.get("protocol") or None,
             "adapter": info.get("adapter") or None,
@@ -255,7 +254,7 @@ def offline_report(log_summary: dict, log_file: str, notes: str = "", fuel_econo
         "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "tool_version": __version__,
         "units": "metric (°C, km/h, kPa, g/s, km)",
-        "vehicle": {"description": VEHICLE, "vin": None, "protocol": "not read (connection lost before saving)",
+        "vehicle": {"description": vehicles.current().description, "vin": None, "protocol": "not read (connection lost before saving)",
                     "adapter": None, "battery_voltage_at_port": None},
         "owner_notes": notes,
         "check_engine_light_on": None,
