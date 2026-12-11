@@ -152,7 +152,7 @@
 </head>
 <body>
 <header>
-  <h1>Wrangler Diagnostics</h1>
+  <h1 id="app-title">Wrangler Diagnostics</h1>
   <span id="conn" class="pill">Not connected</span>
   <div class="gauges" id="gauges" hidden>
     <div class="gauge"><b id="g-rpm">–</b><span>RPM</span></div>
@@ -165,7 +165,7 @@
 <div class="top">
     <section class="card" id="step-connect">
       <h2>Connect to the truck <span class="when">Key on</span></h2>
-      <p>Plug the OBDLink into the port under the dash (left of the steering column) and into this laptop, then turn the key to ON.</p>
+      <p id="connect-hint">Plug the OBDLink into the port under the dash (left of the steering column) and into this laptop, then turn the key to ON.</p>
       <div class="row">
         <select id="port"></select>
         <button id="refresh">Refresh list</button>
@@ -406,6 +406,17 @@ async function loadPorts() {
 
 function render() {
   if (!state) return;
+  const a = state.app || {};
+  if (a.title && $("app-title").textContent !== a.title) {
+    $("app-title").textContent = a.title; document.title = a.title;
+  }
+  if (a.vehicle && a.vehicle !== "jeep") {
+    $("connect-hint").textContent = `Plug the OBDLink into the port under the dash on the driver's side and into this laptop, then turn the key to ON.`;
+  }
+  if (a.pi_logger === false) {
+    $("tab-pi").hidden = true;
+    if ($("tab-pi").classList.contains("on")) $("tab-dash").click();
+  }
   const busy = (state.job && state.job.running) || state.monitoring;
   const v = state.vehicle || {};
   $("conn").textContent = state.connected ? (v.simulator ? "Simulator" : `Connected on ${state.port}`) : "Not connected";

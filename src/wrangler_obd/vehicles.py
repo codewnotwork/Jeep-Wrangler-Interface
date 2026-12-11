@@ -1,0 +1,64 @@
+"""Vehicle profiles: what differs between the cars this tool is used on.
+
+Everything that only reads standard OBD-II data works the same on any car.
+What changes from car to car is collected here: the name written into the
+reports, where the app keeps its files, the address of the transmission
+computer, and which manufacturer readings to try (see ``extras.py``).
+
+One profile is active at a time. The Jeep is the default, so anything that
+does not choose a profile (the in-Jeep Pi, older settings, the tests)
+behaves exactly as before. Choose another with ``--vehicle trax`` on the
+command line, ``"vehicle": "trax"`` in the Pi logger's config, or the
+``Trax Diagnostics.pyw`` launcher.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class Vehicle:
+    key: str
+    name: str            #: short name for buttons and messages, e.g. "Jeep"
+    description: str     #: written into every report
+    app_title: str
+    data_folder: str     #: under Documents, e.g. "jeep-data"
+    drive_label: str     #: Pi drive folders end with this, e.g. "jeep drive"
+    engine: int          #: engine computer request address
+    transmission: int    #: transmission computer request address
+    tire_in: float       #: stock tire diameter, the app's default for both tire boxes
+    verified: bool       #: False while the details above are still assumptions
+
+
+VEHICLES: dict[str, Vehicle] = {
+    "jeep": Vehicle(
+        key="jeep", name="Jeep", description="2010 Jeep Wrangler JK 2-door, 3.8L V6 (EGH)",
+        app_title="Wrangler Diagnostics", data_folder="jeep-data", drive_label="jeep drive",
+        engine=0x7E0, transmission=0x7E1, tire_in=33.0, verified=True,
+    ),
+    # Not yet checked on the car: engine, transmission and addresses are the usual ones for
+    # this model (see TRAX in extras.py). Confirm with the VIN and a first connection.
+    "trax": Vehicle(
+        key="trax", name="Trax", description="2019 Chevrolet Trax AWD, 1.4L turbo I4 (LUV), 6-speed automatic (6T40 family)",
+        app_title="Trax Diagnostics", data_folder="trax-data", drive_label="trax drive",
+        engine=0x7E0, transmission=0x7E2, tire_in=27.3, verified=False,
+    ),
+}
+
+DEFAULT = "jeep"
+_current = VEHICLES[DEFAULT]
+
+
+def current() -> Vehicle:
+    return _current
+
+
+def use(key: str | None) -> Vehicle:
+    """Make ``key`` the active profile (``None`` or "" means the default). Returns it."""
+    global _current
+    key = (key or DEFAULT).strip().lower()
+    if key not in VEHICLES:
+        raise ValueError(f"unknown vehicle {key!r}; choose one of: {', '.join(VEHICLES)}")
+    _current = VEHICLES[key]
+    return _current

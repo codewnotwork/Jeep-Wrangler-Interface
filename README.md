@@ -67,6 +67,25 @@ The app runs only on this computer (it is a small local web server, nothing is s
 anywhere) and closes by itself a couple of minutes after its browser tab is closed. The
 first time, run `pip install -e .` in this folder once so `pyserial` is installed.
 
+## Second vehicle: 2019 Chevy Trax
+
+The same app also works on a **2019 Chevrolet Trax** (1.4L turbo, 6-speed automatic, AWD).
+Double-click **`Trax Diagnostics.pyw`** (or `Trax Diagnostics.bat` to see errors) instead
+of the Wrangler launcher. It is the same app with the Trax profile, so:
+
+- recordings, settings, dashboard layout and progress go in `Documents\trax-data`, kept
+  apart from the Jeep's `Documents\jeep-data`;
+- reports name the Trax, and the transmission computer is asked for at **7E2** (GM's
+  usual address) instead of the Jeep's 7E1;
+- the manufacturer readings tried are the Trax list in `extras.py` (for now only
+  transmission fluid temperature, `22 1940` on 7E2, **not yet confirmed on the car**);
+- the In-Jeep logger tab is hidden until the drive receiver can tell two cars apart.
+
+On the command line, add `--vehicle trax` (for example
+`python -m wrangler_obd --port COM3 --vehicle trax report --out reports/trax-baseline`).
+On a Pi logger, `"vehicle": "trax"` in its config does the same. Profiles live in
+`vehicles.py`; the Jeep is the default everywhere, so nothing changes for the Jeep.
+
 ## In-Jeep logger (Raspberry Pi)
 
 A Raspberry Pi (4 Model B 1 GB, 3, Zero 2 W or Zero W) with a LiFePO4wered/Pi+ power board can live in the Jeep,
@@ -238,7 +257,8 @@ print(elm.read_dtcs())
 - `economy.py`: fuel use and mpg estimate from MAP, RPM and intake temperature
 - `drives.py`: one summary line per drive (mpg estimate, warm-up, fuel corrections) and the drive history
 - `battery.py`: resting and cranking voltage check at engine start
-- `extras.py`: Chrysler-specific readings to try (from the OBDb signal set)
+- `vehicles.py`: vehicle profiles (Jeep, Trax): report name, data folder, module addresses
+- `extras.py`: manufacturer readings to try, one list per vehicle (Jeep list from the OBDb signal set)
 - `scan.py`: finds manufacturer data items (services 21 and 22) on one module
 - `pedal.py`: pedal-to-throttle curve
 - `app.py`, `app.html`: the point-and-click app (local web page)

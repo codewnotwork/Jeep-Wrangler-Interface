@@ -5,6 +5,13 @@ diagnose a **2010 Jeep Wrangler JK, 2-door, 3.8L V6, 42RLE automatic** with this
 The owner is not a programmer. Run the commands for them, read the output files, and
 explain what you find in plain language.
 
+**Second vehicle.** The owner's household also has a **2019 Chevrolet Trax** (1.4L turbo
+LUV, 6-speed automatic, AWD, no auto stop/start). Pass `--vehicle trax` to every command
+for it (or use `Trax Diagnostics.pyw`, which saves under `Documents/trax-data`). Everything
+in the playbooks below about the 3.8L, the 42RLE, banks and 7E1 is Jeep-only; the Trax is a
+four-cylinder (one bank) whose transmission computer should answer at 7E2. Its extra readings
+in `extras.py` (`TRAX`) are unconfirmed candidates. The ground rules apply to both cars.
+
 ## Ground rules
 
 - Everything here except `clear` only reads from the truck. Never run `clear` unless the

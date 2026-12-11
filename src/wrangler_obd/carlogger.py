@@ -43,7 +43,7 @@ from glob import glob
 from pathlib import Path
 from typing import Callable
 
-from . import __version__, economy, report, scan as scan_mod, survey as survey_mod, sync
+from . import __version__, economy, report, scan as scan_mod, survey as survey_mod, sync, vehicles
 from .elm327 import Elm327, ElmError
 from .monitor import Monitor
 from .transport import SerialTransport, TransportError
@@ -51,6 +51,9 @@ from .transport import SerialTransport, TransportError
 log = logging.getLogger("wrangler-logger")
 
 DEFAULTS: dict = {
+    #: Vehicle profile (see vehicles.py): "jeep" or "trax". Sets the report name, the
+    #: transmission computer's address and which manufacturer readings are tried.
+    "vehicle": "jeep",
     "data_dir": "/var/lib/wrangler",
     "port": "auto",              #: serial device of the OBDLink, or "auto"
     "power": "none",             #: "lifepo4wered", "gpio:<pin>" (low = power lost) or "none"
@@ -856,6 +859,7 @@ def main(argv: list[str] | None = None) -> int:
     cfg = load_config(args.config)
     if args.data_dir:
         cfg["data_dir"] = args.data_dir
+    vehicles.use(cfg.get("vehicle"))
     open_elm = None
     if args.sim:
         from .simulator import SimulatedTransport

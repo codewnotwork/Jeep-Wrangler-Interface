@@ -100,7 +100,7 @@ class Monitor:
         # Save the one-shot data now, so a dropped connection later can't lose it.
         self.start_info = report.read_vehicle(self.elm, manufacturer)
         answered = {x["key"] for x in manufacturer}
-        found = [e for e in extras.EXTRAS if e.key in answered]
+        found = [e for e in extras.active() if e.key in answered]
         self.catalog = [{"key": k, "name": PIDS[k].name, "unit": PIDS[k].unit} for k in keys]
         self.catalog += [{"key": f"x_{e.key}", "name": f"{e.name} (unconfirmed)", "unit": e.unit} for e in found]
         dtcs = self.start_info.get("dtcs")

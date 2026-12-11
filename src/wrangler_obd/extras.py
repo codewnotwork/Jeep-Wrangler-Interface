@@ -8,6 +8,9 @@ candidate: it is asked for once, and reported only if the truck answers.
 
 Mark an entry ``confirmed=True`` once it has been checked on the truck
 against something independent (an infrared thermometer, a gauge, a scan tool).
+
+Each vehicle profile (``vehicles.py``) has its own list: ``EXTRAS`` is the
+Jeep's, ``TRAX`` the Chevy Trax's, and ``active()`` gives the one in use.
 """
 
 from __future__ import annotations
@@ -15,6 +18,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Sequence
 
+from . import vehicles
 from .elm327 import ENGINE, TRANSMISSION, Elm327, ElmError
 
 
@@ -64,6 +68,21 @@ EXTRAS = [
     Extra("injector_ms_cyl4", "Injector pulse width, cylinder 4", ENGINE, 0x22, 0x0237, 0, 4, 0.001, 0, "ms", 0, 50),
 ]
 
+#: 2019 Chevrolet Trax 1.4T with the 6-speed automatic. GM puts the transmission computer at
+#: 7E2 (replies 7EA). Starting points from the GM community PID lists, none tried on the car
+#: yet: confirm each with a cold start (it should begin near outside air temperature).
+TRAX = [
+    Extra("trans_temp", "Transmission fluid temperature (22 1940)", 0x7E2, 0x22, 0x1940,
+          0, 1, 1, -40, "°C", -40, 160),
+]
+
+_BY_VEHICLE = {"jeep": EXTRAS, "trax": TRAX}
+
+
+def active() -> list[Extra]:
+    """The candidate readings for the vehicle profile in use."""
+    return _BY_VEHICLE.get(vehicles.current().key, [])
+
 
 def wake(elm: Elm327) -> None:
     """Tester present, reply wanted (3E 01). The 2010 engine computer refuses many of its
@@ -77,8 +96,9 @@ def wake(elm: Elm327) -> None:
 def probe(elm: Elm327) -> list[dict]:
     """Ask for every candidate once. Returns the ones the truck answered sensibly."""
     found = []
-    for module in (ENGINE, TRANSMISSION):
-        wanted = [e for e in EXTRAS if e.module == module]
+    candidates = active()
+    for module in sorted({e.module for e in candidates}):
+        wanted = [e for e in candidates if e.module == module]
         try:
             with elm.ecu(module):
                 wake(elm)
