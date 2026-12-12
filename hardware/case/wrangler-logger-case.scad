@@ -35,26 +35,30 @@ port_clr = 0.8;            // all-round clearance around each port
 // microSD (under the PCB at the -X end)
 sd_y = 28;
 
-/* ---------------- LiFePO4wered/Pi+ (rev 8, 18650) ---------------- */
-// Pi-Zero-sized board over the GPIO header, battery strip beyond the
-// Pi's header edge. 77.5 x 52 mm. Top of board ~14 mm above Pi PCB bottom.
-pp_x0 = 0;  pp_x1 = 77.5;      // extends toward the USB end (assumed)
-pp_y0 = 26; pp_y1 = 78;
+/* ---------------- LiFePO4wered/Pi+ (18650) ---------------- */
+// Measured on Bryan's board (calipers, 2026-12-12): Pi-Zero-sized board over
+// the GPIO header, 18650 holder beyond the Pi's header edge. The board can
+// stick out up to ~3-4 mm past the Pi's SD-card end; the holder ends ~75 mm
+// from that end. Top of board ~14 mm above Pi PCB bottom, and the GPIO pins
+// and screw heads stand ~3 mm above the board. Power input is MICRO-USB on
+// this board, facing the SD-card end, next to the side-facing button.
+pp_x0 = -3.5; pp_x1 = 66;
+pp_y0 = 24.5; pp_y1 = 78;      // holder outer edge ~76-78 mm from the Pi's front edge
 pp_top = pi_z + 14;
 pp_bot = pp_top - 1.6;
 batt_bot = pi_z - 7.5;         // 18650 bottom
 batt_d = 18.6;
 
 // Opening in the SD-end wall at power-board level for the board's
-// USB-C input, side-facing on/off button and LEDs.
-// CONFIRM against the real board before printing (see README).
-pp_win_y0 = 30; pp_win_y1 = 78;
+// micro-USB input, side-facing on/off button and LEDs. Runs the whole
+// width of the board and holder so the board's overhang can't hit the wall.
+pp_win_y0 = 22; pp_win_y1 = pp_y1 + 2.5;
 pp_win_z0 = pi_top + 1;        // just above the Pi PCB
 
 /* ---------------- enclosure size ---------------- */
-in_x0 = -2.0;  in_x1 = pi_l + 0.3;      // ports sit flush with outside wall
-in_y0 = -1.5;  in_y1 = pp_y1 + 1.5;
-headroom = 4;                           // above power board for LEDs/button
+in_x0 = -4.5;  in_x1 = pi_l + 0.3;      // ports sit flush with outside wall
+in_y0 = -1.5;  in_y1 = pp_y1 + 2.5;
+headroom = 6;                           // above power board: pins/screws stand ~3 mm
 in_h = pp_top + headroom;               // interior height (floor top -> lid)
 
 out_x0 = in_x0 - wall; out_x1 = in_x1 + wall;
@@ -62,26 +66,33 @@ out_y0 = in_y0 - wall; out_y1 = in_y1 + wall;
 corner_r = 3;
 
 /* ---------------- mounting ---------------- */
-flange_len = 12;     // screw / zip-tie flanges on both ends
+flange_len = 16;     // screw / zip-tie flanges on both ends
 flange_w   = 34;
-flange_t   = 3;
+flange_t   = 4;      // flange thickness (from the bed up)
 slot_d     = 4.6;    // fits #8 or M4 screws, or 4.8 mm zip ties
 slot_len   = 7;
 
-// Zip-tie loops under the floor, for strapping the case to a dash bracket
-// or harness. Two strap paths run across the case (along Y). Set false for a
-// flat bottom (Velcro).
-tie_loops = true;
-tie_x     = [18, 68];      // strap paths
-tie_y     = [10, 66];      // loop positions along each path
-tie_w     = 6.0;           // tunnel width (ties up to 5 mm wide)
-tie_h     = 2.4;           // tunnel height
-loop_h    = 4.6;           // loop height below the floor
-loop_len  = 12;
+// Zip-tie grooves across the flat underside, for strapping the case to a
+// dash bracket or harness. Two strap paths run across the case (along Y).
+// The bottom is flat and sits on the bed, so the base prints with no
+// supports. Set false for a plain flat bottom (Velcro).
+tie_grooves = true;
+tie_x       = [16, 72];    // strap paths
+tie_w       = 6.0;         // groove width (ties up to 5 mm wide)
+tie_h       = 1.6;         // groove depth
+under_t     = tie_grooves ? tie_h : 0;   // extra floor under the grooves
+
+// Cable tie-down points: a pair of small slots in each end flange, right
+// beside the wall, so a zip tie can hold the cable a short way from its plug.
+tiedown_w   = 2.6;         // slot size along X (from the wall)
+tiedown_l   = 4.2;         // slot size along Y
+tiedown_gap = 6.5;         // centre-to-centre of the two slots (cable sits between)
+cable_y_sd  = 34;          // power-board micro-USB, SD end
+cable_y_usb = 27;          // OBDLink EX in the upper USB 3 (blue) port
 
 // Lid screw ears on the long sides: M3 (self-tapping into base)
 ear_x = [12, 72];
-case_bot = -floor_t - (tie_loops ? loop_h : 0);   // bottom of the print
+case_bot = -floor_t - under_t;   // bottom of the print (flat)
 ear_w = 10; ear_d = 7; ear_h = 8;
 
 /* ================================================================ */
@@ -97,18 +108,14 @@ module base(){
     difference(){
         union(){
             // shell
-            translate([0,0,-floor_t]) rrect(out_x0,out_y0,out_x1,out_y1,in_h+floor_t);
+            translate([0,0,case_bot]) rrect(out_x0,out_y0,out_x1,out_y1,in_h-case_bot);
             // end flanges
             for (side=[0,1]){
                 fx = side==0 ? out_x0-flange_len : out_x1;
                 cy = (out_y0+out_y1)/2;
                 translate([fx - (side==0?0:corner_r), cy-flange_w/2, case_bot])
-                    rrect(0,0,flange_len+corner_r,flange_w,flange_t-floor_t-case_bot,2);
+                    rrect(0,0,flange_len+corner_r,flange_w,flange_t,2);
             }
-            // zip-tie loops
-            if (tie_loops) for (x=tie_x, y=tie_y)
-                translate([x-(tie_w+5)/2, y, -floor_t-loop_h])
-                    cube([tie_w+5, loop_len, loop_h+0.01]);
             // lid screw ears
             for (x=ear_x, s=[0,1]){
                 y = s==0 ? out_y0-ear_d : out_y1;
@@ -127,22 +134,31 @@ module base(){
             fx = side==0 ? out_x0-flange_len/2-1 : out_x1+flange_len/2+1;
             for (dy=[-flange_w/2+7, flange_w/2-7])
                 translate([fx,(out_y0+out_y1)/2+dy,case_bot-1])
-                    linear_extrude(flange_t-floor_t-case_bot+2) rotate(90) slot2d(slot_len,slot_d);
+                    linear_extrude(flange_t+2) rotate(90) slot2d(slot_len,slot_d);
         }
-        // zip-tie tunnels
-        if (tie_loops) for (x=tie_x)
-            translate([x-tie_w/2, out_y0-1, -floor_t-tie_h])
-                cube([tie_w, out_y1-out_y0+2, tie_h]);
+        // cable tie-down slots beside each end wall
+        for (side=[0,1]){
+            cy = side==0 ? cable_y_sd : cable_y_usb;
+            tx = side==0 ? out_x0-1.2-tiedown_w : out_x1+1.2;
+            for (dy=[-tiedown_gap/2, tiedown_gap/2])
+                translate([tx, cy+dy-tiedown_l/2, case_bot-1])
+                    cube([tiedown_w, tiedown_l, flange_t+2]);
+        }
+        // zip-tie grooves across the underside
+        if (tie_grooves) for (x=tie_x)
+            translate([x-tie_w/2, out_y0-1, case_bot-1])
+                cube([tie_w, out_y1-out_y0+2, tie_h+1]);
         // ear pilot holes (M3 self-tap)
         for (x=ear_x, s=[0,1]){
             y = s==0 ? out_y0-ear_d/2 : out_y1+ear_d/2;
             translate([x,y,in_h-ear_h-1]) cylinder(d=2.6,h=ear_h+2);
         }
 
-        // USB / Ethernet end
+        // USB / Ethernet end (the USB openings run up to the lid)
         for (p=[usb2,usb3,eth])
             translate([in_x1-1, p[0]-p[1]/2-port_clr, pi_top-0.6])
-                cube([wall+2, p[1]+2*port_clr, p[2]+port_clr+0.6+1.0]);
+                cube([wall+2, p[1]+2*port_clr,
+                      p==eth ? p[2]+port_clr+0.6+1.0 : in_h]);
 
         // microSD slot with finger notch
         translate([out_x0-1, sd_y-9, pi_z-6]) cube([wall+2, 18, 7.2]);
@@ -157,8 +173,9 @@ module base(){
             translate([vx, out_y0-1, pi_top+5]) cube([3.2, wall+2, in_h-pi_top-8]);
             translate([vx, in_y1-1, 4])          cube([3.2, wall+2, in_h-8]);
         }
-        // floor vents under the Pi's USB controller / PMIC area
-        for (i=[0:4]) translate([40+i*7, 6, -floor_t-1]) cube([3, 18, floor_t+2]);
+        // floor vents under the Pi's SoC / USB controller area (clear of the
+        // strap grooves)
+        for (i=[0:4]) translate([30+i*7, 6, case_bot-1]) cube([3, 18, -case_bot+2]);
     }
 
     // standoffs
@@ -168,7 +185,7 @@ module base(){
             cylinder(d= gpio_side ? 7.5 : 6, h=standoff_h);
             if (gpio_side){
                 // nut from the power-board screw sits in this pocket
-                translate([0,0,standoff_h-2.6]) cylinder(d=6.0, h=3, $fn=6);
+                translate([0,0,standoff_h-2.6]) cylinder(d=6.3, h=3, $fn=6);
                 translate([0,0,1]) cylinder(d=3.0, h=standoff_h);
             } else {
                 translate([0,0,1]) cylinder(d=2.2, h=standoff_h); // M2.5 self-tap
@@ -193,7 +210,7 @@ module lid(){
             // ears
             for (x=ear_x, s=[0,1]){
                 y = s==0 ? out_y0-ear_d : out_y1;
-                translate([x-ear_w/2, y, 0]) cube([ear_w,ear_d,lid_t+0.5]);
+                translate([x-ear_w/2, y, 0]) cube([ear_w,ear_d,lid_t]);   // flush with the top so the lid lies flat
             }
         }
         for (x=ear_x, s=[0,1]){
@@ -218,12 +235,12 @@ module boards(){
     color("dimgray") translate([-2.5, sd_y-5.5, pi_z-1.4]) cube([15,11,1.2]);
     color("black") translate([27,50,pi_top]) cube([51,5,8.5]);           // header
     color("royalblue",0.85) translate([pp_x0,pp_y0,pp_bot]) cube([pp_x1-pp_x0,pp_y1-pp_y0,1.6]);
-    color("orange") translate([6, pp_y1-batt_d/2-2, batt_bot+batt_d/2])
-        rotate([0,90,0]) cylinder(d=batt_d,h=65);
+    color("dimgray") translate([pp_x0+0.5, pp_y1-21, batt_bot]) cube([75, 21, pp_bot-batt_bot]); // 18650 holder
+    color("silver") for (x=[30,60]) translate([x, 50, pp_top]) cube([2.5,5,3]);              // pin tips
 }
 
 if (part=="base") base();
-else if (part=="lid") lid();
+else if (part=="lid") translate([0,0,lid_t]) mirror([0,0,1]) lid();  // top face on the bed
 else if (part=="print"){
     base();
     translate([0, out_y1-out_y0+25, lid_t]) mirror([0,0,1]) lid();
