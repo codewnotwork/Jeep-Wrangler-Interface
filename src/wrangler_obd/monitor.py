@@ -56,6 +56,9 @@ class Monitor:
         self.analysis: dict = {"causes": [], "coverage": {}, "notes": []}
         self.catalog: list[dict] = []
         self.error: str | None = None
+        #: The error that cut the recording off when the truck stopped answering (key off,
+        #: cable out), for the logger to tell those apart. None otherwise.
+        self.lost_contact: BaseException | None = None
         self.started = time.time()
         self.finished: float | None = None
         self.count = 0
@@ -165,6 +168,7 @@ class Monitor:
                     if spare > 0:
                         self._stop.wait(spare)
         except (ElmError, TransportError) as exc:
+            self.lost_contact = exc
             self.error = f"Lost contact with the truck: {exc}"
         except Exception as exc:  # surface anything unexpected on the page
             self.error = f"Monitoring stopped: {exc!r}"
