@@ -50,6 +50,9 @@ from .transport import SerialTransport, TransportError
 
 log = logging.getLogger("wrangler-logger")
 
+KEY_OFF_POWER = "key off (power went off)"
+KEY_OFF_QUIET = "key off (truck went quiet)"
+
 DEFAULTS: dict = {
     #: Vehicle profile (see vehicles.py): "jeep" or "trax". Sets the report name, the
     #: transmission computer's address and which manufacturer readings are tried.
@@ -74,6 +77,13 @@ DEFAULTS: dict = {
     "sync_every_s": 5,           #: how often the log is forced onto the card
     "upload_every_s": 30,
     "power_off_confirm_s": 3,    #: outside power gone this long counts as key off
+    #: When the truck stops answering, how a drive's end is told apart from a real fault.
+    #: On a JK the OBD port keeps its 12 V after key off until a door opens, so the bus
+    #: goes quiet first and the power board only sees the power go a little later.
+    "key_off_power_wait_s": 5,   #: wait this long for the power to go (power board only)
+    "key_off_probe_s": 10,       #: then ask for rpm and speed for this long
+    "key_off_probe_every_s": 2,
+    "idle_max_rpm": 1200,        #: at or below this, with speed 0, the truck counts as idling
     "grace_s": 150,              #: time on battery for saving and uploading before shutting down
     "auto_shutdown_min": 5,      #: power board backstop: it shuts down by itself after this long
     "keep_sent": 300,            #: drives kept on the Pi after they reached the PC
@@ -581,10 +591,15 @@ class CarLogger:
                     last_running = now
                 if not monitor.running:
                     reason = monitor.error or "recording stopped"
+                    if monitor.lost_contact is not None:
+                        last: dict[str, float] = {}
+                        for _, values in monitor.window(10):
+                            last.update(values)
+                        reason = self.end_reason(elm, monitor.lost_contact, last, lost=reason)
                 elif self.quit.is_set():
                     reason = "logger stopped"
                 elif self.power_lost.is_set():
-                    reason = "key off (power went off)"
+                    reason = KEY_OFF_POWER
                 elif now - last_running >= float(cfg["engine_off_s"]):
                     reason = "engine off"
             self.state = "saving the drive"
@@ -654,11 +669,14 @@ class CarLogger:
                 if self.quit.is_set():
                     reason = "logger stopped"
                 elif self.power_lost.is_set():
-                    reason = "key off (power went off)"
+                    reason = KEY_OFF_POWER
                 elif not self._engine_running(elm):
                     reason = "engine off"
         except (ElmError, TransportError, OSError) as exc:
-            reason = f"lost contact with the truck: {exc}"
+            last = {}
+            for p in passes[-1:]:
+                last = dict(next(iter(p["scans"].values()), {}).get("engine_readings_at_start", {}))
+            reason = self.end_reason(elm, exc, last)
         finally:
             self.led.recording(False)
         try:
@@ -713,10 +731,12 @@ class CarLogger:
             job = survey_mod.Survey(
                 elm, self._survey_state(), folder,
                 keep_going=lambda: not (self.quit.is_set() or self.power_lost.is_set()),
-                listen_s=float(self.cfg.get("survey_listen_s") or 30), log=self._survey_progress)
+                listen_s=float(self.cfg.get("survey_listen_s") or 30), log=self._survey_progress,
+                end_reason=lambda exc, ctx: self.end_reason(elm, exc, ctx))
             reason = job.run(lambda ctx: ctx.get("rpm", 0) >= on_rpm)
-            if self.power_lost.is_set():
-                reason = "key off (power went off)"
+            if self.power_lost.is_set() and reason != KEY_OFF_POWER:
+                reason = KEY_OFF_POWER
+                job.set_ended(reason)  # keep report.md and survey-drive.json in step with meta.json
             meta = {
                 "drive_id": drive_id, "start_epoch": start_epoch, "end_epoch": time.time(),
                 "duration_s": round(time.monotonic() - t0, 1), "samples": 0, "end_reason": reason,
@@ -731,6 +751,53 @@ class CarLogger:
             self.led.recording(False)
             self.idle.set()
             self.kick.set()
+
+    # -- how a drive ended ------------------------------------------------------
+
+    def end_reason(self, elm: Elm327, exc: BaseException, last: dict | None, lost: str | None = None) -> str:
+        """Why the truck stopped answering: the key went off, or a real loss of contact.
+
+        On a JK the OBD port keeps its 12 V after key off (until a door opens), so at key
+        off the bus goes quiet first (CAN ERROR) and the power board sees the power go
+        seconds or minutes later. So: power already gone, or going within a few seconds,
+        is a key off. Otherwise, if the truck was stopped and idling, ask for rpm and speed
+        (read-only, service 01) for a few seconds: no answer, or the engine not turning,
+        is a key off too. A truck that was moving, or still answers with the engine
+        running, really lost contact. ``last`` is the last reading (metric keys).
+        """
+        cfg = self.cfg
+        lost = lost or f"lost contact with the truck: {exc}"
+        if self.power_lost.is_set():
+            return KEY_OFF_POWER
+        if self.power.name != "none" and self.power_lost.wait(float(cfg.get("key_off_power_wait_s") or 0)):
+            return KEY_OFF_POWER
+        last = last or {}
+        if last.get("speed", 0) > 0 or last.get("rpm", 0) > float(cfg.get("idle_max_rpm") or 1200):
+            return lost  # moving, or revving: not the way a key off looks
+        on_rpm = float(cfg["engine_on_rpm"])
+        deadline = time.monotonic() + float(cfg.get("key_off_probe_s") or 0)
+        adapter_gone = False
+        while not self.quit.is_set():
+            rpm = speed = None
+            try:
+                rpm = elm.read_pid("rpm")       # 01 0C
+                speed = elm.read_pid("speed")   # 01 0D
+                adapter_gone = False
+            except ElmError:
+                pass
+            except (TransportError, OSError):
+                adapter_gone = True
+            if (rpm is not None and rpm.value >= on_rpm) or (speed is not None and speed.value > 0):
+                log.info("the truck answers again with the engine running: a real loss of contact")
+                return lost
+            if self.power_lost.is_set():
+                return KEY_OFF_POWER
+            if time.monotonic() >= deadline:
+                break
+            self.quit.wait(float(cfg.get("key_off_probe_every_s") or 1))
+        if adapter_gone:
+            return lost  # the adapter itself went away with the outside power still on
+        return KEY_OFF_QUIET
 
     # -- uploading ----------------------------------------------------------
 

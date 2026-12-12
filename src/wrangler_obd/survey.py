@@ -228,8 +228,12 @@ class Survey:
     """Carry the survey forward for one drive. ``keep_going()`` turns False when the drive ends."""
 
     def __init__(self, elm: Elm327, state_path: Path, folder: Path, keep_going: Callable[[], bool],
-                 listen_s: float = 30.0, log: Callable[[str], None] = lambda s: None):
+                 listen_s: float = 30.0, log: Callable[[str], None] = lambda s: None,
+                 end_reason: Callable[[BaseException, dict], str] | None = None):
         self.elm, self.state_path, self.folder = elm, state_path, folder
+        #: Words for a drive that ended with the truck not answering, given the error and
+        #: the last readings. The logger tells a key off apart from a real loss of contact.
+        self.end_reason = end_reason or (lambda exc, ctx: f"lost contact with the truck: {exc}")
         self.keep_going, self.listen_s, self.log = keep_going, listen_s, log
         self.state = load_state(state_path)
         self.state["drives"] += 1
@@ -291,8 +295,8 @@ class Survey:
         except _DriveOver:
             reason = "stopped mid-step (key off or engine off)"
         except (ElmError, OSError) as exc:
-            reason = f"lost contact with the truck: {exc}"
-            self.this_drive["errors"].append(reason)
+            self.this_drive["errors"].append(f"lost contact with the truck: {exc}")
+            reason = self.end_reason(exc, dict(self.ctx))
         finally:
             if started_in_watch and self.state["watch_passes"] >= 3:
                 self.state["stage"] = "done"
@@ -304,6 +308,12 @@ class Survey:
             _write(self.folder / "survey-catalog.json", json.dumps(self.state, indent=1))
             _write(self.folder / "report.md", report_markdown(self.state, self.this_drive))
         return reason
+
+    def set_ended(self, reason: str) -> None:
+        """Change why the drive ended after ``run`` (the power went a moment later)."""
+        self.this_drive["ended"] = reason
+        _write(self.folder / "survey-drive.json", json.dumps(self.this_drive, indent=1))
+        _write(self.folder / "report.md", report_markdown(self.state, self.this_drive))
 
     # stage 1: standard OBD
 
