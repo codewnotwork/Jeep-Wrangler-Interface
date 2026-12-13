@@ -11,7 +11,7 @@ with the OBDLink EX plugged into one of the Pi's USB-A ports.
 | `wrangler-logger-case.scad` | OpenSCAD source. Every size is a named setting at the top. |
 | `preview-*.png` | Renders of the assembly, the underside and the print layout. |
 
-Outside size: about 94 x 100 x 36 mm with the lid on (126 mm long including the mounting flanges).
+Outside size: about 96 x 102 x 37 mm with the lid on (127 mm long including the mounting flanges).
 
 The power-board sizes were measured with calipers on the real
 LiFePO4wered/Pi+ (December 2026), so the board's overhang at the SD end, the
@@ -36,8 +36,12 @@ STL is already flipped so its top face is on the plate.
 
 ## Hardware
 
-* 2 x M2.5 x 6 mm screws (self-tapping, or regular screws into the 2.2 mm holes) for the
-  two Pi holes on the side away from the GPIO header.
+* 2 screws for the two Pi holes on the side away from the GPIO header. The
+  standoff holes are 3.3 mm (`pi_screw_hole`), enlarged 50% after the first
+  test print. That is wider than an M2.5 screw, so an M2.5 will not thread
+  into it; the Pi then rests on these two standoffs and is held by the two
+  power-board screws. For screws that bite, set `pi_screw_hole` to about
+  2.4 mm (M2.5 self-tapping) and re-export.
 * The two holes next to the GPIO header already carry the power board's own
   M2.5 screws and nuts. Those nuts drop into the hex pockets on top of the
   two wider standoffs, so no extra screws there.
@@ -65,13 +69,15 @@ above it, so any heat sink fits there.
 1. Stack the power board on the Pi with its screws, spacers and nuts as its
    instructions say. Fit the heat sinks first.
 2. Take the microSD card out.
-3. Lower the stack into the base, USB/Ethernet end first, so the ports sit in
-   their openings, then let the SD end down onto the standoffs. The nuts
-   under the Pi drop into the two hex pockets.
+3. Tilt the stack and slide the USB/Ethernet ports into their openings
+   first (the openings have a solid bar over the top), then let the SD end
+   down onto the standoffs. The nuts under the Pi drop into the two hex
+   pockets.
 4. Put the two short screws into the other two standoffs. Refit the SD card
    through the slot at the end.
-5. Plug the car charger cable into the power board's power input through the
-   window at the SD end, plug the OBDLink EX into the upper blue USB port,
+5. Plug the car charger cable into the power board's micro-USB input through
+   the opening at the SD end (the board's button is reachable through the
+   same opening), plug the OBDLink EX into the upper blue USB port,
    tie both cables down at the flanges, and screw the lid on.
 
 ## Power cable
@@ -103,4 +109,5 @@ openscad -D 'part="lid"'  -o lid.stl  wrangler-logger-case.scad
 Useful settings: `fit` (lid looseness), `standoff_h`, `headroom`,
 `flange_len` / `slot_d` (mounting), `tie_grooves`, `cable_y_sd` /
 `cable_y_usb` (cable tie-downs), and `pp_win_y0` / `pp_win_y1` /
-`pp_win_z0` (power-board window).
+`pp_win_z0` / `pp_win_z1` (micro-USB and button opening), and
+`pi_screw_hole` / `pp_screw_hole` (standoff holes).

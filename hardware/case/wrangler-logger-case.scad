@@ -25,6 +25,8 @@ pi_holes = [[3.5,3.5],[61.5,3.5],[3.5,52.5],[61.5,52.5]];
 standoff_h = 10;           // floor to Pi PCB bottom (18650 hangs 7.5 mm below)
 pi_z = standoff_h;         // Pi PCB bottom
 pi_top = pi_z + pi_t;
+pi_screw_hole = 3.3;       // SD-end standoffs (was 2.2; enlarged 50% on request)
+pp_screw_hole = 4.5;       // GPIO-side standoffs, clear the power-board screw tips (was 3.0)
 
 // Ports on the +X end: [center Y, width, height above PCB top]
 usb2 = [9.0,  14.6, 16.0];
@@ -42,23 +44,25 @@ sd_y = 28;
 // from that end. Top of board ~14 mm above Pi PCB bottom, and the GPIO pins
 // and screw heads stand ~3 mm above the board. Power input is MICRO-USB on
 // this board, facing the SD-card end, next to the side-facing button.
-pp_x0 = -3.5; pp_x1 = 66;
-pp_y0 = 24.5; pp_y1 = 78;      // holder outer edge ~76-78 mm from the Pi's front edge
+pp_x0 = -5;   pp_x1 = 66;     // test print: holder touched the SD-end wall at -4.5
+pp_y0 = 24.5; pp_y1 = 80;      // holder outer edge, with margin over the ~76-78 mm measured
 pp_top = pi_z + 14;
 pp_bot = pp_top - 1.6;
 batt_bot = pi_z - 7.5;         // 18650 bottom
 batt_d = 18.6;
 
-// Opening in the SD-end wall at power-board level for the board's
-// micro-USB input, side-facing on/off button and LEDs. Runs the whole
-// width of the board and holder so the board's overhang can't hit the wall.
-pp_win_y0 = 22; pp_win_y1 = pp_y1 + 2.5;
-pp_win_z0 = pi_top + 1;        // just above the Pi PCB
+// Opening in the SD-end wall for the power board's micro-USB plug and its
+// side-facing button only (measured from the test print: micro-USB centre
+// ~38 mm, button ~46.5 mm from the Pi's front edge, both ~19.5 mm above the
+// floor). The board's LEDs show through the lid vents.
+pp_win_y0 = 31; pp_win_y1 = 52;
+pp_win_z0 = 14.5; pp_win_z1 = 25.5;
 
 /* ---------------- enclosure size ---------------- */
-in_x0 = -4.5;  in_x1 = pi_l + 0.3;      // ports sit flush with outside wall
-in_y0 = -1.5;  in_y1 = pp_y1 + 2.5;
-headroom = 6;                           // above power board: pins/screws stand ~3 mm
+in_x0 = -6.0;  in_x1 = pi_l + 0.3;      // ports sit flush with outside wall
+in_y0 = -1.5;  in_y1 = pp_y1 + 2.5;            // test print: holder touched the battery-side wall
+headroom = 7.5;                         // above power board: pins/screws stand ~3 mm;
+                                        // also leaves a solid bar over the USB ports
 in_h = pp_top + headroom;               // interior height (floor top -> lid)
 
 out_x0 = in_x0 - wall; out_x1 = in_x1 + wall;
@@ -154,18 +158,19 @@ module base(){
             translate([x,y,in_h-ear_h-1]) cylinder(d=2.6,h=ear_h+2);
         }
 
-        // USB / Ethernet end (the USB openings run up to the lid)
+        // USB / Ethernet end: closed-top openings, so the posts between them
+        // are tied into a solid bar along the top. Tilt the stack ports-first
+        // to fit it.
         for (p=[usb2,usb3,eth])
             translate([in_x1-1, p[0]-p[1]/2-port_clr, pi_top-0.6])
-                cube([wall+2, p[1]+2*port_clr,
-                      p==eth ? p[2]+port_clr+0.6+1.0 : in_h]);
+                cube([wall+2, p[1]+2*port_clr, p[2]+port_clr+0.6+0.6]);
 
         // microSD slot with finger notch
         translate([out_x0-1, sd_y-9, pi_z-6]) cube([wall+2, 18, 7.2]);
 
         // power-board window (USB-C in, button, LEDs, Pi LEDs) - open to top
         translate([out_x0-1, pp_win_y0, pp_win_z0])
-            cube([wall+2, pp_win_y1-pp_win_y0, in_h]);
+            cube([wall+2, pp_win_y1-pp_win_y0, pp_win_z1-pp_win_z0]);
 
         // vents: front wall (above the Pi's HDMI/USB-C) and back wall
         for (i=[0:8]){
@@ -186,9 +191,9 @@ module base(){
             if (gpio_side){
                 // nut from the power-board screw sits in this pocket
                 translate([0,0,standoff_h-2.6]) cylinder(d=6.3, h=3, $fn=6);
-                translate([0,0,1]) cylinder(d=3.0, h=standoff_h);
+                translate([0,0,1]) cylinder(d=pp_screw_hole, h=standoff_h);
             } else {
-                translate([0,0,1]) cylinder(d=2.2, h=standoff_h); // M2.5 self-tap
+                translate([0,0,1]) cylinder(d=pi_screw_hole, h=standoff_h);
             }
         }
     }
@@ -202,8 +207,7 @@ module lid(){
             translate([0,0,-3]) difference(){
                 rrect(in_x0+fit,in_y0+fit,in_x1-fit,in_y1-fit,3,1);
                 translate([0,0,-1]) rrect(in_x0+fit+1.4,in_y0+fit+1.4,in_x1-fit-1.4,in_y1-fit-1.4,5,0.5);
-                // keep lip out of the power-board window and port openings
-                translate([in_x0-1, pp_win_y0, -1]) cube([4, pp_win_y1-pp_win_y0, 5]);
+                // keep lip clear of the port openings
                 // USB/Ethernet tops reach almost to the lid at the +X end
                 translate([in_x1-4, in_y0-1, -1]) cube([6, eth[0]+eth[1]/2+port_clr+2-in_y0, 5]);
             }
@@ -240,10 +244,10 @@ module boards(){
 }
 
 if (part=="base") base();
-else if (part=="lid") translate([0,0,lid_t]) mirror([0,0,1]) lid();  // top face on the bed
+else if (part=="lid") translate([0,0,lid_t]) rotate([180,0,0]) lid();  // top face on the bed (a rotation, not a mirror, so the label reads right)
 else if (part=="print"){
     base();
-    translate([0, out_y1-out_y0+25, lid_t]) mirror([0,0,1]) lid();
+    translate([0, 2*out_y1+25, lid_t]) rotate([180,0,0]) lid();
 }
 else {
     base();
