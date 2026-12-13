@@ -357,6 +357,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--duration", type=float, default=45, help="seconds to sample (default 45)")
     p.add_argument("--notes", help="conditions, e.g. 'stock' or 'throttle controller on Sport'")
     sub.add_parser("ports", help="list serial (COM) ports to find the adapter")
+    p = sub.add_parser("bench", help="desk test bench: answer an OBD gauge as the Jeep's engine computer and log what it asks (never on the truck)")
+    p.add_argument("--board", help="the bench Feather's COM port (default: find it)")
+    p.add_argument("--out", help="folder for requests.csv and summary.md (default: Documents/jeep-data/bench-<date>)")
+    p = sub.add_parser("bench-files", help="copy the bench program onto the Feather's CIRCUITPY drive")
+    p.add_argument("--drive", help="the CIRCUITPY drive, e.g. E:\\ (default: find it)")
     p = sub.add_parser("clear", help="clear trouble codes and turn off the check engine light")
     p.add_argument("--yes", action="store_true", help="skip the confirmation prompt")
     p = sub.add_parser("log", help="record PIDs to a CSV file")
@@ -378,6 +383,10 @@ def main(argv: list[str] | None = None) -> int:
     vehicles.use(args.vehicle)
     if args.command == "ports":
         return cmd_ports()
+    if args.command in ("bench", "bench-files"):
+        from .bench import cli as bench_cli
+
+        return bench_cli.main(args)
     try:
         elm = _open(args)
     except (TransportError, ElmError) as exc:

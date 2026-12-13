@@ -93,6 +93,10 @@ record every drive by itself and send it to the PC over home WiFi. The app's
 **In-Jeep logger** tab installs it on the Pi with one button and lists the drives
 that arrive. Shopping list and setup steps: [docs/raspberry-pi.md](docs/raspberry-pi.md).
 
+## Gauge test bench
+
+A desk "fake Jeep" for working out what an OBD gauge does: an Adafruit CAN Feather answers the gauge as the engine computer and every request is logged. Bench only, never on the truck. See [docs/bench.md](docs/bench.md).
+
 ## Install
 
 ```bash

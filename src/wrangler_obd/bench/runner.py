@@ -1,0 +1,288 @@
+"""The bench session: answer the gauge, log everything it asks, take commands.
+
+Every request the gauge makes is written to ``requests.csv`` with the time,
+the request and the reply. ``summary.md`` / ``summary.json`` (written when the
+session ends) list each kind of request, how many times it was asked and how
+often. That is the raw material for working out what the gauge does.
+"""
+
+from __future__ import annotations
+
+import csv
+import json
+import platform
+import time
+from collections import defaultdict
+from pathlib import Path
+from typing import Callable
+
+from . import guard, isotp
+from .ecu import ENGINE_REPLY, ENGINE_REQUEST, FakeEcu
+from .link import Event
+
+PING_EVERY = 1.0
+ARM_EVERY = 1.0
+FC_WAIT = 1.0
+
+
+def refuse_on_pi() -> str:
+    """Why the bench must not run on this computer, or "" if it may."""
+    machine = platform.machine().lower()
+    if machine.startswith(("arm", "aarch64")):
+        return ("this looks like the Raspberry Pi. The bench pretends to be the engine computer, "
+                "so it only runs on the desk PC, never in the Jeep.")
+    return ""
+
+
+def describe(payload: bytes) -> str:
+    """A short name for a request: service plus what it asks for, e.g. '01 0C' or '22 B010'."""
+    if not payload:
+        return "?"
+    sid = payload[0]
+    if sid == 0x01:
+        return "01 " + " ".join(f"{b:02X}" for b in payload[1:])
+    if sid == 0x22 and len(payload) >= 3:
+        return f"22 {payload[1]:02X}{payload[2]:02X}"
+    return " ".join(f"{b:02X}" for b in payload[:2])
+
+
+class Bench:
+    def __init__(self, link, ecu: FakeEcu | None = None, out_dir: Path | None = None,
+                 echo: Callable[[str], None] = print, clock: Callable[[], float] = time.monotonic) -> None:
+        self.link = link
+        self.ecu = ecu or FakeEcu()
+        self.echo = echo
+        self.clock = clock
+        self.state = guard.LISTENING
+        self.out_dir = Path(out_dir) if out_dir else None
+        self._csv = None
+        self._writer = None
+        self._reasm = defaultdict(isotp.Reassembler)
+        self._tx: list[bytes] = []      # consecutive frames waiting for the gauge's flow control
+        self._tx_since = 0.0
+        self._last_ping = -1e9
+        self._last_arm = -1e9
+        self._last_refusal = ""
+        self.t0 = clock()
+        self.counts: dict[str, int] = defaultdict(int)
+        self.first_seen: dict[str, float] = {}
+        self.last_seen: dict[str, float] = {}
+        self.unanswered: dict[str, int] = defaultdict(int)
+        self.markers: list[dict] = []
+        self.order: list[str] = []      # first 200 requests in order, for the start-up sequence
+        if self.out_dir:
+            self.out_dir.mkdir(parents=True, exist_ok=True)
+            self._csv = open(self.out_dir / "requests.csv", "w", newline="", encoding="utf-8")
+            self._writer = csv.writer(self._csv)
+            self._writer.writerow(["t_s", "can_id", "request", "reply", "note"])
+
+    # -- the loop --------------------------------------------------------------
+    def step(self, timeout: float = 0.05) -> None:
+        """Handle at most one event from the board, then do anything that is due."""
+        ev = self.link.get(timeout)
+        if ev is not None:
+            self.handle(ev)
+        now = self.clock()
+        if now - self._last_ping >= PING_EVERY:
+            self.link.send("PING")
+            self._last_ping = now
+        if self.state == guard.LISTENING and now - self._last_arm >= ARM_EVERY:
+            self.link.send("ARM")
+            self._last_arm = now
+        if self._tx and now - self._tx_since > FC_WAIT:
+            self._log("", "", "gauge never sent flow control; dropped the rest of the reply")
+            self._tx = []
+
+    def run(self, stop: Callable[[], bool]) -> None:
+        while not stop():
+            self.step()
+
+    def handle(self, ev: Event) -> None:
+        if ev.kind == "frame":
+            self._frame(ev)
+        elif ev.kind == "state":
+            state = ev.text.split(" ", 1)[0]
+            if state != self.state:
+                self.state = state
+                self.echo(f"Board is {ev.text}")
+        elif ev.kind == "ok" and ev.text.startswith("armed"):
+            if self.state != guard.ARMED:
+                self.echo("Board is armed: answering as the engine computer.")
+            self.state = guard.ARMED
+        elif ev.kind == "refused":
+            if ev.text.startswith("tripped"):
+                self.state = guard.TRIPPED
+                self.echo("STOPPED ANSWERING: " + ev.text)
+            elif ev.text != self._last_refusal:
+                self.echo("Waiting: " + ev.text)
+            self._last_refusal = ev.text
+        elif ev.kind == "pong":
+            parts = ev.text.split()
+            if len(parts) >= 3 and parts[2] != self.state:
+                self.state = parts[2]
+
+    # -- frames ----------------------------------------------------------------
+    def _frame(self, ev: Event) -> None:
+        t = self.clock() - self.t0
+        if ev.extended or not guard.is_request(ev.can_id):
+            self._log(f"{'x' if ev.extended else ''}{ev.can_id:X}", ev.data.hex(), "not a request to the engine computer")
+            return
+        functional = ev.can_id == guard.FUNCTIONAL
+        if ev.can_id not in (guard.FUNCTIONAL, ENGINE_REQUEST):
+            key = f"{ev.can_id:X} " + ev.data[1:3].hex().upper()
+            self._count(key, t)
+            self.unanswered[key] += 1
+            self._log(f"{ev.can_id:X}", ev.data.hex(), "addressed to another module; the truck has none there")
+            return
+        kind, payload = self._reasm[ev.can_id].feed(ev.data)
+        if kind == "flow":
+            self._flow(ev.data)
+            return
+        if kind == "first":
+            self._send(isotp.flow_control())
+            return
+        if payload is None:
+            return
+        self._request(ev.can_id, payload, functional, t)
+
+    def _request(self, can_id: int, payload: bytes, functional: bool, t: float) -> None:
+        key = describe(payload)
+        self._count(key, t)
+        if self.state != guard.ARMED:
+            self._log(f"{can_id:X}", payload.hex(), f"not answered: board is {self.state}")
+            return
+        reply = self.ecu.answer(payload, functional)
+        if reply is None:
+            self.unanswered[key] += 1
+            self._log(f"{can_id:X}", payload.hex(), "no reply (the truck would not answer either)")
+            return
+        frames = isotp.segment(reply)
+        self._send(frames[0])
+        if len(frames) > 1:
+            self._tx = frames[1:]
+            self._tx_since = self.clock()
+        self._log(f"{can_id:X}", payload.hex(), reply.hex())
+
+    def _flow(self, fc: bytes) -> None:
+        if not self._tx:
+            return
+        if fc[0] & 0x0F == 1:  # wait
+            self._tx_since = self.clock()
+            return
+        if fc[0] & 0x0F != 0:  # overflow / abort
+            self._tx = []
+            return
+        block = fc[1] if len(fc) > 1 else 0
+        gap = isotp.st_min_seconds(fc[2] if len(fc) > 2 else 0)
+        count = len(self._tx) if block == 0 else min(block, len(self._tx))
+        for _ in range(count):
+            self._send(self._tx.pop(0))
+            if gap:
+                time.sleep(gap)
+        self._tx_since = self.clock()
+
+    def _send(self, frame: bytes) -> None:
+        self.link.send(f"T {ENGINE_REPLY:X} {frame.hex()}")
+
+    def _count(self, key: str, t: float) -> None:
+        self.counts[key] += 1
+        self.first_seen.setdefault(key, t)
+        self.last_seen[key] = t
+        if len(self.order) < 200:
+            self.order.append(f"{t:8.3f}  {key}")
+
+    def _log(self, can_id: str, request: str, reply: str, note: str = "") -> None:
+        if self._writer is None:
+            return
+        if not note and reply and not all(c in "0123456789abcdef" for c in reply):
+            reply, note = "", reply
+        self._writer.writerow([f"{self.clock() - self.t0:.3f}", can_id, request, reply, note])
+
+    # -- commands from the person (or Claude) at the keyboard -----------------------
+    HELP = (
+        "Commands:\n"
+        "  show                     what the bench is reporting now\n"
+        "  set <reading> <value>    e.g. set rpm 2500, set coolant_temp 95 (°C), set speed 88 (km/h)\n"
+        "  raw 01 <pid> <hex>       set the raw bytes of a Mode 01 reading, e.g. raw 01 0D 37\n"
+        "  raw 22 <item> <hex>      set a manufacturer item, e.g. raw 22 B010 2400\n"
+        "  codes P0456 P0171        set stored trouble codes (codes none to clear)\n"
+        "  wake on|off              whether the 3E 01 wake-up has been received\n"
+        "  mark <note>              note what you just did, e.g. mark pressed the left button\n"
+        "  stats                    what the gauge has asked for so far\n"
+        "  quit                     stop answering and save the summary"
+    )
+
+    def command(self, line: str) -> str:
+        parts = line.split()
+        if not parts:
+            return ""
+        cmd, args = parts[0].lower(), parts[1:]
+        try:
+            if cmd in ("help", "?"):
+                return self.HELP
+            if cmd == "show":
+                return "\n".join(f"  {k:20} {v}" for k, v in self.ecu.values().items()) + \
+                    f"\n  woken (3E 01 seen)   {self.ecu.woken}\n  codes                {self.ecu.stored or 'none'}"
+            if cmd == "set" and len(args) == 2:
+                data = self.ecu.set(args[0], float(args[1]))
+                return f"{args[0]} = {args[1]} (sent as {data.hex().upper()})"
+            if cmd == "raw" and len(args) == 3:
+                self.ecu.set_raw(int(args[0], 16), int(args[1], 16), bytes.fromhex(args[2]))
+                return f"service {args[0]} item {args[1].upper()} = {args[2].upper()}"
+            if cmd == "codes":
+                self.ecu.set_codes([] if args == ["none"] else [a.upper() for a in args])
+                return f"stored codes: {self.ecu.stored or 'none'}"
+            if cmd == "wake" and args in (["on"], ["off"]):
+                self.ecu.woken = args[0] == "on"
+                return f"woken = {self.ecu.woken}"
+            if cmd == "mark":
+                note = " ".join(args)
+                self.markers.append({"t_s": round(self.clock() - self.t0, 3), "note": note})
+                self._log("", "", "", "MARK " + note)
+                return f"marked: {note}"
+            if cmd == "stats":
+                return self.stats_text()
+        except (KeyError, ValueError) as exc:
+            return f"Not done: {exc}"
+        return "Not understood. Type help for the list."
+
+    # -- results ---------------------------------------------------------------
+    def summary(self) -> dict:
+        rows = []
+        for key, n in sorted(self.counts.items(), key=lambda kv: -kv[1]):
+            span = self.last_seen[key] - self.first_seen[key]
+            rows.append({
+                "request": key, "count": n, "unanswered": self.unanswered.get(key, 0),
+                "first_s": round(self.first_seen[key], 3),
+                "every_s": round(span / (n - 1), 3) if n > 1 else None,
+            })
+        return {"duration_s": round(self.clock() - self.t0, 1), "requests": rows,
+                "start_order": self.order, "markers": self.markers, "final_state": self.state}
+
+    def stats_text(self) -> str:
+        s = self.summary()
+        lines = [f"{len(s['requests'])} kinds of request in {s['duration_s']} s:"]
+        for r in s["requests"]:
+            every = f"every {r['every_s']} s" if r["every_s"] else "once"
+            lines.append(f"  {r['request']:14} x{r['count']:<5} {every}")
+        return "\n".join(lines)
+
+    def close(self) -> dict:
+        s = self.summary()
+        try:
+            self.link.close()
+        except Exception:  # noqa: BLE001
+            pass
+        if self._csv:
+            self._csv.close()
+        if self.out_dir:
+            (self.out_dir / "summary.json").write_text(json.dumps(s, indent=2), encoding="utf-8")
+            md = ["# Bench session", "", f"Duration: {s['duration_s']} s", "",
+                  "| Request | Count | Every (s) | First at (s) | Not answered |", "|---|---|---|---|---|"]
+            for r in s["requests"]:
+                md.append(f"| {r['request']} | {r['count']} | {r['every_s'] or ''} | {r['first_s']} | {r['unanswered']} |")
+            md += ["", "## First requests after start", "", "```", *s["start_order"], "```"]
+            if s["markers"]:
+                md += ["", "## Markers", ""] + [f"- {m['t_s']} s: {m['note']}" for m in s["markers"]]
+            (self.out_dir / "summary.md").write_text("\n".join(md) + "\n", encoding="utf-8")
+        return s
