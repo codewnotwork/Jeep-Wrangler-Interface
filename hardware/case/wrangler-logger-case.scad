@@ -60,7 +60,7 @@ pp_win_z0 = 14.5; pp_win_z1 = 25.5;
 
 /* ---------------- enclosure size ---------------- */
 in_x0 = -6.0;  in_x1 = pi_l + 0.3;      // ports sit flush with outside wall
-in_y0 = -1.5;  in_y1 = pp_y1 + 2.5;            // test print: holder touched the battery-side wall
+in_y0 = -3.5;  in_y1 = pp_y1 + 2.5;  // front: test print, the Pi's headphone jack touched the wall at -1.5
 headroom = 7.5;                         // above power board: pins/screws stand ~3 mm;
                                         // also leaves a solid bar over the USB ports
 in_h = pp_top + headroom;               // interior height (floor top -> lid)
@@ -237,6 +237,7 @@ module boards(){
     color("silver") for (p=[usb2,usb3]) translate([pi_l-17.4+2.2, p[0]-p[1]/2+0.4, pi_top]) cube([17.4,13.8,15.6]);
     color("silver") translate([pi_l-21+2.5, eth[0]-8, pi_top]) cube([21,16,13.5]);
     color("dimgray") translate([-2.5, sd_y-5.5, pi_z-1.4]) cube([15,11,1.2]);
+    color("black") translate([53.5, -2.5, pi_top+3]) rotate([-90,0,0]) cylinder(d=6, h=15);   // headphone jack (barrel sticks out ~2.5 mm)
     color("black") translate([27,50,pi_top]) cube([51,5,8.5]);           // header
     color("royalblue",0.85) translate([pp_x0,pp_y0,pp_bot]) cube([pp_x1-pp_x0,pp_y1-pp_y0,1.6]);
     color("dimgray") translate([pp_x0+0.5, pp_y1-21, batt_bot]) cube([75, 21, pp_bot-batt_bot]); // 18650 holder
