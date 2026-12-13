@@ -21,6 +21,9 @@ in `extras.py` (`TRAX`) are unconfirmed candidates. The ground rules apply to bo
 - `scan` and `pedal` are for a parked truck with the key on and the engine off.
 - This tool cannot change the engine tune, and nothing here should be used to defeat
   emissions controls.
+- `bench` (docs/bench.md) answers OBD requests as a pretend engine computer. It is for
+  the desk only: never connect the bench Feather to the truck, never run `bench` on the
+  Pi, and never weaken `bench/guard.py`.
 - Say what you measured and what you are inferring. Simulator output (`--sim`) is invented
   data and must never be presented as a reading from the truck.
 
