@@ -44,8 +44,8 @@ sd_y = 28;
 // from that end. Top of board ~14 mm above Pi PCB bottom, and the GPIO pins
 // and screw heads stand ~3 mm above the board. Power input is MICRO-USB on
 // this board, facing the SD-card end, next to the side-facing button.
-pp_x0 = -5;   pp_x1 = 66;     // test print: holder touched the SD-end wall at -4.5
-pp_y0 = 24.5; pp_y1 = 80;      // holder outer edge, with margin over the ~76-78 mm measured
+pp_x0 = -3.5; pp_x1 = 66;
+pp_y0 = 24.5; pp_y1 = 78;      // holder outer edge ~76-78 mm from the Pi's front edge
 pp_top = pi_z + 14;
 pp_bot = pp_top - 1.6;
 batt_bot = pi_z - 7.5;         // 18650 bottom
@@ -59,7 +59,7 @@ pp_win_y0 = 31; pp_win_y1 = 52;
 pp_win_z0 = 14.5; pp_win_z1 = 25.5;
 
 /* ---------------- enclosure size ---------------- */
-in_x0 = -6.0;  in_x1 = pi_l + 0.3;      // ports sit flush with outside wall
+in_x0 = -4.5;  in_x1 = pi_l + 0.3;      // ports sit flush with outside wall
 in_y0 = -3.5;  in_y1 = pp_y1 + 2.5;  // front: test print, the Pi's headphone jack touched the wall at -1.5
 headroom = 7.5;                         // above power board: pins/screws stand ~3 mm;
                                         // also leaves a solid bar over the USB ports

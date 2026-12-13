@@ -11,7 +11,7 @@ with the OBDLink EX plugged into one of the Pi's USB-A ports.
 | `wrangler-logger-case.scad` | OpenSCAD source. Every size is a named setting at the top. |
 | `preview-*.png` | Renders of the assembly, the underside and the print layout. |
 
-Outside size: about 96 x 104 x 37 mm with the lid on (127 mm long including the mounting flanges).
+Outside size: about 94 x 102 x 37 mm with the lid on (126 mm long including the mounting flanges).
 
 The power-board sizes were measured with calipers on the real
 LiFePO4wered/Pi+ (December 2026), so the board's overhang at the SD end, the
