@@ -328,6 +328,12 @@
   <section class="card">
     <h2>The Pi in the Jeep</h2>
     <div id="pi-status" class="muted">The Pi hasn't checked in yet. It does whenever it's on and your home WiFi is in range.</div>
+    <h3 style="margin-top:14px">Data survey</h3>
+    <p class="muted" id="sv-text">Runs the rest of the survey of the truck's data addresses in one parked idle. Press the
+      button while the Pi is on at home, wait for "Ready", then start the Jeep in the driveway and let it idle. The
+      survey stops by itself when the mapping is done or the truck moves; that idle is not recorded as a normal drive.</p>
+    <div class="row"><button id="sv-arm">Run the survey at the next idle</button><button id="sv-cancel" hidden>Cancel</button>
+      <span id="sv-state" class="muted"></span></div>
   </section>
 
   <section class="card">
@@ -907,6 +913,7 @@ async function pollPi() {
     $("pi-status").innerHTML = bits.join(" · ");
     $("pi-status").className = "";
   }
+  renderSurvey(s, r.requests || {});
   if (r.drives.length) {
     const rows = r.drives.map(d => `<tr><td>${esc(d.folder.replace(/ jeep drive.*$/, ""))}</td>
       <td>${d.duration_s ? fmt(d.duration_s) : ""}</td><td>${d.mpg ? `about ${d.mpg} mpg` : ""}</td>
@@ -918,6 +925,20 @@ async function pollPi() {
     $("pi-drives").querySelectorAll("[data-open]").forEach(b => b.onclick = () => api("/api/open", { folder: b.dataset.open }));
   }
 }
+function renderSurvey(s, req) {
+  const armed = !!s.survey_session_armed, done = !!s.survey_mapping_done, want = req.survey;
+  let text = "", showArm = !armed && !done && want !== "arm", showCancel = armed || want === "arm";
+  if (done && !armed) text = "The mapping is done: there is nothing left to survey.";
+  else if (want === "arm") text = "Waiting for the Pi to check in (about every 30 seconds while it's on at home)…";
+  else if (want === "disarm") text = "Cancelling: waiting for the Pi to check in…";
+  else if (armed) text = "Ready. Start the Jeep where it can idle, and leave it parked.";
+  if (want === "disarm") { showArm = false; showCancel = false; }
+  $("sv-arm").hidden = !showArm; $("sv-cancel").hidden = !showCancel;
+  $("sv-state").textContent = text;
+  $("sv-state").className = armed && !want ? "ok" : "muted";
+}
+$("sv-arm").onclick = () => api("/api/pi/survey", { arm: true }).then(pollPi).catch(e => { $("pi-err").textContent = e.message; });
+$("sv-cancel").onclick = () => api("/api/pi/survey", { arm: false }).then(pollPi).catch(e => { $("pi-err").textContent = e.message; });
 function renderPiJob() {
   const job = state && state.job;
   const mine = job && job.step === "pi-install";

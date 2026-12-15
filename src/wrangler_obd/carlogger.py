@@ -814,6 +814,36 @@ class CarLogger:
         self._survey_armed().unlink(missing_ok=True)  # nothing left to map
         return False
 
+    def _survey_mapping_left(self) -> bool:
+        state = survey_mod.load_state(self._survey_state())
+        return state["stage"] in ("obd", "listen", "map") and survey_mod.work_left(state)
+
+    def arm_survey(self) -> bool:
+        """Run the survey once at the next engine start. False when the mapping is already done."""
+        if not self._survey_mapping_left():
+            return False
+        armed = self._survey_armed()
+        armed.parent.mkdir(parents=True, exist_ok=True)
+        _write_durable(armed, json.dumps({"armed_at": time.time()}))
+        return True
+
+    def apply_requests(self, requests: dict) -> None:
+        """Carry out what the app asked for in the reply to a check-in."""
+        want = requests.get("survey")
+        if want == "arm" and not self._survey_armed().exists():
+            if self.arm_survey():
+                log.info("survey session armed from the app: it runs at the next engine start")
+            else:
+                log.info("the app asked for a survey session, but the mapping is already done")
+        elif want == "disarm" and self._survey_armed().exists():
+            self._survey_armed().unlink(missing_ok=True)
+            log.info("survey session disarmed from the app")
+        if requests and not self.quit.is_set():
+            try:  # tell the PC at once, so the app shows "ready" without waiting a whole round
+                self.uploader.send_status(self.status())
+            except sync.ReceiverError:
+                pass
+
     def _survey_wanted(self) -> bool:
         if self._survey_session():
             return True
@@ -945,6 +975,7 @@ class CarLogger:
             "pi": socket.gethostname(), "logger_version": __version__, "state": self.state,
             "ready_to_crank": bool(self.monitor and self.monitor.ready_to_crank),
             "survey_session_armed": self._survey_armed().exists(),
+            "survey_mapping_done": not self._survey_mapping_left(),
             "drives_waiting": len(self.store.pending()), "drives_on_pi": len(self.store.finished()),
             "free_mb": round(_free_mb(self.store.root)), "power_board": self.power.name,
             "clock_synced": clock_synced(), "time": time.time(), **self.power.details(),
@@ -969,7 +1000,7 @@ class CarLogger:
                         log.warning("could not send %s: %s", path.name, exc)
                         break
                 try:
-                    self.uploader.send_status(self.status())
+                    self.apply_requests(self.uploader.send_status(self.status()))
                 except sync.ReceiverError:
                     pass
             elif pending and self.cfg.get("wake_mac"):

@@ -414,6 +414,7 @@ class App:
             "autostart": autostart_enabled(),
             "autostart_supported": platform.system() == "Windows",
             "status": receiver.status(self.data_dir),
+            "requests": receiver.requests(self.data_dir),
             "drives": receiver.received_drives(self.data_dir),
             "addresses": pisetup.local_addresses(),
             "mac": self._mac(),
@@ -618,6 +619,8 @@ class Handler(BaseHTTPRequestHandler):
                 app.start_pi_install(body)
             elif path == "/api/pi/receiver":
                 app.start_receiver()
+            elif path == "/api/pi/survey":
+                receiver.request_survey(app.data_dir, bool(body.get("arm")))
             elif path == "/api/decoder/run":
                 app.start_decoder()
             elif path == "/api/pi/autostart":

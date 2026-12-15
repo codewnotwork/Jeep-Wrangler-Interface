@@ -397,3 +397,33 @@ def test_installer_passes_the_wake_address(tmp_path):
     with pytest.raises(pisetup.SetupError):
         pisetup.install("10.0.0.29", "bryan", "pw", "none", tmp_path, {}, 1.0,
                         echo=lambda _: None, connect=FakeRemote, wake_mac="garbage")
+
+
+def test_survey_button_reaches_the_pi_through_its_check_in(tmp_path, pc):
+    data, port = pc
+    lg, _ = logger_for(tmp_path, port)
+    assert lg.upload_round()["found"] and not lg._survey_armed().exists()
+
+    receiver.request_survey(data, arm=True)  # the app's button
+    assert receiver.requests(data) == {"survey": "arm", "survey_asked_at": receiver.requests(data)["survey_asked_at"]}
+    lg.upload_round()
+    assert lg._survey_armed().exists()
+    status = receiver.status(data)
+    assert status["survey_session_armed"] and not status["survey_mapping_done"]
+    assert receiver.requests(data) == {}  # done: the request is dropped
+
+    receiver.request_survey(data, arm=False)  # cancel
+    lg.upload_round()
+    assert not lg._survey_armed().exists() and receiver.requests(data) == {}
+
+    # Mapping already finished: nothing to arm, and the request is still settled.
+    from wrangler_obd import survey
+
+    state = survey.load_state(lg._survey_state())
+    state["stage"] = "watch"
+    lg._survey_state().parent.mkdir(parents=True, exist_ok=True)
+    lg._survey_state().write_text(json.dumps(state))
+    receiver.request_survey(data, arm=True)
+    lg.upload_round()
+    assert not lg._survey_armed().exists() and receiver.requests(data) == {}
+    assert receiver.status(data)["survey_mapping_done"]

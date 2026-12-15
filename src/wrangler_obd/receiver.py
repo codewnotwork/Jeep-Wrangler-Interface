@@ -31,6 +31,7 @@ from . import sync
 
 PAIRING_FILE = "pi-pairing.json"
 STATUS_FILE = "pi-status.json"
+REQUESTS_FILE = "pi-requests.json"  #: what the app wants the Pi to do, handed over in the reply to its check-in
 INDEX_FILE = "pi-received.json"
 DRIVE_SUFFIX = "jeep drive"
 
@@ -172,10 +173,12 @@ class Receiver:
             start = datetime.now()
         return f"{start:%Y-%m-%d %H%M} {DRIVE_SUFFIX}"
 
-    def save_status(self, status: dict) -> None:
-        keep = {k: status[k] for k in list(status)[:30] if isinstance(k, str)}
+    def save_status(self, status: dict) -> dict:
+        """Keep what the Pi said; return the requests it hasn't carried out yet (the reply to its check-in)."""
+        keep = {k: status[k] for k in list(status)[:40] if isinstance(k, str)}
         keep["heard_at"] = time.time()
         _write_json(self.data_dir / STATUS_FILE, keep)
+        return settle_requests(self.data_dir, keep)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -233,8 +236,7 @@ class Handler(BaseHTTPRequestHandler):
             if not isinstance(body, dict):
                 raise ValueError("expected an object")
             if parts == ["status"]:
-                self.receiver.save_status(body)
-                return self._json({"ok": True})
+                return self._json({"ok": True, "requests": self.receiver.save_status(body)})
             if len(parts) == 3 and parts[0] == "drives" and parts[2] == "done":
                 return self._json({"ok": True, "folder": self.receiver.finish(parts[1], body)})
             self._json({"error": "unknown"}, 404)
@@ -329,6 +331,35 @@ def received_drives(data_dir: Path | None = None, limit: int = 50) -> list[dict]
             "has_report": (folder / "report.md").is_file(),
         })
     return out
+
+
+def requests(data_dir: Path | None = None) -> dict:
+    """Requests waiting for the Pi's next check-in."""
+    return _read_json(Path(data_dir or default_data_dir()) / REQUESTS_FILE, {})
+
+
+def request_survey(data_dir: Path | None, arm: bool) -> dict:
+    """Ask the Pi to run (or not run) the one-time survey session at its next engine start."""
+    path = Path(data_dir or default_data_dir()) / REQUESTS_FILE
+    req = {**_read_json(path, {}), "survey": "arm" if arm else "disarm", "survey_asked_at": time.time()}
+    _write_json(path, req)
+    return req
+
+
+def settle_requests(data_dir: Path, status: dict) -> dict:
+    """Drop the requests the Pi's check-in shows are done; return the rest, to send back to it."""
+    path = Path(data_dir) / REQUESTS_FILE
+    req = _read_json(path, {})
+    want = req.get("survey")
+    done = (want == "arm" and (status.get("survey_session_armed") or status.get("survey_mapping_done"))) or \
+           (want == "disarm" and not status.get("survey_session_armed"))
+    if want and done:
+        req = {k: v for k, v in req.items() if not k.startswith("survey")}
+        if req:
+            _write_json(path, req)
+        else:
+            path.unlink(missing_ok=True)
+    return {k: v for k, v in req.items() if not k.endswith("_at")}
 
 
 def status(data_dir: Path | None = None) -> dict:
