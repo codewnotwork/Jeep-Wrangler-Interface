@@ -218,7 +218,8 @@ def local_mac() -> str:
 def package_files() -> dict[str, bytes]:
     """The files the Pi needs: this app's Python modules (the same version as the PC's)."""
     files = {f"wrangler_obd/{p.name}": p.read_bytes() for p in sorted(PACKAGE_DIR.glob("*.py"))}
-    for name in ("install.sh", "wrangler-logger.service", "wrangler-live.service", "wrangler-survey-once.service"):
+    for name in ("install.sh", "wrangler-logger.service", "wrangler-live.service", "wrangler-survey-once.service",
+                 "wrangler-update-check.sh"):
         data = resources.files("wrangler_obd").joinpath("pi", name).read_bytes()
         files[f"pi/{name}"] = data.replace(b"\r\n", b"\n")  # a Windows copy may have CRLF line ends; bash can't run those
     files[f"wrangler_obd/{BUILD_FILE}"] = json.dumps(build_info(files)).encode()
@@ -240,7 +241,26 @@ def build_info(files: dict[str, bytes] | None = None) -> dict:
     if files is None:
         files = {k: v for k, v in package_files().items() if not k.endswith(BUILD_FILE)}
     commit = str(updater.installed(APP_DIR).get("commit") or "")
-    return {"build": build_id(files), "version": __version__, "commit": commit[:7]}
+    pi_files = {rel: hashlib.sha256(data).hexdigest() for rel, data in files.items() if rel.startswith("pi/")}
+    return {"build": build_id(files), "version": __version__, "commit": commit[:7], "pi_files": pi_files}
+
+
+def update_manifest() -> dict:
+    """What the Pi needs to update itself from this PC: the build, and every Python file with its SHA-256.
+    The setup files (``pi/``) are listed by hash only: a change there needs Install on Pi."""
+    files = package_files()
+    info = json.loads(files[f"wrangler_obd/{BUILD_FILE}"])
+    code = {rel.split("/", 1)[1]: hashlib.sha256(data).hexdigest() for rel, data in files.items()
+            if rel.startswith("wrangler_obd/") and not rel.endswith(BUILD_FILE)}
+    return {**info, "files": code}
+
+
+def package_file(name: str) -> bytes | None:
+    """One of the logger's Python files by name (``carlogger.py``), or None if it isn't one."""
+    if not re.fullmatch(r"[A-Za-z0-9_]+\.py", name or ""):
+        return None
+    path = PACKAGE_DIR / name
+    return path.read_bytes() if path.is_file() else None
 
 
 def pc_public_key(echo: Callable[[str], None] = print, home: Path | None = None) -> str:

@@ -211,8 +211,30 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         if not self._authorised():
             return
-        if urlparse(self.path).path == "/ping":
+        path = urlparse(self.path).path
+        if path == "/ping":
             return self._json({"ok": True, "name": socket.gethostname()})
+        if path.startswith("/update/"):
+            return self._update(path[len("/update/"):])
+        self._json({"error": "unknown"}, 404)
+
+    def _update(self, what: str) -> None:
+        """The Pi updating itself from this PC's copy of the logger (``piupdate.py``)."""
+        from . import pisetup  # here, not at the top: pisetup imports this module
+
+        if what == "manifest":
+            return self._json(pisetup.update_manifest())
+        if what.startswith("file/"):
+            data = pisetup.package_file(what[len("file/"):])
+            if data is None:
+                return self._json({"error": "not one of the logger's files"}, 404)
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header(sync.SHA_HEADER, sync.hashlib.sha256(data).hexdigest())
+            self.end_headers()
+            self.wfile.write(data)
+            return
         self._json({"error": "unknown"}, 404)
 
     def do_PUT(self) -> None:

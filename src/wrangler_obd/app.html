@@ -913,8 +913,14 @@ async function pollPi() {
     if (b.build) {
       const same = pc.build && pc.build === b.build;
       bits.push(`logger build ${esc(b.build)}${b.commit ? ` (commit ${esc(b.commit)})` : ""}` +
-        (pc.build ? (same ? " · same as this PC" : ` · <b>this PC has ${esc(pc.build)}${pc.commit ? ` (commit ${esc(pc.commit)})` : ""}: press Install on Pi to update it</b>`) : ""));
+        (pc.build ? (same ? " · same as this PC" : ` · <b>this PC has ${esc(pc.build)}${pc.commit ? ` (commit ${esc(pc.commit)})` : ""}` +
+          (("update" in s) ? ": the Pi updates itself when it's home, parked and has sent every drive</b>" : ": press Install on Pi to update it</b>")) : ""));
     } else if (s.logger_version) bits.push(`logger ${esc(s.logger_version)} (an older install, from before builds were recorded)`);
+    const u = s.update || {};
+    if (s.update_rolled_back && s.update_rolled_back.build) bits.push(`<span class="bad">the self-update to ${esc(s.update_rolled_back.build)} kept failing and was undone</span>`);
+    if (s.update_waiting_for_restart) bits.push(`updated itself to ${esc(u.build)}: runs from its next start`);
+    else if (u.state === "needs Install on Pi") bits.push(`<b>a setup file changed: press Install on Pi</b>`);
+    else if (u.state === "failed") bits.push(`<span class="bad">self-update failed: ${esc(u.error)}</span>`);
     $("pi-status").innerHTML = bits.join(" · ");
     $("pi-status").className = "";
   }
