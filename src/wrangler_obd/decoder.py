@@ -248,6 +248,21 @@ def _nice_scale(a: float) -> tuple[str, float] | None:
     return None
 
 
+def _round_offset(b: float, tol: float) -> float | None:
+    """The roundest number within ``tol`` of ``b``: zero, else the nearest multiple of 100, 10, 5 or 1.
+
+    A fitted offset carries a little noise (a reading taken a moment before the item, a value
+    truncated on the way in), so 1.2 rpm on an item that spans 1,800 rpm is read as no offset.
+    """
+    if abs(b) <= tol:
+        return 0.0
+    for step in (100, 10, 5, 1):
+        v = round(b / step) * step
+        if abs(b - v) <= tol:
+            return float(v)
+    return None
+
+
 def _number(v: float) -> str:
     if abs(v - round(v)) < 1e-9:
         return str(int(round(v)))
@@ -261,8 +276,8 @@ def formula(part: str, a: float, b: float, unit: str, spread: float) -> dict:
         a2, b2 = a * factor, b * factor + offset
         tol = max(0.02 * spread * abs(factor), 0.5 if abs(factor) >= 1 else 0.05)
         scale = _nice_scale(a2)
-        b_round = round(b2)
-        b_nice = abs(b2 - b_round) <= tol
+        b_round = _round_offset(b2, tol)
+        b_nice = b_round is not None
         score = (0 if scale else 2) + (0 if b_nice else 1) + (0 if name == unit else 0.1)
         if best is None or score < best[0]:
             best = (score, name, a2, b2, scale, b_round if b_nice else b2, b_nice)

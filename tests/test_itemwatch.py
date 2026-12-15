@@ -265,17 +265,20 @@ def test_a_fault_in_the_watch_does_not_end_the_drive(tmp_path):
 
 
 class FastTruck(SimulatedVehicle):
-    """The simulator at 60 times real speed, so a few seconds hold an idle and some driving; with an ignition."""
+    """The simulator at 20 times real speed, with an ignition. Engine rpm and road speed step through
+    levels of their own, so no other reading moves with either one, and a pass's readings and items
+    see the same level (in the plain simulator many readings follow one smooth driving pattern)."""
 
     def __init__(self):
         start = time.monotonic()
-        super().__init__(clock=lambda: start + (time.monotonic() - start) * 60, seed=4)
+        super().__init__(clock=lambda: start + (time.monotonic() - start) * 20, seed=4)
         self.engine_off = False
 
     def values(self):
         v = super().values()
-        if self.engine_off:
-            v.update(rpm=0.0, speed=0.0)
+        t = self.elapsed()
+        v["rpm"] = 0.0 if self.engine_off else 700.0 + 150 * (int(t / 1.5) % 12)
+        v["speed"] = 0.0 if self.engine_off else 8.0 * (int(t / 2.5) % 10)  # 0-72 km/h: gears 1 to 4
         return v
 
 

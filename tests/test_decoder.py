@@ -119,6 +119,8 @@ def test_each_kind_of_item_is_recognised(tmp_path):
 
 @pytest.mark.parametrize("part, a, b, unit, spread, expected", [
     ("AB", 0.25, 0.1, "rpm", 3000, ("AB / 4", "rpm")),
+    ("AB", 0.25, 1.2, "rpm", 1800, ("AB / 4", "rpm")),  # a little noise in the offset is no offset
+    ("A", 1.0, -48.3, "°C", 100, ("A − 50", "°C")),     # the roundest number close enough
     ("AB", 1 / 64 / 1.8, -32 / 1.8, "°C", 80, ("AB / 64", "°F")),
     ("C", 1.0, -39.6, "°C", 80, ("C − 40", "°C")),
     ("AB", 1.609344 / 128, 0.0, "km/h", 100, ("AB / 128", "mph")),
