@@ -276,7 +276,8 @@ def test_ready_light_is_blink_code_13(tmp_path):
     (act / "max_brightness").write_text("255")
     seen = []
     led = carlogger.Led(True, root=str(tmp_path / "leds"))
-    assert sum(ms for _, ms in led.CODE_13) == 5250
+    assert sum(ms for _, ms in led.CODE_13) == 7000
+    assert sum(ms for _, ms in led.CODE_13[2:]) - 2000 == 3000  # the three blinks take 3 s, then 2 s off
     assert [lit for lit, _ in led.CODE_13] == [True, False, True, False, True, False, True, False]
     stop = threading.Event()
     real = led._blink

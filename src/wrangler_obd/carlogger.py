@@ -518,14 +518,15 @@ class Led:
 
     * ``solid``: key on, reading codes and readiness. Wait before cranking.
     * ``ready``: blink code 13, watching the voltage. Ready to crank. One long blink (1 s),
-      a 1 s pause, three short blinks half a second apart, a 2 s pause, then again.
+      a 1 s pause, three blinks of 0.5 s on and 0.5 s off (3 s in all), a 2 s pause, then again.
     * ``heartbeat``: recording a drive (engine running).
     * ``off``: back to the Pi's own use (SD card activity flicker).
     """
 
-    #: Blink code 13 as (light on, milliseconds), repeated: 5.25 s a round.
+    #: Blink code 13 as (light on, milliseconds), repeated: 7 s a round. The last off is the
+    #: third blink's 0.5 s off plus the 2 s pause.
     CODE_13 = ((True, 1000), (False, 1000),
-               (True, 250), (False, 250), (True, 250), (False, 250), (True, 250), (False, 2000))
+               (True, 500), (False, 500), (True, 500), (False, 500), (True, 500), (False, 2500))
 
     def __init__(self, enabled: bool, root: str = "/sys/class/leds") -> None:
         paths = [p for p in (f"{root}/ACT", f"{root}/led0") if os.path.isdir(p)]

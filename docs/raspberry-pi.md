@@ -100,7 +100,7 @@ That's it. The Pi's green light tells you what the logger is doing:
 | Green light | Meaning |
 |---|---|
 | Solid on | Key on: reading codes and readiness. Wait a few seconds before starting the engine. |
-| Blink code 13 | Ready to crank: watching the battery voltage. Start the engine now. One long blink (1 s), a 1 s pause, three short blinks half a second apart, a 2 s pause, then it repeats. |
+| Blink code 13 | Ready to crank: watching the battery voltage. Start the engine now. One long blink (1 s), a 1 s pause, three blinks of half a second on and half a second off (3 s in all), a 2 s pause, then it repeats. |
 | Heartbeat | Recording the drive. |
 
 Starting the engine during blink code 13 records the battery check: resting voltage,
