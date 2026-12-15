@@ -159,8 +159,10 @@ with a dedicated flash tool, both outside this project.
 The owner's main goal is better fuel economy. `report --duration` gives an estimated mpg
 split by speed band. Before comparing anything:
 
-1. Set `--speed-factor` from a GPS check at a steady 60 mph (the truck is on 33" tires and
-   the computer may be set up for a smaller size).
+1. Set `--speed-factor` from a GPS check at a steady 60 mph. The truck is on the factory
+   size, 255/70R18 (32.1 in, 647 revolutions per mile), and its cruise rpm in overdrive
+   (about 1,930 at 69 mph) fits a 3.73 axle with them, so expect a factor close to 1.0.
+   The axle tag on the rear diff cover would confirm the ratio.
 2. Set `--fuel-factor` from one tank: pump gallons divided by the sum of estimated gallons.
 3. Compare like with like: same route, warm engine, similar weather. Look at the share of
    fuel burned while stopped, fuel trims, coolant temperature reaching 90 °C (a thermostat
@@ -178,4 +180,31 @@ Raspberry Pi logger (see `docs/raspberry-pi.md`), not by the laptop. Read them l
 other recording: `report.md`, then `report.json`. `pi-drive.json` says why the recording
 ended. `"recovered": true` means power was cut mid-drive, so the report was built from
 the log alone, without codes, readiness or a vehicle snapshot.
+
+## Hidden engine data (item watch and decoder)
+
+The survey found about 1,800 service-22 items in the engine computer (plus about 100
+service-21 items and the ABS module's 21 items) without saying what they are. On every
+normal drive the Pi reads three of them per pass, right after the standard readings
+(`itemwatch.py`), and writes each answer to `items.csv` in the drive folder:
+`elapsed_s,module,item,raw`, where `elapsed_s` is the same string as that pass's row in
+`log.csv`. `report.json` → `item_watch` counts what was read. On the Pi each item moves
+from new to unsure, then moving (it changed; re-read often), still (3+ reads on 2+ drives,
+never changed; re-read now and then) or dropped (3 failures in a row while its module
+answered other items, or a "busy, answer coming" reply). That state is kept in
+`/var/lib/wrangler/itemwatch/state.json`; delete it to start over. Settings in
+`/etc/wrangler-logger.json`: `item_watch` (on), `item_watch_per_pass` (3) and
+`item_watch_modules` (empty: all). It only reads items the survey has already mapped.
+
+On the PC, `wrangler-obd decode` (or the **Hidden engine data** card on the app's
+In-Jeep logger tab, which runs it when new drives arrive) pairs every answer with its
+pass's readings over the 30 most recent drives and writes `decoder/decoder-report.md` and
+`.json` in `Documents/jeep-data`. Each item gets one class: `match` (straight-line fit,
+r ≥ 0.97, shown as the tidiest formula, e.g. `AB / 64 = °F`), `state` (2 to 8 values that
+split a reading, such as a gear against `rpm_per_mph`), `counter`, `learned` (steady in a
+drive, different between drives), `flags` (one bit that goes with a reading), `possible`
+(r 0.85 to 0.97), `unexplained`, `text` or `still`. These are leads. One warm-up drive makes
+every temperature, the run time and the fuel level move together, so a match needs several
+drives and a check against something independent (a cold-soak reading, a GPS speed, a
+known gear) before it becomes a named reading in `extras.py`.
 
