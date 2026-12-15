@@ -27,6 +27,7 @@ import time
 from collections import deque
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Callable
 
 from . import battery, checks, drives, economy, extras, itemwatch, report
 from .elm327 import Elm327, ElmError
@@ -46,7 +47,8 @@ class Monitor:
     def __init__(self, elm: Elm327, out: Path, notes: str = "", speed_factor: float = 1.0,
                  tires: dict | None = None, sync_every_s: float | None = None,
                  crank_focus: bool = False, items: "itemwatch.ItemWatch | None" = None,
-                 live=None) -> None:
+                 live=None, ride_through_s: float = 0.0,
+                 recover: "Callable[[Elm327], None] | None" = None) -> None:
         self.elm, self.out, self.notes, self.speed_factor = elm, Path(out), notes, speed_factor
         #: Live questions from the PC (``live.Mailbox``), answered between passes; None on the PC app.
         self.live = live
@@ -60,6 +62,17 @@ class Monitor:
         #: of cranking dip is sampled densely. The in-Jeep logger sets this when it starts a
         #: recording at key on.
         self.crank_focus = crank_focus
+        #: From ready-to-crank until the engine runs, the dip while cranking can make the adapter
+        #: answer with CAN ERROR, reset itself, or drop off USB. For this many seconds such a
+        #: failure is a missed reading, not the end of the recording (0: off, as in the app).
+        self.ride_through_s = ride_through_s
+        #: Sets the adapter up again during a ride-through (the logger reopens USB too);
+        #: None: ``Elm327.reinit`` on the same connection.
+        self.recover = recover
+        self._lost_at: float | None = None   #: first missed reading of the current gap
+        self._misses = 0
+        #: Each gap in contact during the crank: {"from_s", "to_s"} (to_s None if it never came back).
+        self.crank_gaps: list[dict] = []
         #: Hidden data items read a few per pass into items.csv, for the PC to decode (``itemwatch.py``).
         #: The in-Jeep logger sets this; the app's own recordings leave it off.
         self.items = items
@@ -183,9 +196,16 @@ class Monitor:
                         # read rpm and voltage as fast as possible
                         # so the dip while cranking isn't missed.
                         wanted = ["rpm"]
-                    values = {k: r.value for k, r in self.elm.read_pids(wanted).items()}
-                    if found and self.count % EXTRAS_EVERY == 0 and not focus:
-                        values.update(self._read_extras(found))
+                    try:
+                        values = {k: r.value for k, r in self.elm.read_pids(wanted).items()}
+                        if found and self.count % EXTRAS_EVERY == 0 and not focus:
+                            values.update(self._read_extras(found))
+                    except (ElmError, TransportError) as exc:
+                        if not self._ride_through(exc, tick):
+                            raise
+                        continue
+                    if self._lost_at is not None:
+                        self._back_in_contact(tick)  # before the crank watch sees the engine run
                     if self.crank.watching:
                         self._watch_crank(tick, values.get("rpm"))
                     # Rounded once here, so the time a browser sends back as "since" matches exactly.
@@ -291,7 +311,55 @@ class Monitor:
             volts = self.elm.battery_voltage()
         except ElmError:
             volts = None
+        except TransportError:
+            if not self.ready_to_crank or not self.ride_through_s:
+                raise
+            volts = None
         self.crank.feed(tick - self.started, rpm, volts)
+
+    # -- riding through the crank -----------------------------------------------
+
+    def _ride_through(self, exc: BaseException, tick: float) -> bool:
+        """A failed read while ready to crank: count it as missed and carry on, if still in time.
+
+        Returns False when the recording should end as before (not waiting for the crank, or no
+        answer for ``ride_through_s``). The adapter's own voltage reading (ATRV) usually still
+        works when the truck's computers do not, so the dip is still watched; after two misses
+        in a row, or at once if the USB link dropped, the adapter is set up again."""
+        if not (self.ride_through_s and self.crank_focus and self.ready_to_crank):
+            return False
+        if self._lost_at is None:
+            self._lost_at, self._misses = tick, 0
+            log.info("no answer while cranking (%s): carrying on", exc)
+        if tick - self._lost_at >= self.ride_through_s:
+            self.crank_gaps.append({"from_s": round(self._lost_at - self.started, 1), "to_s": None})
+            self.add_marker("lost contact during the crank")
+            return False
+        self._misses += 1
+        gone = isinstance(exc, TransportError)
+        if not gone:
+            try:
+                self._watch_crank(tick, None)  # the dip, from the adapter's own voltage reading
+            except TransportError:
+                gone = True
+        if gone or self._misses % 2 == 0:
+            try:
+                (self.recover or (lambda elm: elm.reinit()))(self.elm)
+            except (ElmError, TransportError, OSError) as again:
+                log.info("adapter not back yet: %s", again)
+        self._stop.wait(0.2)
+        return not self._stop.is_set()
+
+    def _back_in_contact(self, tick: float) -> None:
+        start = self._lost_at
+        self._lost_at = None
+        gap = {"from_s": round(start - self.started, 1), "to_s": round(tick - self.started, 1)}
+        self.crank_gaps.append(gap)
+        self.crank.lost(start - self.started, tick - start)
+        with self._lock:
+            self.markers.append({"t": gap["from_s"],
+                                 "text": f"lost contact during the crank ({tick - start:.1f} s)"})
+        log.info("answering again after %.1f s", tick - start)
 
     # -- reading the buffer ---------------------------------------------------
 
@@ -368,6 +436,8 @@ class Monitor:
         if self.crank.watching:
             self.crank.finish(data[-1][0])  # recording ended mid-crank or with the engine off
         doc["cranking"] = self.crank.result
+        if self.crank_gaps:
+            doc["crank_contact_gaps"] = list(self.crank_gaps)
         doc["drive"]["cranking_min_v"] = (self.crank.result or {}).get("cranking_min_v")
         checks.add_to_report(doc, data, self.speed_factor)
         if self.item_summary is not None:

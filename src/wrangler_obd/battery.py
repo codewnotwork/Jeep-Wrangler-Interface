@@ -27,6 +27,8 @@ class CrankWatch:
         self.min_v: float | None = None
         self.done = False
         self.result: dict | None = None
+        #: Seconds the truck or the adapter did not answer during the crank (the dip can do that).
+        self.lost_s = 0.0
 
     @property
     def watching(self) -> bool:
@@ -39,7 +41,7 @@ class CrankWatch:
             if self.crank_start is None and not self.rest:
                 self.done = True  # already running when the recording started
                 return
-            self.finish(t)
+            self.finish(t, ran=True)
             return
         if volts is None:
             # The PCM often goes quiet mid-crank; a missing voltage just isn't a sample.
@@ -63,13 +65,27 @@ class CrankWatch:
         if self.crank_start is not None and t - self.crank_start > MAX_CRANK_S:
             self.finish(t)
 
-    def finish(self, t: float) -> None:
+    def lost(self, t: float, seconds: float) -> None:
+        """No answer at ``t`` for ``seconds`` while watching: the crank, if nothing else marked its start."""
+        if self.done:
+            return
+        if self.crank_start is None and self.rest:
+            self.crank_start = t
+        self.lost_s += seconds
+
+    def finish(self, t: float, ran: bool = False) -> None:
+        """Stop watching at ``t``. ``ran``: the engine was seen running.
+
+        A crank whose every voltage reading was lost still counts once the engine runs (its
+        lowest voltage is then None); without the engine running it needs a voltage dip."""
         self.done = True
-        if self.crank_start is None or self.min_v is None:
+        if self.crank_start is None or (self.min_v is None and not ran):
             return
         rest = round(statistics.median(self.rest[-20:]), 2) if self.rest else None
         self.result = {
             "resting_v": rest,
-            "cranking_min_v": round(self.min_v, 2),
+            "cranking_min_v": None if self.min_v is None else round(self.min_v, 2),
             "crank_s": round(t - self.crank_start, 1),
         }
+        if self.lost_s:
+            self.result["lost_contact_s"] = round(self.lost_s, 1)

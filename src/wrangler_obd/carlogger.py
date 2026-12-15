@@ -9,9 +9,11 @@ or the truck stops answering, the drive is finished.
 A drive starts at key on, before the engine runs, so the battery check
 (resting voltage, the dip while cranking, how long it cranked) is part of
 the drive. The green light says when it is safe to crank: solid while the
-logger reads codes and readiness, a fast blink once it is watching the
-voltage, the usual heartbeat once the engine runs. Key on without a start
-is not kept.
+logger reads codes and readiness, blink code 13 once it is watching the
+voltage, the usual heartbeat once the engine runs. If the dip while cranking
+makes the adapter stop answering, the recording carries on through it (up to
+``crank_ride_through_s``). Key on without a start (no voltage dip, engine never
+running) is not kept.
 
 Whenever home WiFi is in range, finished drives are sent to the drive
 receiver on the PC (see ``sync.py``), and kept on the Pi until they are.
@@ -58,6 +60,8 @@ from .transport import SerialTransport, TransportError
 log = logging.getLogger("wrangler-logger")
 
 KEY_OFF_POWER = "key off (power went off)"
+#: The adapter stopped answering during the crank and did not come back in ``crank_ride_through_s``.
+CRANK_LOST = "lost contact during the crank"
 KEY_OFF_QUIET = "key off (truck went quiet)"
 SURVEY_ARMED = "session.armed"
 
@@ -83,6 +87,7 @@ DEFAULTS: dict = {
     #: Start the drive at key on (engine off) to catch the battery dip while cranking.
     "crank_capture": True,
     "crank_wait_s": 600,         #: key on this long without a start: that recording is not kept
+    "crank_ride_through_s": 15,  #: no answer from the adapter this long while cranking ends the recording
     "engine_off_s": 20,          #: engine off this long ends the drive
     "min_drive_s": 60,           #: shorter drives (moving the truck) are not kept
     "sync_every_s": 5,           #: how often the log is forced onto the card
@@ -512,17 +517,24 @@ class Led:
     """The Pi's green activity light says what the logger is doing.
 
     * ``solid``: key on, reading codes and readiness. Wait before cranking.
-    * ``fast``: watching the voltage. Ready to crank.
+    * ``ready``: blink code 13, watching the voltage. Ready to crank. One long blink (1 s),
+      a 1 s pause, three blinks of 0.5 s on and 0.5 s off (3 s in all), a 2 s pause, then again.
     * ``heartbeat``: recording a drive (engine running).
     * ``off``: back to the Pi's own use (SD card activity flicker).
     """
 
-    FAST_MS = 100
+    #: Blink code 13 as (light on, milliseconds), repeated: 7 s a round. The last off is the
+    #: third blink's 0.5 s off plus the 2 s pause.
+    CODE_13 = ((True, 1000), (False, 1000),
+               (True, 500), (False, 500), (True, 500), (False, 500), (True, 500), (False, 2500))
 
-    def __init__(self, enabled: bool) -> None:
-        paths = [p for p in ("/sys/class/leds/ACT", "/sys/class/leds/led0") if os.path.isdir(p)]
+    def __init__(self, enabled: bool, root: str = "/sys/class/leds") -> None:
+        paths = [p for p in (f"{root}/ACT", f"{root}/led0") if os.path.isdir(p)]
         self.path = Path(paths[0]) / "trigger" if enabled and paths else None
         self.default = None
+        self.mode: str | None = None
+        self._blink_stop = threading.Event()
+        self._blinker: threading.Thread | None = None
         if self.path:
             try:
                 m = re.search(r"\[([^\]]+)\]", self.path.read_text())
@@ -534,22 +546,48 @@ class Led:
         self.show("heartbeat" if on else "off")
 
     def show(self, mode: str) -> None:
-        if not self.path or getattr(self, "mode", None) == mode:
+        if mode == "fast":
+            mode = "ready"  # the old name
+        if not self.path or self.mode == mode:
             return
         self.mode = mode
+        self._stop_blinking()  # before the trigger changes: a late brightness write would undo it
         try:
             if mode == "solid":
                 self.path.write_text("default-on")
-            elif mode == "fast":
-                self.path.write_text("timer")
-                for name in ("delay_on", "delay_off"):
-                    (self.path.parent / name).write_text(str(self.FAST_MS))
+            elif mode == "ready":
+                self.path.write_text("none")
+                self._blink_stop = threading.Event()
+                self._blinker = threading.Thread(target=self._blink, args=(self.CODE_13, self._blink_stop),
+                                                 daemon=True)
+                self._blinker.start()
             elif mode == "heartbeat":
                 self.path.write_text("heartbeat")
             else:
                 self.path.write_text(self.default or "mmc0")
         except OSError:
             pass
+
+    def _stop_blinking(self) -> None:
+        if self._blinker is not None:
+            self._blink_stop.set()
+            self._blinker.join(2)
+            self._blinker = None
+
+    def _blink(self, code, stop: threading.Event) -> None:
+        bright = self.path.parent / "brightness"
+        try:
+            on = (self.path.parent / "max_brightness").read_text().strip() or "1"
+        except OSError:
+            on = "1"
+        while not stop.is_set():
+            for lit, ms in code:
+                try:
+                    bright.write_text(on if lit else "0")
+                except OSError:
+                    return
+                if stop.wait(ms / 1000):
+                    return
 
 
 # -- the logger -------------------------------------------------------------------
@@ -692,6 +730,23 @@ class CarLogger:
                     pass
             self.quit.wait(2)
 
+    def _recover_adapter(self, elm: Elm327) -> None:
+        """Set the adapter up again after the crank knocked it out; reopen USB if that dropped.
+
+        The new connection goes into ``elm`` itself, so whoever holds ``elm`` carries on with it."""
+        try:
+            elm.reinit()
+            return
+        except (TransportError, OSError):
+            pass
+        fresh = self.open_elm()
+        try:
+            elm.transport.close()
+        except Exception:
+            pass
+        elm.transport = fresh.transport
+        elm.reinit()
+
     def _rpm(self, elm: Elm327) -> float | None:
         """Engine speed, or None when the truck does not answer (key off)."""
         r = elm.read_pids(["rpm"]).get("rpm")
@@ -730,7 +785,9 @@ class CarLogger:
 
         With ``key_on`` the engine is not running yet: the recording starts now and watches
         the voltage for the crank, then carries on as the drive. If the engine is never
-        started (key turned off again, or left on for ``crank_wait_s``), nothing is kept.
+        started (key turned off again, or left on for ``crank_wait_s``), nothing is kept,
+        unless the voltage dipped like a crank: then the recording is kept even if the
+        adapter never answered again (end reason ``CRANK_LOST``).
         """
         cfg = self.cfg
         drive_id, folder = self.store.new()
@@ -742,10 +799,12 @@ class CarLogger:
             items = None
         monitor = Monitor(elm, folder, notes=cfg.get("notes", ""), speed_factor=float(cfg.get("speed_factor") or 1.0),
                           tires=cfg.get("tires"), sync_every_s=float(cfg["sync_every_s"]),
-                          crank_focus=key_on, items=items, live=self.mailbox)
+                          crank_focus=key_on, items=items, live=self.mailbox,
+                          ride_through_s=float(cfg.get("crank_ride_through_s") or 0) if key_on else 0.0,
+                          recover=self._recover_adapter)
         self.idle.clear()
         self.monitor = monitor
-        self.state = "key on: reading codes before the start (wait for the fast blink)" if key_on else "recording a drive"
+        self.state = "key on: reading codes before the start (wait for blink code 13)" if key_on else "recording a drive"
         self.led.show("solid" if key_on else "heartbeat")
         log.info("recording %s%s", drive_id, " from key on" if key_on else "")
         monitor.start()
@@ -767,12 +826,15 @@ class CarLogger:
                 if not started:
                     if monitor.ready_to_crank:
                         self.state = "ready to crank (key on, watching the battery voltage)"
-                        self.led.show("fast")
+                        self.led.show("ready")
                     elif monitor.crank.done:
                         self.led.show("heartbeat")  # cranked; waiting for the rpm to climb
                 if not monitor.running:
                     reason = monitor.error or "recording stopped"
-                    if monitor.lost_contact is not None:
+                    if (not started and monitor.crank_gaps and monitor.crank_gaps[-1]["to_s"] is None
+                            and not self.power_lost.is_set()):
+                        reason = CRANK_LOST
+                    elif monitor.lost_contact is not None:
                         last: dict[str, float] = {}
                         for _, values in monitor.window(10):
                             last.update(values)

@@ -167,6 +167,142 @@ def test_key_on_without_a_start_is_not_kept(tmp_path):
     assert list(lg.store.root.iterdir()) == []
 
 
+class CrankFaultTransport(SimulatedTransport):
+    """Like the truck in a hard crank: for ``seconds`` from the crank, requests to the truck
+    fail (``kind`` "can": CAN ERROR; "reset": the adapter resets itself and forgets its
+    settings; "usb": the USB link drops). The adapter's own voltage reading keeps working
+    except when USB is gone."""
+
+    def __init__(self, vehicle, kind="can", seconds=3.0):
+        super().__init__(vehicle)
+        self.kind, self.seconds = kind, seconds
+        self.reinits = 0
+
+    def faulty(self):
+        v = self.vehicle
+        return v.start_engine_at is not None and 0 <= v.elapsed() - v.start_engine_at < self.seconds
+
+    def write(self, data):
+        if self.kind == "usb" and self.faulty():
+            from wrangler_obd.transport import TransportError
+            raise TransportError("device reports readiness to read but returned no data")
+        super().write(data)
+
+    def _handle(self, cmd):
+        if cmd == "ATZ":
+            self.reinits += 1
+        if not cmd.startswith("AT") and self.faulty():
+            if self.kind == "reset":
+                self.echo, self.spaces, self.header = True, True, 0x7DF
+                return "LV RESET"
+            return "CAN ERROR"
+        return super()._handle(cmd)
+
+
+def _faulty_key_on(tmp_path, kind, seconds, start_at=2.5, run_s=None, **cfg):
+    vehicle = KeyOnVehicle(start_at=start_at)
+    first = CrankFaultTransport(vehicle, kind, seconds)
+    lg = _key_on_logger(tmp_path, vehicle, **cfg)
+    elm = lg._connect()
+    elm.transport = first  # the connection that sees the fault; a reopen gets a sound one
+    if run_s:
+        threading.Timer(run_s, lambda: setattr(vehicle, "engine_off", True)).start()
+    return lg, elm, first
+
+
+def _crank_doc(folder):
+    return (json.loads((folder / "report.json").read_text(encoding="utf-8")),
+            json.loads((folder / "meta.json").read_text(encoding="utf-8")))
+
+
+def test_can_error_during_the_crank_is_ridden_through_as_one_drive(tmp_path):
+    lg, elm, first = _faulty_key_on(tmp_path, "can", 2.0, run_s=9)
+    folder = lg.record(elm, key_on=True)
+    assert folder is not None and len(list(lg.store.root.iterdir())) == 1
+    doc, meta = _crank_doc(folder)
+    assert meta["engine_started"] and meta["end_reason"] == "engine off"
+    crank = doc["cranking"]
+    assert crank["resting_v"] > 12.3 and 10.0 <= crank["cranking_min_v"] < 10.8  # ATRV still worked
+    assert crank["lost_contact_s"] >= 1 and crank["crank_s"] > 0
+    assert doc["crank_contact_gaps"] and doc["crank_contact_gaps"][0]["to_s"] is not None
+    assert any(m["text"].startswith("lost contact during the crank") for m in doc["markers"])
+    assert first.reinits >= 1  # set up again after two misses
+    assert "Lost contact during the crank" in (folder / "report.md").read_text(encoding="utf-8")
+
+
+def test_adapter_reset_during_the_crank_is_ridden_through(tmp_path):
+    lg, elm, first = _faulty_key_on(tmp_path, "reset", 2.0, run_s=9)
+    folder = lg.record(elm, key_on=True)
+    doc, meta = _crank_doc(folder)
+    assert meta["engine_started"] and doc["cranking"] and first.reinits >= 1
+    assert not first.echo  # settings restored
+
+
+def test_usb_drop_during_the_crank_reopens_the_adapter(tmp_path):
+    lg, elm, first = _faulty_key_on(tmp_path, "usb", 2.0, run_s=9)
+    folder = lg.record(elm, key_on=True)
+    doc, meta = _crank_doc(folder)
+    assert meta["engine_started"] and meta["end_reason"] == "engine off"
+    assert elm.transport is not first  # reopened, and the logger keeps using the same Elm327
+    crank = doc["cranking"]
+    assert crank["lost_contact_s"] > 0 and crank["resting_v"] > 12.3  # reopened at the first miss
+
+
+def test_crank_that_never_gets_an_answer_back_is_kept_not_deleted(tmp_path):
+    lg, elm, _ = _faulty_key_on(tmp_path, "can", 999, crank_ride_through_s=2)
+    folder = lg.record(elm, key_on=True)
+    assert folder is not None
+    doc, meta = _crank_doc(folder)
+    assert meta["end_reason"] == carlogger.CRANK_LOST and not meta["engine_started"]
+    assert doc["cranking"]["cranking_min_v"] < 10.8  # the dip, from the adapter's own reading
+    assert doc["crank_contact_gaps"][-1]["to_s"] is None
+
+
+def test_key_off_without_a_dip_is_still_not_kept(tmp_path):
+    vehicle = KeyOnVehicle(start_at=999)
+    lg = _key_on_logger(tmp_path, vehicle, crank_ride_through_s=1)
+    elm = lg._connect()
+    quiet = CrankFaultTransport(vehicle, "can", 999)
+    quiet.faulty = lambda: vehicle.elapsed() > 2.5  # the bus goes quiet at key off; no dip
+    elm.transport = quiet
+    assert lg.record(elm, key_on=True) is None
+    assert list(lg.store.root.iterdir()) == []
+
+
+def test_ready_light_is_blink_code_13(tmp_path):
+    act = tmp_path / "leds" / "ACT"
+    act.mkdir(parents=True)
+    (act / "trigger").write_text("none [mmc0] timer heartbeat default-on")
+    (act / "max_brightness").write_text("255")
+    seen = []
+    led = carlogger.Led(True, root=str(tmp_path / "leds"))
+    assert sum(ms for _, ms in led.CODE_13) == 7000
+    assert sum(ms for _, ms in led.CODE_13[2:]) - 2000 == 3000  # the three blinks take 3 s, then 2 s off
+    assert [lit for lit, _ in led.CODE_13] == [True, False, True, False, True, False, True, False]
+    stop = threading.Event()
+    real = led._blink
+
+    def record_writes(code, ev):
+        fast = tuple((lit, 1) for lit, _ in code)
+        orig = (act / "brightness")
+        def spy():
+            while not ev.is_set():
+                if orig.exists():
+                    seen.append(orig.read_text())
+                time.sleep(0.0005)
+        threading.Thread(target=spy, daemon=True).start()
+        real(fast, ev)
+    led._blink = record_writes
+    led.show("ready")
+    assert (act / "trigger").read_text() == "none"
+    time.sleep(0.2)
+    led.show("heartbeat")
+    assert (act / "trigger").read_text() == "heartbeat" and led._blinker is None
+    assert "255" in seen and "0" in seen
+    led.show("off")
+    assert (act / "trigger").read_text() == "mmc0"
+
+
 def test_survey_is_off_by_default_and_runs_once_when_armed(tmp_path):
     lg, vehicle = logger_for(tmp_path, survey=carlogger.DEFAULTS["survey"])
     assert not carlogger.DEFAULTS["survey"] and not lg._survey_wanted()
