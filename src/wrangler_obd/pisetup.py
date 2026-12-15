@@ -161,7 +161,7 @@ def local_mac() -> str:
 def package_files() -> dict[str, bytes]:
     """The files the Pi needs: this app's Python modules (the same version as the PC's)."""
     files = {f"wrangler_obd/{p.name}": p.read_bytes() for p in sorted(PACKAGE_DIR.glob("*.py"))}
-    for name in ("install.sh", "wrangler-logger.service", "wrangler-live.service"):
+    for name in ("install.sh", "wrangler-logger.service", "wrangler-live.service", "wrangler-survey-once.service"):
         data = resources.files("wrangler_obd").joinpath("pi", name).read_bytes()
         files[f"pi/{name}"] = data.replace(b"\r\n", b"\n")  # a Windows copy may have CRLF line ends; bash can't run those
     return files

@@ -18,6 +18,7 @@ DIP_V = 0.8             #: a drop this far below rest, engine still off, counts 
 WEAK_V = 9.6
 FINE_V = 10.0
 MAX_CRANK_S = 20.0
+FALSE_ALARM_S = 3.0  #: a dip with no engine rotation this long after it began is not a crank
 
 
 class CrankWatch:
@@ -55,6 +56,12 @@ class CrankWatch:
                 self.crank_start = t
             self.min_v = volts if self.min_v is None else min(self.min_v, volts)
         elif self.crank_start is None:
+            self.rest.append(volts)
+        elif (rpm is not None and rpm < CRANK_RPM and t - self.crank_start > FALSE_ALARM_S
+              and self.rest and volts >= statistics.median(self.rest[-20:]) - DIP_V / 2):
+            # A dip with the engine never turning, and the voltage back near rest: a load switched
+            # on with the key on (headlights, blower), not a crank. Keep watching.
+            self.crank_start = self.min_v = None
             self.rest.append(volts)
         if self.crank_start is not None and t - self.crank_start > MAX_CRANK_S:
             self.finish(t)

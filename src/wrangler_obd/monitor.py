@@ -24,7 +24,7 @@ from collections import deque
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import battery, drives, economy, extras, report, troubleshoot
+from . import battery, checks, drives, economy, extras, report, troubleshoot
 from .elm327 import Elm327, ElmError
 from .pids import PIDS, to_imperial
 from .transport import TransportError
@@ -39,7 +39,8 @@ MIN_INTERVAL_S = 0.05
 
 class Monitor:
     def __init__(self, elm: Elm327, out: Path, notes: str = "", speed_factor: float = 1.0,
-                 tires: dict | None = None, sync_every_s: float | None = None, live_analysis: bool = True) -> None:
+                 tires: dict | None = None, sync_every_s: float | None = None, live_analysis: bool = True,
+                 crank_focus: bool = False) -> None:
         self.elm, self.out, self.notes, self.speed_factor = elm, Path(out), notes, speed_factor
         #: When set, the log is forced onto the disk this often (the in-Jeep logger,
         #: where power can vanish), so a sudden power cut loses only the last few seconds.
@@ -49,6 +50,11 @@ class Monitor:
         self.live_analysis = live_analysis
         #: Tire diameters behind ``speed_factor``, recorded in the report.
         self.tires = tires
+        #: Until the engine starts, read only rpm and the voltage, as fast as the adapter allows
+        #: (no slow readings, no manufacturer extras after the first pass), so the second or two
+        #: of cranking dip is sampled densely. The in-Jeep logger sets this when it starts a
+        #: recording at key on.
+        self.crank_focus = crank_focus
         self.start_info: dict | None = None
         self.phase = "starting"
         self.samples: deque[tuple[float, dict[str, float]]] = deque(maxlen=BUFFER)
@@ -84,6 +90,11 @@ class Monitor:
     @property
     def running(self) -> bool:
         return self.finished is None
+
+    @property
+    def ready_to_crank(self) -> bool:
+        """Codes and readiness are read and the voltage is being watched: safe to start the engine."""
+        return self.phase == "recording" and self.crank.watching and self.count > 0
 
     def add_marker(self, text: str) -> dict:
         marker = {"t": round(time.time() - self.started, 1), "text": text.strip()[:200] or "Marker"}
@@ -138,13 +149,14 @@ class Monitor:
                     tick = time.time()
                     full_pass = self.count % SLOW_EVERY == 0
                     wanted = fast + (slow if full_pass else [])
-                    if self.crank.watching and not full_pass and "rpm" in fast:
+                    focus = self.crank_focus and self.crank.watching and self.count > 0
+                    if self.crank.watching and (not full_pass or focus) and "rpm" in fast:
                         # Still watching means the engine hasn't run yet (key on, engine off):
                         # read rpm and voltage as fast as possible
                         # so the dip while cranking isn't missed.
                         wanted = ["rpm"]
                     values = {k: r.value for k, r in self.elm.read_pids(wanted).items()}
-                    if found and self.count % EXTRAS_EVERY == 0:
+                    if found and self.count % EXTRAS_EVERY == 0 and not focus:
                         values.update(self._read_extras(found))
                     if self.crank.watching:
                         self._watch_crank(tick, values.get("rpm"))
@@ -267,6 +279,7 @@ class Monitor:
             self.crank.finish(data[-1][0])  # recording ended mid-crank or with the engine off
         doc["cranking"] = self.crank.result
         doc["drive"]["cranking_min_v"] = (self.crank.result or {}).get("cranking_min_v")
+        checks.add_to_report(doc, data, self.speed_factor)
         doc["markers"] = list(self.markers)
         doc["segments_between_markers"] = report.segments_between(data, self.markers, self.speed_factor)
         (self.out / "report.json").write_text(report.to_json(doc), encoding="utf-8")

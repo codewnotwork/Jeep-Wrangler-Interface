@@ -62,6 +62,18 @@ minutes and fuel share, idle and cruise long-term fuel correction, idle rpm spre
 `cranking` the battery check (null unless the recording began with the engine off). Mode 06
 results carry `checks` (what the test is for) and `verdict` (pass and how close to the limit).
 A `small_vacuum_leak` cause means idle LTFT is a few points above cruise: mild, and can be normal.
+`fuel_trims` puts long-term and total trim per bank at warm idle next to steady cruise (25 mph+),
+with a `reading` (lean at idle only: leak; lean at both: fuel delivery or MAP). `coast_down`
+lists foot-off coasts from about 45 to 25 mph with the slow-down rate (mph/s), early versus
+late in the drive (a dragging brake gets worse as it heats). No brake pedal, wind or grade in
+the data, so treat it as a trend across drives on the same road. `drive` carries the per-bank
+trims, `coast_mph_s` and `trans_max_f` for the Drive history charts.
+
+**In-Jeep logger drives** start at key on (engine off), so `cranking` is filled on the Pi too.
+The Pi's green light: solid = reading codes (wait), fast blink = ready to crank, heartbeat =
+recording. The full survey is off; a one-time parked session finishes the mapping
+(`sudo systemctl start wrangler-survey-once` on the Pi, then start the engine and idle; it
+stops when mapping is done or the truck moves).
 
 ## Commands and what to read
 
@@ -110,10 +122,12 @@ read near ambient after sitting overnight and 70-95 °C after a drive. Then set
 **Found on the owner's 2010 (live session, 2026-12-10):** engine computer 7E0, service 22
 B010, two bytes, e.g. `21 62`. It answers only after a tester present that asks for a reply
 (`3E01`; the engine computer refuses `3E00` with 7F 3E 12), and it moved with coolant with a
-lag (fan cycle), in steps of 12 counts. Logged raw on every drive as `x_trans_temp_b010`.
-The scale is not settled: first byte in °C gives about 91 °F warm; both bytes / 64 gives about
-134 °F. A cold start (fluid at outside air temperature) decides it. Nothing answers at 7E1:
-on the 2010 the engine computer runs the 42RLE.
+lag (fan cycle), in steps of 12 counts. Logged on every drive as `x_trans_temp_b010`, using
+both bytes / 64 = °F (stored in °C like every reading; raw = °F × 64). That scale fits both
+readings so far (134 °F after a long warm session, 101 °F 7.5 minutes after a cold start) but
+is **provisional** until a cold-soak key-on reading lands near the outside air temperature:
+`report.json` → `trans_temp_b010.cold_soak` makes that check automatically on any drive that
+starts cold-soaked. Nothing answers at 7E1: on the 2010 the engine computer runs the 42RLE.
 
 The same wake-up opens about 1,800 other service-22 items in the engine computer (blocks 01-07,
 11, 20, 2A, 30, 80, 9E, 9F, B0, B1, D0). The ABS module answers at 784 (replies 785) with
