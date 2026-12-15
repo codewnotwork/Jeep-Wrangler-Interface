@@ -18,13 +18,17 @@ around zero) and four bytes as one (ABCD).
 * **Learned**: steady within each drive but different between drives, like the
   adaptive values the computer keeps (fuel trims, idle, the transmission's
   clutch volume indexes).
-* **Possible**: a weaker fit (0.85 to 0.97), worth a look.
+* **Possible**: a weaker fit (0.85 to 0.97).
 * **Unexplained**: changes, but fits nothing yet.
 
 Items that never changed are only counted, apart from text (part numbers,
-calibration names). Findings are leads, not facts: they come with their
-strength and sample counts. A strong match becomes a named reading in
-``extras.py`` once it is checked against something independent.
+calibration names). The report gives the fit numbers (which reading, the
+formula, r, sample counts) and no labels; what an item is gets decided by
+whoever reads it. A strong fit becomes a named reading in ``extras.py`` only
+once it is checked against something independent.
+
+It runs only when asked (the app's own button, or ``wrangler-obd decode``),
+never by itself.
 
 The report goes to ``<data_dir>/decoder/decoder-report.md`` and ``.json``.
 Standard library only, like the rest of the app.
@@ -666,7 +670,7 @@ def _range(r: dict) -> str:
 
 
 def _strength(r: float) -> str:
-    return f"{abs(r):.3f}" + (" (falls as it rises)" if r < 0 else "")
+    return f"{r:+.3f}"
 
 
 def _n(count: int, one: str, many: str) -> str:
@@ -679,19 +683,16 @@ def to_markdown(doc: dict) -> str:
     drives = doc["drives"]
     span = f" ({drives[0]} to {drives[-1]})" if len(drives) > 1 else (f" ({drives[0]})" if drives else "")
     never = c["still"] + c["text"]
-    lines = ["# Hidden engine data: what the items seem to be", "",
+    lines = ["# Hidden engine data: fit numbers", "",
              f"From {_n(len(drives), 'drive', 'drives')}{span}, {_n(doc['reads'], 'answer', 'answers')}. "
              f"Items read so far: {doc['items_seen']:,}" + (f" of the {survey:,} the survey found." if survey else ".") + " "
-             f"{_n(c['match'], 'matches a reading', 'match a reading')}, {_n(c['state'], 'looks like a state', 'look like states')}, "
-             f"{_n(c['counter'], 'counts up', 'count up')}, "
-             f"{_n(c['learned'], 'looks learned', 'look learned')} (steady in a drive, different between drives), "
-             f"{_n(c['flags'], 'has flag bits', 'have flag bits')}, {_n(c['possible'], 'is a possible match', 'are possible matches')}, "
-             f"{_n(c['unexplained'], 'changes but fits nothing yet', 'change but fit nothing yet')}, and "
-             f"{_n(never, 'has never changed', 'have never changed')}"
-             + (f" ({_n(c['text'], 'holds', 'hold')} text)." if c["text"] else "."), "",
-             "These are leads, not facts. A match is only as good as the drives behind it: one drive that just "
-             "warmed up makes every temperature, the run time and the fuel level look alike. Check a strong one "
-             "against something independent before relying on it.", ""]
+             f"Straight-line fit r {MATCH_R} or more: {c['match']:,}. Few values that split a reading: {c['state']:,}. "
+             f"Only counts up: {c['counter']:,}. Steady within a drive, different between drives: {c['learned']:,}. "
+             f"Single bits that split a reading: {c['flags']:,}. Fit r {POSSIBLE_R} to {MATCH_R}: {c['possible']:,}. "
+             f"Changes, no fit: {c['unexplained']:,}. Never changed: {never:,}"
+             + (f" ({c['text']:,} of them text)." if c["text"] else "."), "",
+             "Every fit is computed over the drives above only. In drives that mostly warm up, the temperatures, "
+             "the run time and the fuel level all move together, so they also fit each other.", ""]
     items = doc["items"]
 
     def section(title: str, cls: str, header: list[str], row) -> None:
@@ -710,42 +711,44 @@ def to_markdown(doc: dict) -> str:
         return [f"`{r['item']}`", b["name"], f"{b['unit']} = {b['formula']}", _strength(b["r"]),
                 f"{b['samples']} ({r['drives']} drive{'s' if r['drives'] != 1 else ''})", also]
 
-    section("Matches", "match", ["Item", "Follows", "How to read it", "Strength (r)", "Samples", "Also close"], best_text)
+    section(f"Straight-line fit with a reading, r {MATCH_R} or more", "match",
+            ["Item", "Reading", "Formula", "r", "Samples", "Next best fits"], best_text)
 
     def state_text(r: dict) -> list[str]:
         s = r["state"]
         groups = "; ".join(f"{g['value']}: {g['mean']} {g['unit']} ({g['count']}×)" for g in s["groups"])
         return [f"`{r['item']}`", f"{s['part']}", s["name"], f"{s['strength']:.2f}", groups]
 
-    section("States", "state", ["Item", "Part", "Splits", "Strength", "Value: average reading (count)"], state_text)
+    section("Few values that split a reading", "state", ["Item", "Part", "Reading", "Share explained", "Value: average reading (count)"],
+            state_text)
 
     def counter_text(r: dict) -> list[str]:
         k = r["counter"]
         hint = f"{r['best']['name']} {abs(r['best']['r']):.2f}" if "best" in r else ""
         return [f"`{r['item']}`", k["part"], f"{k['first']} → {k['last']}", str(k["increments"]), hint]
 
-    section("Counters", "counter", ["Item", "Part", "From → to", "Steps up", "Closest reading"], counter_text)
+    section("Only counts up", "counter", ["Item", "Part", "From → to", "Steps up", "Closest reading"], counter_text)
 
     def learned_text(r: dict) -> list[str]:
         vals = ", ".join(f"{x['drive'][:15]}: {x['raw']}" for x in r["learned"][-6:])
         return [f"`{r['item']}`", vals]
 
-    section("Learned values", "learned", ["Item", "Value by drive (newest 6)"], learned_text)
+    section("Steady within a drive, different between drives", "learned", ["Item", "Value by drive (newest 6)"], learned_text)
 
     def flag_text(r: dict) -> list[str]:
         f = r["flags"][0]
         return [f"`{r['item']}`", f"{f['part']} bit {f['bit']}", f["name"], f"{f['strength']:.2f}",
                 f"{f['mean_when_on']} on / {f['mean_when_off']} off {f['unit']}", f"{f['on_share'] * 100:.0f}%"]
 
-    section("Flag bits", "flags", ["Item", "Bit", "Goes with", "Strength", "Average reading", "Time on"], flag_text)
-    section("Possible matches", "possible", ["Item", "Closest", "How it would read", "Strength (r)", "Samples", "Also close"],
+    section("Single bits that split a reading", "flags", ["Item", "Bit", "Reading", "Split", "Average reading", "Time on"], flag_text)
+    section(f"Straight-line fit, r {POSSIBLE_R} to {MATCH_R}", "possible", ["Item", "Reading", "Formula", "r", "Samples", "Next best fits"],
             best_text)
 
     def unexplained_text(r: dict) -> list[str]:
         hint = f"{r['best']['name']} {abs(r['best']['r']):.2f}" if "best" in r else "nothing"
         return [f"`{r['item']}`", str(r["bytes"]), _range(r), str(r["samples"]), hint]
 
-    section("Changes but fits nothing yet", "unexplained", ["Item", "Bytes", "Values (hex)", "Samples", "Closest"],
+    section(f"Changes, no fit of r {POSSIBLE_R} or more", "unexplained", ["Item", "Bytes", "Values (hex)", "Samples", "Closest r"],
             unexplained_text)
 
     def text_text(r: dict) -> list[str]:
@@ -757,16 +760,14 @@ def to_markdown(doc: dict) -> str:
               "item B010 of the engine computer (7E0).",
               "- **Part** letters name the bytes of the answer: A is the first, AB the first two read as one "
               "number (A × 256 + B), ABCD four bytes.",
-              "- **How to read it** turns the raw number into the reading, in the unit where the numbers come out "
+              "- **Formula** turns the raw number into the reading, in the unit where the numbers come out "
               "round (the truck often stores °F, or mph, even though OBD reports °C and km/h).",
-              "- **Strength** is the correlation: 1.000 is a perfect straight line. Above 0.97 with a few hundred "
-              "samples over several drives is a strong lead.",
-              "- **Strength** for a state or a flag bit: for on/off, 1.00 means every reading with it on is above "
-              "(or below) every reading with it off; for 3 to 8 values, the share of the reading's spread the "
-              "values explain. 0.9 or more is clean.",
-              "- **States** list each value with the average of the reading it splits. For the 42RLE's gear, "
-              "engine rpm per mph steps down with each gear (about 114, 63, 40 and 28 in 1st to overdrive with "
-              "3.73 gears and the converter locked).",
+              "- **r** is the correlation of the straight-line fit: 1.000 is a perfect line; a minus sign means "
+              "the item falls as the reading rises.",
+              "- **Share explained** (few values) is the share of the reading's spread that the item's 3 to 8 "
+              "values account for. **Split** (one bit) is 1.00 when every reading with the bit on is above (or "
+              "below) every reading with it off.",
+              "- For few-value items, each value is listed with the average of the reading it splits.",
               "- Items never read yet are not listed: the Pi works through them a few per pass.", ""]
     return "\n".join(lines)
 

@@ -1,25 +1,20 @@
-"""Per-drive checks that compare across drives: fuel trims by bank, coast-down, trans temp.
+"""Per-drive numbers that compare across drives: fuel trims by bank, coast-down, trans temp.
 
 ``fuel_trims`` puts long-term and total (short + long) fuel correction for each
 bank at warm settled idle next to the same numbers at steady cruise (25 mph or
-more). On a speed-density engine like the 3.8L (no air flow sensor), the
-pattern says where to look: lean at idle that goes away at cruise is unmetered
-air (a vacuum leak, or an exhaust leak ahead of the upstream O2 sensor, which
-reads lean most at idle); lean at idle and cruise alike is fuel delivery
-(pump, filter, regulator, injectors) or the MAP sensor.
+more).
 
 ``coast_down`` finds stretches where the truck slowed from about 45 to 25 mph
-with the foot off the accelerator, and reports how fast it slowed. A dragging
-brake makes the truck slow faster, and worse as the brake heats up over a
-drive. OBD has no brake pedal signal and no wind or grade, so this is a trend
-to watch across drives, not proof on its own.
+with the foot off the accelerator, and measures how fast it slowed (mph per
+second), split by the first and second half of the drive.
 
 ``trans_temp`` reads the transmission temperature found at 22 B010 (scale
-provisional: raw / 64 = °F) and, when the drive started cold-soaked, checks
-the first reading against the intake air temperature: after a night parked,
-the fluid should read near the outside air.
+provisional: raw / 64 = °F) and, when the drive started cold-soaked, puts the
+first reading next to the intake air and coolant temperatures, which is the
+reading that will confirm the scale.
 
-All inputs are metric samples ``(elapsed_s, {key: value})``.
+These only measure. What the numbers mean is left to whoever reads the report
+(the diagnostic LLM). All inputs are metric samples ``(elapsed_s, {key: value})``.
 """
 
 from __future__ import annotations
@@ -35,10 +30,6 @@ KMH_PER_MPH = 1.609344
 MIN_SECONDS = troubleshoot.MIN_SECONDS
 
 # -- fuel trims ---------------------------------------------------------------
-
-LEAN = 8.0          #: total correction, percent, that counts as lean (matches troubleshoot.TRIM_LIMIT)
-IDLE_GAP = 5.0      #: idle this much leaner than cruise: the leak pattern
-BANK_GAP = 6.0      #: banks this far apart
 
 
 def _f(c: float) -> float:
@@ -65,40 +56,7 @@ def fuel_trims(samples: Sequence[Sample]) -> dict:
         rows = [v for _, v in part]
         out[name] = {"seconds": round(troubleshoot._seconds(samples, part)),
                      "b1": _bank_numbers(rows, "b1"), "b2": _bank_numbers(rows, "b2")}
-    out["reading"] = trim_reading(out)
     return out
-
-
-def trim_reading(t: dict) -> str:
-    """One plain sentence on what the idle-versus-cruise pattern points at."""
-    idle, cruise = t["idle"], t["cruise"]
-    if idle["seconds"] < MIN_SECONDS or cruise["seconds"] < MIN_SECONDS:
-        missing = [n for n, p in (("warm idle", idle), ("steady cruise", cruise)) if p["seconds"] < MIN_SECONDS]
-        return (f"Not enough {' or '.join(missing)} in this drive to compare (needs about {MIN_SECONDS:.0f} s "
-                "of each with the engine warm).")
-    notes = []
-    for bank, label in (("b1", "Bank 1"), ("b2", "Bank 2")):
-        i, c = idle[bank]["total"], cruise[bank]["total"]
-        if i is None or c is None:
-            continue
-        if i >= LEAN and i - c >= IDLE_GAP and c < LEAN:
-            notes.append(f"{label} is lean at idle ({i:+.1f}%) but not at cruise ({c:+.1f}%): the leak pattern "
-                         "(vacuum or intake leak, or an exhaust leak ahead of that bank's upstream O2 sensor).")
-        elif i >= LEAN and c >= LEAN:
-            notes.append(f"{label} is lean at idle ({i:+.1f}%) and at cruise ({c:+.1f}%): points at fuel delivery "
-                         "(pressure, filter, injectors) or the MAP sensor rather than a leak.")
-        elif c >= LEAN:
-            notes.append(f"{label} is lean at cruise only ({c:+.1f}%): more fuel needed under load points at fuel "
-                         "delivery (pump or filter).")
-        elif i <= -LEAN or c <= -LEAN:
-            notes.append(f"{label} is rich ({i:+.1f}% idle, {c:+.1f}% cruise): the PCM is taking fuel away.")
-    gaps = [(n, abs(t[n]["b1"]["total"] - t[n]["b2"]["total"])) for n in ("idle", "cruise")
-            if t[n]["b1"]["total"] is not None and t[n]["b2"]["total"] is not None]
-    split = [f"{n} ({g:.1f} points)" for n, g in gaps if g >= BANK_GAP]
-    if split:
-        notes.append("The banks differ at " + " and ".join(split) + ": something on one side only (a leak on "
-                     "that side, an injector, or that bank's O2 sensor or exhaust).")
-    return " ".join(notes) or "Fuel correction is within ±8% at idle and cruise on both banks: normal."
 
 
 def trims_markdown(t: dict) -> list[str]:
@@ -113,7 +71,11 @@ def trims_markdown(t: dict) -> list[str]:
         p = t[name]
         out.append(f"| {title} | {p['seconds']} | {cell(p['b1']['ltft'])} | {cell(p['b1']['total'])} | "
                    f"{cell(p['b2']['ltft'])} | {cell(p['b2']['total'])} |")
-    out += ["", t["reading"]]
+    short = [title for name, title in (("idle", "warm idle"), ("cruise", "steady cruise"))
+             if t[name]["seconds"] < MIN_SECONDS]
+    if short:
+        out += ["", f"Less than {MIN_SECONDS:.0f} s of {' and of '.join(short)} in this drive: those averages are "
+                "missing or rest on few samples."]
     return out
 
 
@@ -126,12 +88,9 @@ COAST_MIN_S = 4.0
 COAST_MAX_GAP_S = 3.0      #: a gap in the log longer than this breaks a stretch
 COAST_BRAKING_MPH_S = 2.5  #: faster than this the brakes were surely on: left out
 COAST_REGAIN_MPH = 1.0     #: speed creeping back up this much (downhill) ends a stretch
-TREND_PCT = 15.0           #: late stretches this much quicker than early ones is worth a mention
 
-COAST_CAVEAT = ("OBD has no brake pedal signal, wind or road grade: a light touch of the brake, a headwind or "
-                "an uphill makes a stretch slow faster. Stretches slowing more than 2.5 mph per second are left "
-                "out as braking. In Drive the transmission adds some engine braking. Compare drives on the same "
-                "road; an IR thermometer on each wheel after a drive is the confirmation.")
+COAST_CAVEAT = ("OBD has no brake pedal signal, wind or road grade. Stretches slowing more than 2.5 mph per second "
+                "are left out as braking. In Drive the transmission adds some engine braking.")
 
 
 def _slope(points: list[tuple[float, float]]) -> float:
@@ -147,12 +106,12 @@ def coast_down(samples: Sequence[Sample], speed_factor: float = 1.0) -> dict:
     samples = [(t, v) for t, v in samples if "speed" in v]
     rest = troubleshoot.rest_levels([v for _, v in samples])
     out: dict = {"stretches": [], "left_out_braking": 0, "median_mph_s": None, "early_median_mph_s": None,
-                 "late_median_mph_s": None, "reading": "", "caveat": COAST_CAVEAT}
+                 "late_median_mph_s": None, "missing": None, "caveat": COAST_CAVEAT}
     if not rest:
-        out["reading"] = "The truck did not report pedal or relative throttle position, so coasting can't be found."
+        out["missing"] = "no pedal or relative throttle position in the log, so foot-off stretches can't be found"
         return out
     if len(samples) < 2:
-        out["reading"] = "No speed data."
+        out["missing"] = "no speed data"
         return out
     t_first, t_last = samples[0][0], samples[-1][0]
     mid = (t_first + t_last) / 2
@@ -205,26 +164,14 @@ def coast_down(samples: Sequence[Sample], speed_factor: float = 1.0) -> dict:
     if late:
         out["late_median_mph_s"] = round(statistics.median(late), 2)
     if not rates:
-        out["reading"] = ("No usable coast from 45 to 25 mph with the foot off the pedal in this drive. "
-                          "Letting the truck roll down from 45 mph on a flat, quiet road gives one.")
-    elif len(early) >= 2 and len(late) >= 2:
-        e, l = out["early_median_mph_s"], out["late_median_mph_s"]
-        change = (l - e) / e * 100 if e else 0.0
-        if change >= TREND_PCT:
-            out["reading"] = (f"Coasts slowed {change:.0f}% faster in the second half of the drive ({e} → {l} mph/s): "
-                              "what a brake that drags more as it heats up would do (or different roads).")
-        else:
-            out["reading"] = f"No build-up over the drive (early {e}, late {l} mph/s)."
-    else:
-        out["reading"] = (f"{len(rates)} usable coast(s), median {out['median_mph_s']} mph/s. Not enough in each half "
-                          "of the drive to compare early with late.")
+        out["missing"] = "no foot-off stretch from 45 to 25 mph in this drive"
     return out
 
 
 def coast_markdown(c: dict) -> list[str]:
-    out = ["## Coast-down (brake drag check)", "",
+    out = ["## Coast-down, 45 to 25 mph, foot off", "",
            "Each row is a stretch where the truck slowed from about 45 to 25 mph with the foot off the pedal. "
-           "Higher mph per second means it slowed faster. Compare with other drives on the same road.", ""]
+           "Higher mph per second means it slowed faster.", ""]
     if c["stretches"]:
         out += ["| Minutes in | From mph | To mph | Seconds | mph per second | Half of drive |",
                 "|---|---|---|---|---|---|"]
@@ -233,7 +180,14 @@ def coast_markdown(c: dict) -> list[str]:
         out.append("")
     if c.get("left_out_braking"):
         out.append(f"{c['left_out_braking']} stretch(es) left out as braking.")
-    out += [c["reading"], "", f"_{c['caveat']}_"]
+    if c.get("missing"):
+        out.append(f"No stretches: {c['missing']}.")
+    else:
+        def num(x):
+            return "none" if x is None else f"{x} mph/s"
+        out.append(f"Median {num(c['median_mph_s'])}; first half of the drive {num(c['early_median_mph_s'])}, "
+                   f"second half {num(c['late_median_mph_s'])}.")
+    out += ["", f"_{c['caveat']}_"]
     return out
 
 
@@ -242,12 +196,11 @@ def coast_markdown(c: dict) -> list[str]:
 TRANS_KEY = "x_trans_temp_b010"
 COLD_SOAK_GAP_F = 10.0    #: coolant within this of intake air at the start: the truck sat long enough
 COLD_SOAK_MAX_F = 100.0   #: ...and below this
-SCALE_FITS_F = 15.0       #: first trans reading within this of intake air: the scale fits
 FIRST_READ_S = 180.0
 
 
 def trans_temp(samples: Sequence[Sample]) -> dict | None:
-    """Trans temp from 22 B010, with a scale check when the drive started cold-soaked."""
+    """Trans temp from 22 B010, with the start temperatures beside it when the drive started cold-soaked."""
     samples = list(samples)
     trans = [(t, v[TRANS_KEY]) for t, v in samples if TRANS_KEY in v]
     if not trans:
@@ -268,9 +221,7 @@ def trans_temp(samples: Sequence[Sample]) -> dict | None:
     elif abs(cf - iff) > COLD_SOAK_GAP_F or cf > COLD_SOAK_MAX_F:
         check.update(checked=False, why="not a cold-soak start (the engine was still warm from earlier)")
     else:
-        diff = out["first_f"] - iff
-        fits = abs(diff) <= SCALE_FITS_F
-        check.update(checked=True, trans_minus_air_f=round(diff), scale_fits=fits)
+        check.update(checked=True, trans_minus_air_f=round(out["first_f"] - iff))
     out["cold_soak"] = check
     return out
 
@@ -279,15 +230,13 @@ def trans_markdown(x: dict) -> list[str]:
     out = ["## Transmission temperature (22 B010, provisional)", "",
            f"- First reading {x['first_f']} °F ({x['first_at_s']} s after the recording started); "
            f"highest {x['max_f']} °F.",
-           f"- Scale used: {x['scale']}. It fits the readings so far but stays provisional until a cold-soak "
-           "start confirms it."]
+           f"- Scale used: {x['scale']} (provisional, not yet checked on a cold-soak start)."]
     c = x.get("cold_soak") or {}
     if c.get("checked"):
-        verdict = "fits: the scale looks right" if c["scale_fits"] else "does NOT fit: the scale needs another look"
-        out.append(f"- Cold-soak check: fluid {x['first_f']} °F against intake air {c['intake_air_f']} °F and coolant "
-                   f"{c['coolant_f']} °F ({c['trans_minus_air_f']:+d} °F). This {verdict}.")
+        out.append(f"- Cold-soak start: first trans reading {x['first_f']} °F, intake air {c['intake_air_f']} °F, "
+                   f"coolant {c['coolant_f']} °F (trans minus air {c['trans_minus_air_f']:+d} °F).")
     elif c:
-        out.append(f"- Cold-soak check: not possible this drive ({c.get('why')}).")
+        out.append(f"- Not a cold-soak start for this purpose: {c.get('why')}.")
     return out
 
 

@@ -253,7 +253,7 @@ def test_a_fault_in_the_watch_does_not_end_the_drive(tmp_path):
     watch.read_some = broken
     elm = Elm327(SimulatedTransport(SimulatedVehicle(seed=5)))
     elm.connect()
-    monitor = Monitor(elm, tmp_path / "run", items=watch, live_analysis=False)
+    monitor = Monitor(elm, tmp_path / "run", items=watch)
     monitor.start()
     time.sleep(0.6)
     monitor.stop()

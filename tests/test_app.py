@@ -50,7 +50,7 @@ def test_steps_run_and_save_progress(app, tmp_path, monkeypatch):
         wait_for(app)
         assert app.job.ok, app.job.as_dict()["log"]
     assert set(app.progress) == {"pedal", "drive", "idle-1"}
-    assert "finding(s)" in app.progress["drive"]["summary"]
+    assert "finding" not in app.progress["drive"]["summary"] and "transmission" in app.progress["drive"]["summary"]
     assert app.has_trans_temp() is True  # the simulator answers the 21 30 request
     saved = json.loads((tmp_path / "jeep-data" / "progress.json").read_text())
     assert saved["idle-1"]["folder"].endswith("idle-1")

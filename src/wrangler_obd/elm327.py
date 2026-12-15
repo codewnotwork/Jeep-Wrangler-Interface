@@ -322,6 +322,10 @@ class Elm327:
                     codes.append(code)
         return codes
 
+    def pending_dtcs(self) -> list[str]:
+        """Mode 07 alone: codes the PCM has seen once but not yet confirmed."""
+        return self._read_dtcs("07")
+
     def read_dtcs(self) -> DtcReport:
         status = self.monitor_status()
         return DtcReport(

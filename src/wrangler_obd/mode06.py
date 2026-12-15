@@ -182,31 +182,24 @@ class TestResult:
             return (1 - 2 * m, "both") if m is not None else None
         return None
 
-    def verdict(self) -> str:
-        """One plain-English line on the result and its room to spare."""
-        if not self.passed:
-            return f"FAILED: {_num(self.value)} is outside {_num(self.minimum)} to {_num(self.maximum)}."
+    def result(self) -> str:
+        """The PCM's own pass/fail with the numbers behind it. No grading of how close it is."""
+        word = "pass" if self.passed else "FAIL"
         if _purpose_key(self.mid) == "misfire" and self.unit == "counts":
-            n = round(self.value)
-            return "No misfires counted." if n == 0 else f"{n} misfire{'s' if n != 1 else ''} counted."
-        if self.minimum == self.maximum and self.value == self.minimum:
-            return f"Passed: {_num(self.value)}, the expected value."
+            return f"{word}: {round(self.value)} counted"
         if self.minimum == self.maximum or self.open_ended:
-            return f"Passed. Reports {_num(self.value)}; no limit applies."
+            return f"{word}: {_num(self.value)}"
+        return f"{word}: {_num(self.value)} (limits {_num(self.minimum)} to {_num(self.maximum)})"
+
+    def limit_used_pct(self) -> float | None:
+        """How far the value has gone toward the limit that applies, in percent (0 far, 100 at it)."""
         use = self.limit_use() if self.scaled else None
-        if use is None:
-            return f"Passed ({_num(self.value)}, allowed {_num(self.minimum)} to {_num(self.maximum)})."
-        frac, side = use
-        if frac >= 0.999:
-            return f"Passed: reached the {_num(self.value)} the PCM looks for."
-        limit = {"max": f"limit {_num(self.maximum)}", "min": f"must stay above {_num(self.minimum)}",
-                 "both": f"allowed {_num(self.minimum)} to {_num(self.maximum)}"}[side]
-        how = "with plenty of room" if frac < 0.5 else "with some room" if frac < 0.8 else "but near the limit"
-        return f"Passed {how}: {_num(self.value)} ({limit}, {frac * 100:.0f}% of the way to it)."
+        return None if use is None else round(use[0] * 100, 1)
 
     def as_dict(self) -> dict:
         return {
-            "monitor": self.monitor, "test": self.test, "checks": self.purpose, "verdict": self.verdict(),
+            "monitor": self.monitor, "test": self.test, "checks": self.purpose, "result": self.result(),
+            "limit_used_pct": self.limit_used_pct(),
             "mid": f"{self.mid:02X}", "tid": f"{self.tid:02X}",
             "value": round(self.value, 4), "min": round(self.minimum, 4), "max": round(self.maximum, 4),
             "unit": self.unit if self.scaled else f"raw (unit id {self.unit_id:02X})",

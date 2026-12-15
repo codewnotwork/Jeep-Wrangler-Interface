@@ -2,10 +2,9 @@
 
 When a recording starts with the key on and the engine off, the monitor
 reads the adapter's voltage (ATRV) as fast as it can until the engine
-runs. A healthy battery and starter hold the voltage above about 10 V
-while cranking; a dip below about 9.6 V means a weak battery, a poor
-connection or a starter drawing too much. Resting voltage before the
-start says how charged the battery was (12.6 V full, 12.2 V about half).
+runs, and records the resting voltage before the start, the lowest voltage
+while cranking and how long the crank took. It records only; what the
+numbers mean is left to whoever reads the report.
 """
 
 from __future__ import annotations
@@ -15,8 +14,6 @@ import statistics
 CRANK_RPM = 100.0       #: below this the engine is off
 RUNNING_RPM = 400.0     #: above this it has started
 DIP_V = 0.8             #: a drop this far below rest, engine still off, counts as cranking
-WEAK_V = 9.6
-FINE_V = 10.0
 MAX_CRANK_S = 20.0
 FALSE_ALARM_S = 3.0  #: a dip with no engine rotation this long after it began is not a crank
 
@@ -75,18 +72,4 @@ class CrankWatch:
             "resting_v": rest,
             "cranking_min_v": round(self.min_v, 2),
             "crank_s": round(t - self.crank_start, 1),
-            "verdict": verdict(rest, self.min_v),
         }
-
-
-def verdict(rest: float | None, min_v: float) -> str:
-    if min_v < WEAK_V:
-        return (f"Weak: the voltage fell to {min_v:.1f} V while cranking (under {WEAK_V} V). "
-                "Have the battery load-tested and check the terminals and ground strap.")
-    if min_v < FINE_V:
-        return (f"Borderline: {min_v:.1f} V while cranking. Fine for now; worth a load test "
-                "before cold weather.")
-    text = f"Good: the voltage held at {min_v:.1f} V or above while cranking."
-    if rest is not None and rest < 12.3:
-        text += f" Resting voltage was low ({rest:.1f} V), so the battery wasn't fully charged."
-    return text

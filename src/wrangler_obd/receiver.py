@@ -324,7 +324,8 @@ def received_drives(data_dir: Path | None = None, limit: int = 50) -> list[dict]
             "end_reason": meta.get("end_reason"),
             "recovered": bool(meta.get("recovered")),
             "mpg": (doc.get("fuel_economy") or {}).get("mpg"),
-            "findings": len(doc.get("findings") or []),
+            "code_changes": len((doc.get("code_checks") or {}).get("changes") or []),
+            "check_engine_light_on": doc.get("check_engine_light_on"),
             "has_report": (folder / "report.md").is_file(),
         })
     return out

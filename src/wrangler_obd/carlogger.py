@@ -87,7 +87,9 @@ DEFAULTS: dict = {
     "min_drive_s": 60,           #: shorter drives (moving the truck) are not kept
     "sync_every_s": 5,           #: how often the log is forced onto the card
     "upload_every_s": 30,
-    "power_off_confirm_s": 3,    #: outside power gone this long counts as key off
+    #: Outside power gone this long counts as key off. Long enough that a quick stop (fuel,
+    #: a store) keeps the Pi running, so it doesn't shut down and boot again in between.
+    "power_off_confirm_s": 180,
     #: When the truck stops answering, how a drive's end is told apart from a real fault.
     #: On a JK the OBD port keeps its 12 V after key off until a door opens, so the bus
     #: goes quiet first and the power board only sees the power go a little later.
@@ -95,8 +97,10 @@ DEFAULTS: dict = {
     "key_off_probe_s": 10,       #: then ask for rpm and speed for this long
     "key_off_probe_every_s": 2,
     "idle_max_rpm": 1200,        #: at or below this, with speed 0, the truck counts as idling
-    "grace_s": 150,              #: time on battery for saving and uploading before shutting down
-    "auto_shutdown_min": 5,      #: power board backstop: it shuts down by itself after this long
+    "grace_s": 300,              #: time on battery for saving and uploading, after key off is confirmed
+    #: Power board backstop: the board cuts the power by itself this long after outside power
+    #: goes. Must cover power_off_confirm_s + grace_s with room to spare.
+    "auto_shutdown_min": 15,
     "keep_sent": 300,            #: drives kept on the Pi after they reached the PC
     "min_free_mb": 500,
     "retry_s": 10,
@@ -525,6 +529,8 @@ class CarLogger:
         self.state = "starting"
         self.last_upload: dict = {}       #: {"at", "found", "sent", "error"}
         self.power_lost_at: float | None = None
+        #: When the outside power actually went (the confirmation comes power_off_confirm_s later).
+        self.power_off_since: float | None = None
         self.powered_off = False
 
     # -- connecting ---------------------------------------------------------
@@ -640,7 +646,7 @@ class CarLogger:
             log.warning("hidden items not read this drive: %r", exc)
             items = None
         monitor = Monitor(elm, folder, notes=cfg.get("notes", ""), speed_factor=float(cfg.get("speed_factor") or 1.0),
-                          tires=cfg.get("tires"), sync_every_s=float(cfg["sync_every_s"]), live_analysis=False,
+                          tires=cfg.get("tires"), sync_every_s=float(cfg["sync_every_s"]),
                           crank_focus=key_on, items=items)
         self.idle.clear()
         self.monitor = monitor
@@ -998,10 +1004,12 @@ class CarLogger:
                 log.info("power is back, carrying on")
                 self.power_lost.clear()
                 self.power_lost_at = None
+                self.power_off_since = None
             return
         if not self.power_lost.is_set() and now - self._off_since >= float(cfg["power_off_confirm_s"]):
             log.info("outside power is gone (key off)")
             self.power_lost_at = now
+            self.power_off_since = self._off_since
             self.power_lost.set()
             self.last_upload = {}
             self.kick.set()
@@ -1014,12 +1022,18 @@ class CarLogger:
 
     def ready_to_power_off(self, now: float) -> bool:
         lost = self.power_lost_at if self.power_lost_at is not None else now
+        off = self.power_off_since if self.power_off_since is not None else lost
         grace = float(self.cfg["grace_s"])
+        # The power board counts its own backstop from when the outside power actually went,
+        # not from when the logger confirmed it: shut down cleanly 30 s before it cuts the power.
+        minutes = float(self.cfg.get("auto_shutdown_min") or 0)
+        backstop = minutes * 60 - 30 if minutes > 0 else None
+        if backstop is not None and now - off >= backstop:
+            return True
         if not self.idle.is_set():
             # Still saving the drive (a long one on a slow Pi can take a minute or two): give it
-            # longer, but stop before the power board's own backstop would cut the power.
-            backstop = float(self.cfg.get("auto_shutdown_min") or 0) * 60 - 30
-            return now - lost >= max(grace + 60, backstop)
+            # longer, up to the power board's backstop.
+            return backstop is None and now - lost >= grace + 60
         if now - lost >= grace:
             return True
         tried = self.last_upload.get("at") is not None

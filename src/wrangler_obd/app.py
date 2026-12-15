@@ -382,7 +382,9 @@ class App:
             mpg = (data.get("fuel_economy") or {}).get("mpg")
             if mpg:
                 bits.append(f"about {mpg} mpg")
-            bits.append(f"{len(data.get('findings', []))} finding(s)")
+            changes = len((data.get("code_checks") or {}).get("changes") or [])
+            if changes:
+                bits.append(f"{changes} code change(s) during the drive")
             bits.append(
                 f"transmission {trans[0]['value'] * 9 / 5 + 32:.0f} °F" if trans else "no transmission temperature yet"
             )

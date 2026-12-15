@@ -3,9 +3,12 @@
 A ``Monitor`` runs in a background thread. Each pass reads the fast-moving
 readings; every few passes it also reads the slow ones and the
 Chrysler-specific extras that answered. Samples go to ``log.csv`` (metric)
-and to an in-memory buffer the dashboard draws from. Live troubleshooting
-runs over the recent window every few seconds. On stop it writes the
-report (Markdown + JSON) for a person or an LLM.
+and to an in-memory buffer the dashboard draws from. Every 30 seconds it
+also asks for the check engine light, the code count and the pending codes,
+and when any of them changes it reads every code and the freeze frame right
+away (``codes.csv``, and ``code_events`` in the report). On stop it writes
+the report (Markdown + JSON) for a person or an LLM. It collects and tidies;
+it does not judge (see ``report.py``).
 
 Codes, readiness monitors, Mode 06 results and the protocol are read
 first, before recording starts, so a connection that drops later (key
@@ -24,7 +27,7 @@ from collections import deque
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import battery, checks, drives, economy, extras, itemwatch, report, troubleshoot
+from . import battery, checks, drives, economy, extras, itemwatch, report
 from .elm327 import Elm327, ElmError
 from .pids import PIDS, to_imperial
 from .transport import TransportError
@@ -32,22 +35,18 @@ from .transport import TransportError
 SLOW_EVERY = 10      #: slow readings are read on every Nth pass
 EXTRAS_EVERY = 20    #: Chrysler extras on every Nth pass (they need a module switch)
 BUFFER = 40000       #: samples kept in memory for the dashboard
-ANALYSE_EVERY_S = 5.0
-ANALYSE_WINDOW_S = 900.0
+CODE_CHECK_S = 30.0  #: how often the check engine light, code count and pending codes are read
 MIN_INTERVAL_S = 0.05
 
 
 class Monitor:
     def __init__(self, elm: Elm327, out: Path, notes: str = "", speed_factor: float = 1.0,
-                 tires: dict | None = None, sync_every_s: float | None = None, live_analysis: bool = True,
+                 tires: dict | None = None, sync_every_s: float | None = None,
                  crank_focus: bool = False, items: "itemwatch.ItemWatch | None" = None) -> None:
         self.elm, self.out, self.notes, self.speed_factor = elm, Path(out), notes, speed_factor
         #: When set, the log is forced onto the disk this often (the in-Jeep logger,
         #: where power can vanish), so a sudden power cut loses only the last few seconds.
         self.sync_every_s = sync_every_s
-        #: Live troubleshooting for the dashboard. The in-Jeep logger turns it off: nobody is
-        #: watching, and on a small Pi it would take time from recording. The saved report still has it.
-        self.live_analysis = live_analysis
         #: Tire diameters behind ``speed_factor``, recorded in the report.
         self.tires = tires
         #: Until the engine starts, read only rpm and the voltage, as fast as the adapter allows
@@ -63,7 +62,11 @@ class Monitor:
         self.phase = "starting"
         self.samples: deque[tuple[float, dict[str, float]]] = deque(maxlen=BUFFER)
         self.markers: list[dict] = []
-        self.analysis: dict = {"causes": [], "coverage": {}, "notes": []}
+        #: Every 30 s check (check engine light, code count, pending codes), and each change seen.
+        self.code_checks = 0
+        self.code_events: list[dict] = []
+        self._code_state: tuple | None = None
+        self._codes_csv = None
         self.catalog: list[dict] = []
         self.error: str | None = None
         #: The error that cut the recording off when the truck stopped answering (key off,
@@ -76,7 +79,6 @@ class Monitor:
         self._stop = threading.Event()
         self._lock = threading.Lock()
         self._thread = threading.Thread(target=self._run, daemon=True)
-        self._codes: tuple[list[str], list[str]] = ([], [])
         #: Battery check: watches the voltage dip if the engine is started during the recording.
         self.crank = battery.CrankWatch()
 
@@ -121,8 +123,9 @@ class Monitor:
         found = [e for e in extras.active() if e.key in answered]
         self.catalog = [{"key": k, "name": PIDS[k].name, "unit": PIDS[k].unit} for k in keys]
         self.catalog += [{"key": f"x_{e.key}", "name": f"{e.name} (unconfirmed)", "unit": e.unit} for e in found]
-        dtcs = self.start_info.get("dtcs")
-        self._codes = (dtcs.stored, dtcs.pending) if dtcs else ([], [])
+        dtcs, status = self.start_info.get("dtcs"), self.start_info.get("status")
+        if dtcs is not None and status is not None:
+            self._code_state = (status.get("mil_on"), status.get("dtc_count"), tuple(dtcs.pending))
         self.phase = "recording"
         return fast, slow, found
 
@@ -156,7 +159,8 @@ class Monitor:
             with open(self.out / "log.csv", "w", newline="", encoding="utf-8") as fh:
                 writer = csv.writer(fh)
                 writer.writerow(["timestamp", "elapsed_s"] + [f"{c['key']} ({c['unit']})" for c in self.catalog])
-                last_analysis = last_sync = 0.0
+                last_sync = 0.0
+                last_codes = time.time()
                 if self.items is not None:
                     try:
                         self.items.start(self.out)
@@ -204,9 +208,9 @@ class Monitor:
                         os.fsync(fh.fileno())
                         if self.items is not None:
                             self.items.flush(to_disk=True)
-                    if self.live_analysis and tick - last_analysis >= ANALYSE_EVERY_S:
-                        last_analysis = tick
-                        self.analysis = troubleshoot.evaluate(self.window(ANALYSE_WINDOW_S), *self._codes)
+                    if tick - last_codes >= CODE_CHECK_S and not self.crank.watching:
+                        last_codes = tick
+                        self._check_codes(t)
                     spare = MIN_INTERVAL_S - (time.time() - tick)
                     if spare > 0:
                         self._stop.wait(spare)
@@ -218,6 +222,9 @@ class Monitor:
         finally:
             self.elm.fast = False
             self.saving = True
+            if self._codes_csv is not None:
+                self._codes_csv.close()
+                self._codes_csv = None
             if self.items is not None:
                 try:
                     self.item_summary = self.items.finish()
@@ -229,6 +236,42 @@ class Monitor:
                 self.error = self.error or f"The log was saved but the report could not be written: {exc!r}"
             self.saving = False
             self.finished = time.time()
+
+    def _check_codes(self, t: float) -> None:
+        """Check engine light, code count and pending codes; on any change, every code and the freeze frame."""
+        try:
+            status = self.elm.monitor_status()
+            pending = self.elm.pending_dtcs()
+        except ElmError:
+            return  # no answer this time: try again at the next check
+        if status is None:
+            return
+        self.code_checks += 1
+        state = (status.get("mil_on"), status.get("dtc_count"), tuple(pending))
+        changed = self._code_state is not None and state != self._code_state
+        first = self._codes_csv is None
+        if first:
+            self._codes_csv = open(self.out / "codes.csv", "w", newline="", encoding="utf-8")
+            csv.writer(self._codes_csv).writerow(["elapsed_s", "mil_on", "dtc_count", "pending", "changed"])
+        csv.writer(self._codes_csv).writerow([f"{t:.3f}", int(bool(state[0])), state[1], " ".join(pending),
+                                              int(changed)])
+        self._codes_csv.flush()
+        if changed:
+            event: dict = {"t": round(t, 1), "before": {"mil_on": self._code_state[0], "dtc_count": self._code_state[1],
+                                                        "pending": list(self._code_state[2])},
+                           "mil_on": state[0], "dtc_count": state[1]}
+            try:
+                dtcs = self.elm.read_dtcs()
+                event["codes"] = {"stored": dtcs.stored, "pending": dtcs.pending, "permanent": dtcs.permanent}
+                event["freeze_frame"] = report.frame_dict(self.elm.freeze_frame())
+            except ElmError as exc:
+                event["read_error"] = str(exc)
+            self.code_events.append(event)
+            # Kept on the card at once: a stall right after a code sets must not lose it.
+            tmp = self.out / "code-events.json.tmp"
+            tmp.write_text(json.dumps(self.code_events, indent=1), encoding="utf-8")
+            os.replace(tmp, self.out / "code-events.json")
+        self._code_state = state
 
     def _watch_crank(self, tick: float, rpm: float | None) -> None:
         try:
@@ -264,7 +307,7 @@ class Monitor:
             "elapsed": round(duration, 1), "count": self.count,
             "rate": round(self.count / duration, 1) if duration > 0 else 0,
             "catalog": [{**c, "unit": to_imperial(0, c["unit"])[1]} for c in self.catalog],
-            "samples": out, "markers": list(self.markers), "analysis": self.analysis,
+            "samples": out, "markers": list(self.markers), "code_events": list(self.code_events),
             "folder": self.out.name,
         }
 
@@ -277,8 +320,6 @@ class Monitor:
         duration = data[-1][0] - data[0][0]
         summary = report.summarize_log(data, duration)
         mpg = economy.summarize(data, self.speed_factor)
-        analysis = troubleshoot.evaluate(data, *self._codes)
-        self.analysis = analysis
         info, when = None, "end of recording"
         try:
             info = report.read_vehicle(self.elm, (self.start_info or {}).get("manufacturer"))
@@ -309,7 +350,7 @@ class Monitor:
         doc["not_reported"] = [{"key": c["key"], "name": c["name"]} for c in self.catalog if c["key"] not in seen]
         if self.tires:
             doc["tire_correction"] = {**self.tires, "speed_factor": round(self.speed_factor, 4)}
-        doc["likely_causes"] = analysis
+        doc["code_checks"] = {"every_s": CODE_CHECK_S, "checks": self.code_checks, "changes": self.code_events}
         doc["drive"] = drives.drive_summary(data, self.speed_factor)
         if self.crank.watching:
             self.crank.finish(data[-1][0])  # recording ended mid-crank or with the engine off

@@ -154,7 +154,8 @@ def test_report_is_saved_and_redone_when_new_drives_arrive(tmp_path):
     md = (tmp_path / "decoder" / "decoder-report.md").read_text(encoding="utf-8")
     assert md.startswith("# Hidden engine data") and "From 2 drives (2026-12-10 0800 jeep drive to" in md
     assert "of the 4 the survey found" in md and "| `7E0 22:B012` | Engine RPM | rpm = AB / 4 |" in md
-    for title in ("## Matches", "## States", "## Counters", "## Learned values", "## Flag bits", "## Text"):
+    for title in ("## Straight-line fit with a reading", "## Few values that split a reading", "## Only counts up",
+                  "## Steady within a drive", "## Single bits that split a reading", "## Text"):
         assert title in md
 
     short = decoder.summary(doc, top=1)
@@ -170,7 +171,7 @@ def test_one_drive_report_reads_in_the_singular(tmp_path):
     make_drives(tmp_path, n_drives=1, passes=200)
     md = decoder.to_markdown(decoder.analyse(tmp_path))
     assert "From 1 drive (2026-12-10 0800 jeep drive), 600 answers." in md
-    assert "0 count up" in md  # a counter needs two drives to be sure
+    assert "Only counts up: 0." in md  # a counter needs two drives to be sure
 
 
 def test_damaged_files_are_skipped(tmp_path):

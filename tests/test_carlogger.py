@@ -194,7 +194,7 @@ def test_drive_cut_off_by_power_loss_is_recovered(tmp_path):
 
 def test_key_off_shutdown_waits_for_upload_then_powers_off(tmp_path):
     off = []
-    lg, _ = logger_for(tmp_path, grace_s=100)
+    lg, _ = logger_for(tmp_path, grace_s=100, power_off_confirm_s=3)
     lg.poweroff = lambda: off.append(True)
     make_drive(lg.store.root, "pi-20261120-081500")
     (lg.store.root / "pi-20261120-081500" / "meta.json").write_text("{}")
@@ -218,14 +218,32 @@ def test_key_off_shutdown_waits_for_upload_then_powers_off(tmp_path):
 
 
 def test_shutdown_after_everything_sent_or_grace(tmp_path):
-    lg, _ = logger_for(tmp_path, grace_s=100)
+    lg, _ = logger_for(tmp_path, grace_s=100, power_off_confirm_s=3)
     lg.check_power(0, False)
     lg.check_power(5, False)
     assert not lg.ready_to_power_off(6)  # not tried yet
     lg.last_upload = {"at": 6, "found": True}
     assert lg.ready_to_power_off(7)  # nothing waiting
     lg.idle.clear()
-    assert not lg.ready_to_power_off(260) and lg.ready_to_power_off(276)  # saving: up to the board backstop
+    # Saving: up to the board backstop, 15 min less 30 s, counted from when the power went (0).
+    assert not lg.ready_to_power_off(860) and lg.ready_to_power_off(870)
+
+
+def test_default_power_timing_fits_inside_the_board_backstop(tmp_path):
+    d = carlogger.DEFAULTS
+    assert d["power_off_confirm_s"] == 180 and d["grace_s"] == 300 and d["auto_shutdown_min"] == 15
+    assert d["power_off_confirm_s"] + d["grace_s"] + 60 < d["auto_shutdown_min"] * 60 - 30
+    lg, _ = logger_for(tmp_path)
+    lg.check_power(0, False)
+    lg.check_power(179, False)
+    assert not lg.power_lost.is_set()  # a quick stop: still running
+    lg.check_power(181, False)
+    assert lg.power_lost.is_set()
+    lg.last_upload = {"at": 200, "found": True, "sent": 0}
+    make_drive(lg.store.root, "pi-20261120-081500")
+    (lg.store.root / "pi-20261120-081500" / "meta.json").write_text("{}")
+    assert not lg.ready_to_power_off(400)  # drive still waiting, inside the 300 s window
+    assert lg.ready_to_power_off(481)
 
 
 def test_lifepo4wered_reads_input_voltage(monkeypatch):
@@ -321,7 +339,8 @@ def test_pi_wakes_the_pc_when_drives_wait_and_nobody_answers(tmp_path, monkeypat
 
 def test_key_off_waits_for_a_woken_pc(tmp_path):
     off = []
-    lg, _ = logger_for(tmp_path, grace_s=150, wake_mac="A1-B2-C3-D4-E5-F6", wake_wait_s=90)
+    lg, _ = logger_for(tmp_path, grace_s=150, wake_mac="A1-B2-C3-D4-E5-F6", wake_wait_s=90,
+                         power_off_confirm_s=3)
     lg.poweroff = lambda: off.append(True)
     make_drive(lg.store.root)
     (lg.store.root / "pi-20261120-081500" / "meta.json").write_text("{}")

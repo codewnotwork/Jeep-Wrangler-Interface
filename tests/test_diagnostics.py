@@ -2,7 +2,7 @@ import json
 
 import pytest
 
-from wrangler_obd import Elm327, SimulatedTransport, SimulatedVehicle, alerts, report
+from wrangler_obd import Elm327, SimulatedTransport, SimulatedVehicle, alerts, idle, report
 from wrangler_obd.cli import main
 from wrangler_obd.mode06 import decode_test_results
 
@@ -92,8 +92,7 @@ def test_summarize_log_segments():
     assert s["segments"]["idle"]["samples"] == 17 and s["segments"]["cruise"]["samples"] == 15
     assert s["segments"]["idle"]["ltft_b1"]["mean"] == 14
     assert s["o2_switching"]["o2_b1s1"]["crossings_of_0.45V"] == 19
-    # Lean at idle only: one finding, and it names the segment.
-    assert [f["message"][:8] for f in s["findings"]] == ["At idle:"]
+    assert "findings" not in s  # the report collects; it does not judge
     assert report.summarize_log([]) == {"samples": 0}
 
 
@@ -104,8 +103,7 @@ def test_build_report(elm):
     assert data["freeze_frame"]["code"] == "P0456"
     assert data["readiness"]["ready_for_emissions_test"] is True
     assert data["snapshot"]["rpm"]["unit"] == "rpm"
-    keys = {f["key"] for f in data["findings"]}
-    assert {"mode06_3C_80", "misfire_A3"} <= keys
+    assert "findings" not in data
     json.loads(report.to_json(data))  # serialisable
     md = report.to_markdown(data)
     for text in ("rough idle", "P0171", "Conditions when P0456", "Misfire, cylinder 2", "FAIL"):
@@ -167,15 +165,15 @@ def test_idle_check_finds_stumble():
     assert a["dips"]["mean_change_at_dip"]["o2_b2s1"] < -0.1
     assert a["misfire_counters"]["Misfire, cylinder 2"]["new"] >= 7
     assert a["misfire_counters"]["Misfire, cylinder 1"]["new"] == 0
-    text = " ".join(a["verdict"])
-    assert "evenly spaced" in text and "bank 2" in text and "cylinder 2: the PCM counted" in text
+    assert "verdict" not in a
+    md = "\n".join(idle.to_markdown(a))
+    assert "Observations" not in md and "o2_b2s1" in md
 
 
 def test_idle_check_clean_idle():
     a = _idle_run(stumble=False)
     assert a["dips"]["count"] == 0
-    assert any("No RPM dips" in n for n in a["verdict"])
-    assert any("did not move" in n for n in a["verdict"])
+    assert all(c["new"] == 0 for c in a["misfire_counters"].values())
 
 
 def test_cli_idle(tmp_path, capsys):
@@ -312,7 +310,7 @@ def test_new_standard_pids(elm, clock):
 def test_idle_check_flags_purge():
     a = _idle_run(stumble=True)
     assert a["dips"]["mean_change_at_dip"]["evap_purge"] > 5
-    assert any("EVAP purge" in n for n in a["verdict"])
+    assert "verdict" not in a
 
 
 def test_fuel_flow_uses_commanded_mixture():
