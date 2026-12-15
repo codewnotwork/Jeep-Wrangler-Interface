@@ -95,6 +95,10 @@ rm -rf /opt/wrangler/src/wrangler_obd
 mkdir -p /opt/wrangler/src /var/lib/wrangler
 cp -r "$SRC/wrangler_obd" /opt/wrangler/src/
 install -m 600 "$SRC/wrangler-logger.json" /etc/wrangler-logger.json
+install -m 755 "$SRC/pi/wrangler-update-check.sh" /opt/wrangler/wrangler-update-check.sh
+# A fresh install replaces any self-update in progress (and its saved previous version).
+rm -f /var/lib/wrangler/update-trial.json /var/lib/wrangler/update-trial.count
+rm -rf /opt/wrangler/prev /opt/wrangler/stage /opt/wrangler/failed
 install -m 644 "$SRC/pi/wrangler-logger.service" /etc/systemd/system/wrangler-logger.service
 install -m 644 "$SRC/pi/wrangler-live.service" /etc/systemd/system/wrangler-live.service
 install -m 644 "$SRC/pi/wrangler-survey-once.service" /etc/systemd/system/wrangler-survey-once.service

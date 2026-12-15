@@ -80,6 +80,12 @@ picks it up at its next check-in and the tab says "Ready"), then idles the truck
 stops when mapping is done or the truck moves. `sudo systemctl start wrangler-survey-once`
 on the Pi does the same by hand.
 
+The Pi updates its own logger from the PC's copy (`piupdate.py`) when home, idle and
+with every drive sent; check-ins report `logger_build`, `update` and
+`update_rolled_back`. During a drive, `python3 -m wrangler_obd.live ask ...` on the Pi
+is answered by the logger between passes (read requests and `ATSH` only), with no need
+to stop it; ask the owner before any SSH to the Pi.
+
 ## Commands and what to read
 
 | Goal | Command | Read |

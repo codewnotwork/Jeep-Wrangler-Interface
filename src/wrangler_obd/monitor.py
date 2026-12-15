@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import csv
 import json
+import logging
 import os
 import threading
 import time
@@ -38,12 +39,17 @@ BUFFER = 40000       #: samples kept in memory for the dashboard
 CODE_CHECK_S = 30.0  #: how often the check engine light, code count and pending codes are read
 MIN_INTERVAL_S = 0.05
 
+log = logging.getLogger(__name__)
+
 
 class Monitor:
     def __init__(self, elm: Elm327, out: Path, notes: str = "", speed_factor: float = 1.0,
                  tires: dict | None = None, sync_every_s: float | None = None,
-                 crank_focus: bool = False, items: "itemwatch.ItemWatch | None" = None) -> None:
+                 crank_focus: bool = False, items: "itemwatch.ItemWatch | None" = None,
+                 live=None) -> None:
         self.elm, self.out, self.notes, self.speed_factor = elm, Path(out), notes, speed_factor
+        #: Live questions from the PC (``live.Mailbox``), answered between passes; None on the PC app.
+        self.live = live
         #: When set, the log is forced onto the disk this often (the in-Jeep logger,
         #: where power can vanish), so a sudden power cut loses only the last few seconds.
         self.sync_every_s = sync_every_s
@@ -193,6 +199,13 @@ class Monitor:
                             raise  # the adapter is gone: the drive ends as it would anyway
                         except Exception as exc:  # a fault in the item watch must not end the drive
                             self._items_failed(exc)
+                    if self.live is not None and not self.crank.watching:
+                        try:  # live questions from the PC, slotted in between passes
+                            self.live.answer_some(self.elm)
+                        except TransportError:
+                            raise
+                        except Exception as exc:  # a fault here must not end the drive
+                            log.warning("live question failed: %r", exc)
                     with self._lock:
                         self.samples.append((t, values))
                     stamp = datetime.fromtimestamp(tick, tz=timezone.utc).isoformat(timespec="milliseconds")

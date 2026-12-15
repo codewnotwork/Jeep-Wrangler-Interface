@@ -126,12 +126,19 @@ normal logging carries on after it.
   Pi (it keeps hundreds) until both are on at home.
 - Trips shorter than one minute of engine running (moving the truck) aren't kept.
 - The tab shows when the Pi last checked in, and how many drives are waiting.
-- To update the Pi after the app updates, press **Install on Pi** again. Recorded
-  drives are kept.
-- Hidden engine data: on every drive the Pi also reads three of the engine computer's
+- **Updates are automatic.** When the app on the PC has updated, the Pi takes the same
+  logger from the PC the next time it is home with every drive sent and no drive
+  running (usually in the minutes after the key goes off). Each file is checked
+  against its SHA-256 and the new version must load before it replaces the old one,
+  which is kept. The new version starts right away on outside power, or at the next
+  boot when the Pi is shutting down on its battery. If it doesn't stay running, the
+  old version is put back by itself after 3 tries and that build isn't tried again.
+  Only a change to the setup files (the install script or the services) still needs
+  **Install on Pi**; the tab says so. The settings file is never touched.
+- Hidden engine data: on every drive the Pi also reads ten of the engine computer's
   unlabeled items per pass (the ones the survey found) and sends them along in
-  `items.csv`. The tab's **Hidden engine data** card works out what they are once drives
-  arrive. To turn it off, set `"item_watch": false` in `/etc/wrangler-logger.json`.
+  `items.csv`. The tab's **Hidden engine data** card fits them against the known
+  readings when you press **Run the decoder**. To turn it off, set `"item_watch": false` in `/etc/wrangler-logger.json`.
 
 ## A PC that sleeps (Wake-on-LAN)
 
@@ -187,7 +194,13 @@ service, lets the Pi's user start and stop it without a password, and gives the
 PC a login key for the Pi (made once, in the PC user's `.ssh` folder), so
 `ssh <user>@<pi address>` from that PC no longer asks for the password.
 
-**A session**, from the PC:
+**During a drive** nothing needs starting: the logger answers `live ask` itself, in
+between its passes (at most about a second per pass), so the drive keeps recording.
+Only read requests and `ATSH` (which module) are sent then; adapter settings and
+`monitor` wait for a parked session. Questions asked with no drive running are told so
+after 2 minutes. Everything asked and answered is saved in `/var/lib/wrangler/live/`.
+
+**A parked session**, from the PC:
 
     ssh bryandew@10.0.0.29 "sudo systemctl start wrangler-live"
     ssh bryandew@10.0.0.29 "python3 -m wrangler_obd.live ask ATSH7E0 2101 2102"

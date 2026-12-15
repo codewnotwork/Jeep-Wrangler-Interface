@@ -190,6 +190,27 @@ class Uploader:
                               headers={"Content-Type": "application/json"})
         return str(reply.get("folder") or "")
 
+    def update_manifest(self) -> dict:
+        """The PC's build of the logger and its files' SHA-256 (``pisetup.update_manifest``)."""
+        if not self.base:
+            raise ReceiverError("no PC found")
+        return self._request("GET", f"{self.base}/update/manifest", timeout=30)
+
+    def update_file(self, name: str, sha256: str) -> bytes:
+        """One of the logger's files from the PC, checked against the manifest's SHA-256."""
+        if not self.base:
+            raise ReceiverError("no PC found")
+        url = f"{self.base}/update/file/{name}"
+        req = urllib.request.Request(url, headers={TOKEN_HEADER: self.token})
+        try:
+            with urllib.request.urlopen(req, timeout=60) as resp:
+                data = resp.read(MAX_FILE_BYTES + 1)
+        except (urllib.error.URLError, OSError) as exc:
+            raise ReceiverError(f"could not fetch {name}: {exc}") from exc
+        if hashlib.sha256(data).hexdigest() != sha256:
+            raise ReceiverError(f"{name} arrived damaged (checksum does not match)")
+        return data
+
     def send_status(self, status: dict) -> dict:
         """Check in with the PC. The reply carries what the app asks of the Pi (``{"survey": "arm"}``)."""
         if not self.base:

@@ -7,6 +7,8 @@ Wants=network.target
 Type=simple
 Environment=PYTHONPATH=/opt/wrangler/src
 Environment=PYTHONUNBUFFERED=1
+# After a self-update, puts the previous version back if the new one keeps failing.
+ExecStartPre=-/bin/sh /opt/wrangler/wrangler-update-check.sh
 ExecStart=/usr/bin/python3 -m wrangler_obd.carlogger --config /etc/wrangler-logger.json
 Restart=always
 RestartSec=5

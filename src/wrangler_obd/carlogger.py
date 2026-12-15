@@ -123,6 +123,11 @@ DEFAULTS: dict = {
     #: Does nothing until the survey has found some items. See itemwatch.py.
     "item_watch": True,
     "item_watch_per_pass": 10,
+    #: Answer live questions from the PC during drives, between passes (``live.Mailbox``).
+    "live_in_drive": True,
+    #: Update the logger from the PC's copy when home, idle and every drive is sent (``piupdate.py``).
+    "auto_update": True,
+    "update_every_s": 300,
     "item_watch_modules": [],    #: request addresses to read, e.g. ["7E0"]; empty means every module found
     "trans_hunt_ranges": [["trans", "21", "00", "FF"], ["trans", "22", "0400", "04FF"],
                           ["engine", "21", "00", "FF"]],
@@ -404,6 +409,12 @@ def _start_epoch(path: Path) -> float | None:
         return None
 
 
+def _rolled_back(state_dir: Path) -> dict:
+    from . import piupdate
+
+    return piupdate.last_rollback(state_dir)
+
+
 def installed_build() -> dict:
     """The build the PC's installer put here (``build.json`` beside this file), or {}."""
     try:
@@ -567,6 +578,11 @@ class CarLogger:
         self.power_lost_at: float | None = None
         #: When the outside power actually went (the confirmation comes power_off_confirm_s later).
         self.power_off_since: float | None = None
+        self.mailbox = None  #: live.Mailbox once run() starts it
+        self.update: dict = {}            #: the last self-update check (``piupdate.check``)
+        self._update_at: float | None = None
+        self.restart_pending = False      #: a self-update is installed and waits for a restart
+        self.restart_requested = False    #: quitting so systemd starts the updated version
         self.powered_off = False
 
     # -- connecting ---------------------------------------------------------
@@ -624,6 +640,20 @@ class CarLogger:
         return None
 
     def run(self) -> None:
+        from .piupdate import GOOD_AFTER_S
+
+        good = threading.Timer(GOOD_AFTER_S, self._mark_update_good)
+        good.daemon = True
+        good.start()
+        if self.cfg.get("live_in_drive") and self.mailbox is None:
+            try:
+                from .live import Mailbox
+
+                self.mailbox = Mailbox(Path(self.cfg.get("data_dir") or DEFAULTS["data_dir"]) / "live")
+                self.mailbox.start()
+            except Exception as exc:  # live questions are extra: the logger runs without them
+                log.warning("live questions during drives are off: %r", exc)
+                self.mailbox = None
         try:
             self.sync_clock()  # before anything is named by its start time
         except Exception as exc:
@@ -712,7 +742,7 @@ class CarLogger:
             items = None
         monitor = Monitor(elm, folder, notes=cfg.get("notes", ""), speed_factor=float(cfg.get("speed_factor") or 1.0),
                           tires=cfg.get("tires"), sync_every_s=float(cfg["sync_every_s"]),
-                          crank_focus=key_on, items=items)
+                          crank_focus=key_on, items=items, live=self.mailbox)
         self.idle.clear()
         self.monitor = monitor
         self.state = "key on: reading codes before the start (wait for the fast blink)" if key_on else "recording a drive"
@@ -1035,6 +1065,47 @@ class CarLogger:
             except Exception as exc:  # keep trying next round
                 log.warning("upload round failed: %r", exc)
 
+    def _state_dir(self) -> Path:
+        return Path(self.cfg.get("data_dir") or DEFAULTS["data_dir"])
+
+    def maybe_update(self, now: float | None = None) -> dict | None:
+        """Update from the PC's copy when home, idle and every drive is sent. See ``piupdate.py``."""
+        from . import piupdate
+
+        now = time.monotonic() if now is None else now
+        if not self.cfg.get("auto_update") or self.restart_pending or not self.idle.is_set():
+            return None
+        if self._update_at is not None and now - self._update_at < float(self.cfg.get("update_every_s") or 0):
+            return None
+        self._update_at = now
+        try:
+            self.update = {**piupdate.check(self.uploader, self._state_dir()), "at": time.time()}
+        except Exception as exc:  # an update problem never costs a drive
+            self.update = {"state": "failed", "error": str(exc), "at": time.time()}
+        if self.update["state"] == "updated":
+            self.restart_pending = True
+        elif self.update["state"] == "failed":
+            log.warning("self-update: %s", self.update.get("error"))
+        return self.update
+
+    def _restart_if_updated(self) -> None:
+        """Start the new version now if that's safe: on outside power and no drive going.
+        On the board's battery (the key-off shutdown) it waits for the next boot instead."""
+        if self.restart_pending and self.idle.is_set() and not self.power_lost.is_set() \
+                and self.power.external() is not False:
+            log.info("restarting to run the updated logger")
+            self.restart_requested = True
+            self.quit.set()
+
+    def _mark_update_good(self) -> None:
+        from . import piupdate
+
+        if not self.quit.is_set():
+            try:
+                piupdate.mark_good(self._state_dir())
+            except OSError as exc:
+                log.warning("could not mark the update good: %r", exc)
+
     def status(self) -> dict:
         return {
             "pi": socket.gethostname(), "logger_version": __version__, "logger_build": installed_build(),
@@ -1045,6 +1116,8 @@ class CarLogger:
             "drives_waiting": len(self.store.pending()), "drives_on_pi": len(self.store.finished()),
             "free_mb": round(_free_mb(self.store.root)), "power_board": self.power.name,
             "clock_synced": clock_synced(), "time": time.time(), **self.power.details(),
+            "update": self.update or None, "update_waiting_for_restart": self.restart_pending,
+            "update_rolled_back": _rolled_back(self._state_dir()) or None,
         }
 
     def upload_round(self) -> dict:
@@ -1069,10 +1142,13 @@ class CarLogger:
                         result["error"] = str(exc)
                         log.warning("could not send %s: %s", path.name, exc)
                         break
+                if not result["error"] and not self.store.pending():
+                    self.maybe_update()
                 try:
                     self.apply_requests(self.uploader.send_status(self.status()))
                 except sync.ReceiverError:
                     pass
+                self._restart_if_updated()
             elif pending and self.cfg.get("wake_mac"):
                 now = time.monotonic()
                 if self._woke_at is None or now - self._woke_at >= float(self.cfg.get("wake_every_s") or 0):
