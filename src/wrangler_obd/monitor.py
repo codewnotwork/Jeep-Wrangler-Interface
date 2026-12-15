@@ -24,7 +24,7 @@ from collections import deque
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import battery, checks, drives, economy, extras, report, troubleshoot
+from . import battery, checks, drives, economy, extras, itemwatch, report, troubleshoot
 from .elm327 import Elm327, ElmError
 from .pids import PIDS, to_imperial
 from .transport import TransportError
@@ -40,7 +40,7 @@ MIN_INTERVAL_S = 0.05
 class Monitor:
     def __init__(self, elm: Elm327, out: Path, notes: str = "", speed_factor: float = 1.0,
                  tires: dict | None = None, sync_every_s: float | None = None, live_analysis: bool = True,
-                 crank_focus: bool = False) -> None:
+                 crank_focus: bool = False, items: "itemwatch.ItemWatch | None" = None) -> None:
         self.elm, self.out, self.notes, self.speed_factor = elm, Path(out), notes, speed_factor
         #: When set, the log is forced onto the disk this often (the in-Jeep logger,
         #: where power can vanish), so a sudden power cut loses only the last few seconds.
@@ -55,6 +55,10 @@ class Monitor:
         #: of cranking dip is sampled densely. The in-Jeep logger sets this when it starts a
         #: recording at key on.
         self.crank_focus = crank_focus
+        #: Hidden data items read a few per pass into items.csv, for the PC to decode (``itemwatch.py``).
+        #: The in-Jeep logger sets this; the app's own recordings leave it off.
+        self.items = items
+        self.item_summary: dict | None = None
         self.start_info: dict | None = None
         self.phase = "starting"
         self.samples: deque[tuple[float, dict[str, float]]] = deque(maxlen=BUFFER)
@@ -135,6 +139,15 @@ class Monitor:
                             values[f"x_{e.key}"] = value
         return values
 
+    def _items_failed(self, exc: Exception) -> None:
+        """The hidden-item watch hit a fault of its own: stop it, say why, and keep logging the drive."""
+        items, self.items = self.items, None
+        try:
+            summary = items.finish()
+        except Exception:  # noqa: BLE001 - the reason below is what matters
+            summary = {}
+        self.item_summary = {**summary, "error": repr(exc)}
+
     def _run(self) -> None:
         self.out.mkdir(parents=True, exist_ok=True)
         try:
@@ -144,6 +157,11 @@ class Monitor:
                 writer = csv.writer(fh)
                 writer.writerow(["timestamp", "elapsed_s"] + [f"{c['key']} ({c['unit']})" for c in self.catalog])
                 last_analysis = last_sync = 0.0
+                if self.items is not None:
+                    try:
+                        self.items.start(self.out)
+                    except Exception as exc:  # the drive is logged without them
+                        self._items_failed(exc)
                 self.elm.fast = True
                 while not self._stop.is_set():
                     tick = time.time()
@@ -162,6 +180,15 @@ class Monitor:
                         self._watch_crank(tick, values.get("rpm"))
                     # Rounded once here, so the time a browser sends back as "since" matches exactly.
                     t = round(tick - self.started, 3)
+                    if self.items is not None and not self.crank.watching:
+                        # A few hidden items, stamped with this pass's time so the PC can pair them
+                        # with this pass's readings. Not while the battery is watched for the crank.
+                        try:
+                            self.items.read_some(self.elm, t)
+                        except TransportError:
+                            raise  # the adapter is gone: the drive ends as it would anyway
+                        except Exception as exc:  # a fault in the item watch must not end the drive
+                            self._items_failed(exc)
                     with self._lock:
                         self.samples.append((t, values))
                     stamp = datetime.fromtimestamp(tick, tz=timezone.utc).isoformat(timespec="milliseconds")
@@ -169,10 +196,14 @@ class Monitor:
                     self.count += 1
                     if self.count % 20 == 0:
                         fh.flush()
+                        if self.items is not None:
+                            self.items.flush()
                     if self.sync_every_s and tick - last_sync >= self.sync_every_s:
                         last_sync = tick
                         fh.flush()
                         os.fsync(fh.fileno())
+                        if self.items is not None:
+                            self.items.flush(to_disk=True)
                     if self.live_analysis and tick - last_analysis >= ANALYSE_EVERY_S:
                         last_analysis = tick
                         self.analysis = troubleshoot.evaluate(self.window(ANALYSE_WINDOW_S), *self._codes)
@@ -187,6 +218,11 @@ class Monitor:
         finally:
             self.elm.fast = False
             self.saving = True
+            if self.items is not None:
+                try:
+                    self.item_summary = self.items.finish()
+                except Exception as exc:  # the drive itself still gets saved
+                    self.item_summary = {"error": repr(exc)}
             try:
                 self._save()
             except Exception as exc:
@@ -280,6 +316,8 @@ class Monitor:
         doc["cranking"] = self.crank.result
         doc["drive"]["cranking_min_v"] = (self.crank.result or {}).get("cranking_min_v")
         checks.add_to_report(doc, data, self.speed_factor)
+        if self.item_summary is not None:
+            doc["item_watch"] = self.item_summary
         doc["markers"] = list(self.markers)
         doc["segments_between_markers"] = report.segments_between(data, self.markers, self.speed_factor)
         (self.out / "report.json").write_text(report.to_json(doc), encoding="utf-8")

@@ -50,7 +50,7 @@ from glob import glob
 from pathlib import Path
 from typing import Callable
 
-from . import __version__, battery, checks, drives, economy, report, scan as scan_mod, survey as survey_mod, sync, vehicles
+from . import __version__, battery, checks, drives, economy, itemwatch, report, scan as scan_mod, survey as survey_mod, sync, vehicles
 from .elm327 import Elm327, ElmError
 from .monitor import Monitor
 from .transport import SerialTransport, TransportError
@@ -114,6 +114,12 @@ DEFAULTS: dict = {
     #: mapping is done or the truck moves. Then normal logging carries on.
     "survey": False,
     "survey_listen_s": 30,
+    #: On normal drives, read a few of the hidden data items the survey found on every pass
+    #: (items.csv in the drive's folder), so the PC can work out what they are (decoder.py).
+    #: Does nothing until the survey has found some items. See itemwatch.py.
+    "item_watch": True,
+    "item_watch_per_pass": 3,
+    "item_watch_modules": [],    #: request addresses to read, e.g. ["7E0"]; empty means every module found
     "trans_hunt_ranges": [["trans", "21", "00", "FF"], ["trans", "22", "0400", "04FF"],
                           ["engine", "21", "00", "FF"]],
 }
@@ -628,9 +634,14 @@ class CarLogger:
         cfg = self.cfg
         drive_id, folder = self.store.new()
         start_epoch, synced = time.time(), clock_synced()
+        try:
+            items = itemwatch.ItemWatch.for_logger(cfg)
+        except Exception as exc:  # a damaged item list must not cost the drive
+            log.warning("hidden items not read this drive: %r", exc)
+            items = None
         monitor = Monitor(elm, folder, notes=cfg.get("notes", ""), speed_factor=float(cfg.get("speed_factor") or 1.0),
                           tires=cfg.get("tires"), sync_every_s=float(cfg["sync_every_s"]), live_analysis=False,
-                          crank_focus=key_on)
+                          crank_focus=key_on, items=items)
         self.idle.clear()
         self.monitor = monitor
         self.state = "key on: reading codes before the start (wait for the fast blink)" if key_on else "recording a drive"

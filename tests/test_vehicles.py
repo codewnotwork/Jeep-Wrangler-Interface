@@ -73,4 +73,4 @@ def test_trax_app_keeps_its_own_folder_and_title(tmp_path):
 def test_jeep_app_state_is_unchanged(tmp_path):
     app = App(tmp_path / "jeep-data")
     assert app.state()["app"]["pi_logger"] is True
-    assert app.settings()["tire_in"] == 33.0
+    assert app.settings()["tire_in"] == 32.1

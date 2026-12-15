@@ -148,6 +148,9 @@
   .pi ol { margin: 6px 0 10px; padding-left: 22px; color: var(--muted); }
   .dot { display: inline-block; width: 10px; height: 10px; border-radius: 50%; background: var(--muted); margin-right: 6px; }
   .dot.on { background: var(--accent); }
+  .pi h3 { font-size: 15px; margin: 16px 0 4px; }
+  .pi code { font-size: 13px; }
+  .pi .tablewrap { overflow-x: auto; }
 </style>
 </head>
 <body>
@@ -202,9 +205,9 @@
         <button id="tire-save">Save</button>
         <span id="tire-msg"></span>
       </div>
-      <p>Leave both boxes the same if your tires are the size the truck came with or close to it (your 33s
-        are). Change them only for a clearly different size, for example 35s on a truck still set for stock
-        tires, or if the speedometer reads differently from a GPS. The speed tile, distance and mpg use the
+      <p>Leave both boxes the same if your tires are the size the truck came with or close to it (your
+        255/70R18s are the factory size, 32.1 in). Change them only for a clearly different size, for example
+        35s on a truck still set for stock tires, or if the speedometer reads differently from a GPS. The speed tile, distance and mpg use the
         correction; log.csv keeps the truck's own numbers.</p>
     </details>
     <details class="settings">
@@ -358,6 +361,18 @@
   <section class="card">
     <h2>Drives from the Pi</h2>
     <div id="pi-drives" class="muted">None yet.</div>
+  </section>
+
+  <section class="card" id="decoder">
+    <h2>Hidden engine data</h2>
+    <p>On every drive the Pi also reads a few of the engine computer's 1,800 unlabeled items, next to the normal
+      readings. Here the app checks each item against the readings it knows and says what it seems to be. A match
+      is a lead to check, not a fact.</p>
+    <div id="dec-summary" class="muted">No drives with hidden items yet. They start with the first drive after the
+      next Install on Pi.</div>
+    <div id="dec-tables" class="tablewrap"></div>
+    <div class="row" style="margin-top:10px"><button id="dec-run">Check again</button>
+      <button class="link" id="dec-view" hidden>Full report</button><span id="dec-msg" class="muted"></span></div>
   </section>
 </div>
 
@@ -631,7 +646,7 @@ function showTab(name) {
     $("tab-" + t).classList.toggle("on", t === name);
   }
   try { localStorage.setItem("tab", name); } catch (e) {}
-  if (name === "pi") pollPi();
+  if (name === "pi") { pollPi(); loadDecoder(); }
 }
 document.querySelectorAll(".tab").forEach(b => b.onclick = () => showTab(b.dataset.tab));
 
@@ -931,6 +946,53 @@ try {
   for (const k of ["pi-user", "pi-host", "pi-power", "pi-wake"]) { const v = localStorage.getItem(k); if (v) $(k).value = v; }
 } catch (e) {}
 setInterval(pollPi, 5000);
+// ---- Hidden engine data (decoder) -------------------------------------------
+let decAsked = false, decPolls = 0;
+function decTable(head, rows) {
+  return `<table><tr>${head.map(h => `<th>${h}</th>`).join("")}</tr>${rows.map(r => `<tr>${r.map(c => `<td>${c}</td>`).join("")}</tr>`).join("")}</table>`;
+}
+function decSamples(x) { return `${x.samples} (${x.drives} drive${x.drives === 1 ? "" : "s"})`; }
+async function loadDecoder() {
+  const r = await api("/api/decoder").catch(() => null);
+  if (!r) return;
+  $("dec-run").disabled = r.running;
+  $("dec-msg").textContent = r.running ? "Working through the drives…" : (r.error || "");
+  $("dec-msg").className = r.error ? "bad" : "muted";
+  if (r.stale && !r.running && !r.error && !decAsked) {
+    decAsked = true;  // new drives since the last report: work them in once, by itself
+    api("/api/decoder/run", {}).then(() => setTimeout(loadDecoder, 1000)).catch(() => {});
+  }
+  const d = r.report;
+  $("dec-view").hidden = !d;
+  if (!d) {
+    if (r.drives_with_items) $("dec-summary").textContent = `${r.drives_with_items} drive${r.drives_with_items === 1 ? "" : "s"} with hidden items so far.`;
+    return;
+  }
+  const c = d.counts, n = d.drives.length, never = c.still + c.text;
+  const pick = (k, one, many) => k === 1 ? one : many;
+  $("dec-summary").className = "";
+  $("dec-summary").innerHTML = `From <b>${n}</b> drive${pick(n, "", "s")}: <b>${d.items_seen.toLocaleString()}</b> item${pick(d.items_seen, "", "s")} read so far${d.survey_items ? ` of the ${d.survey_items.toLocaleString()} the survey found` : ""}.
+    <b>${c.match}</b> ${pick(c.match, "matches a reading", "match a reading")}, <b>${c.state}</b> ${pick(c.state, "looks like a state", "look like states")} (gear, on/off),
+    ${c.counter} ${pick(c.counter, "counts up", "count up")}, ${c.learned} ${pick(c.learned, "looks learned", "look learned")} (steady in a drive, different between drives),
+    ${c.flags} ${pick(c.flags, "has flag bits", "have flag bits")}, ${c.possible} ${pick(c.possible, "is a possible match", "are possible matches")},
+    ${c.unexplained} ${pick(c.unexplained, "changes but fits nothing yet", "change but fit nothing yet")}, and ${never} ${pick(never, "has never changed", "never changed")}.`;
+  const t = d.top;
+  let html = "";
+  if (t.match.length) html += "<h3>Matches</h3>" + decTable(["Item", "Follows", "How to read it", "Strength", "Samples"],
+    t.match.map(x => [`<code>${esc(x.item)}</code>`, esc(x.best.name), esc(`${x.best.unit} = ${x.best.formula}`), Math.abs(x.best.r).toFixed(3), decSamples(x)]));
+  if (t.state.length) html += "<h3>States</h3>" + decTable(["Item", "Splits", "Values (average reading)", "Strength", "Samples"],
+    t.state.map(x => [`<code>${esc(x.item)}</code> ${esc(x.state.part)}`, esc(x.state.name),
+      esc(x.state.groups.map(g => `${g.value}: ${g.mean} ${g.unit}`).join(" · ")), x.state.strength.toFixed(2), decSamples(x)]));
+  if (t.possible.length) html += "<h3>Possible matches</h3>" + decTable(["Item", "Closest", "How it would read", "Strength", "Samples"],
+    t.possible.map(x => [`<code>${esc(x.item)}</code>`, esc(x.best.name), esc(`${x.best.unit} = ${x.best.formula}`), Math.abs(x.best.r).toFixed(3), decSamples(x)]));
+  $("dec-tables").innerHTML = html;
+}
+$("dec-run").onclick = () => { $("dec-msg").textContent = "Working through the drives…"; api("/api/decoder/run", {}).then(() => setTimeout(loadDecoder, 1000)).catch(e => { $("dec-msg").textContent = e.message; }); };
+$("dec-view").onclick = () => window.open(`/view?f=${encodeURIComponent("decoder/decoder-report.md")}`, "_blank");
+setInterval(() => {
+  if ($("panel-pi").hidden) { decPolls = 0; return; }
+  if (decPolls++ % 6 === 0 || $("dec-run").disabled) loadDecoder();  // every 30 s, or every 5 s while it works
+}, 5000);
 $("mon-view").onclick = () => window.open(`/view?f=${encodeURIComponent(mon.folder + "/report.md")}`, "_blank");
 $("mon-open").onclick = () => api("/api/open", { folder: mon.folder });
 

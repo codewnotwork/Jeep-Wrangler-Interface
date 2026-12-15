@@ -157,6 +157,11 @@ class SimulatedVehicle:
         }
 
 
+def simulated_gear(speed_kmh: float) -> int:
+    """The simulator's made-up gear (1-4) for a hidden item: by speed, like a 4-speed automatic."""
+    return 1 if speed_kmh < 25 else 2 if speed_kmh < 45 else 3 if speed_kmh < 65 else 4
+
+
 def _encode(key: str, value: float) -> list[int]:
     """Inverse of the decoders in pids.py."""
     clamp = lambda v, hi=255: max(0, min(hi, int(round(v))))  # noqa: E731
@@ -403,6 +408,7 @@ class SimulatedTransport:
             (0x7E0, 0x21, 0x2D): [0] * 7 + [int((coolant * 1.8 + 32 + 83) * 5 / 9)],
             (0x7E0, 0x22, 0x022A): [69],                               # oil pressure, 40 psi
             (0x7E0, 0x22, 0x0200): [0x00, 0x02],                       # start of a block
+            (0x7E0, 0x22, 0x9E20): [0x12, 0x34],                       # a setting that never changes
             (0x740, 0x22, 0x1200): [0x01],                             # start of a block
             (0x740, 0x22, 0x1234): [int(coolant) + 40],                # a body module item
         }
@@ -415,6 +421,11 @@ class SimulatedTransport:
             items[(0x7E0, 0x22, 0xB000)] = [0x54]
             fluid_f = (coolant - 2) * 9 / 5 + 32
             items[(0x7E0, 0x22, 0xB010)] = list((12 * round(fluid_f * 64 / 12)).to_bytes(2, "big"))
+            # Made-up hidden items for the decoder (decoder.py) to find; not known on the truck.
+            now = v.values()
+            items[(0x7E0, 0x22, 0xB012)] = list(max(0, int(now["rpm"] * 4)).to_bytes(2, "big"))  # rpm x 4
+            items[(0x7E0, 0x22, 0xB013)] = list(round(now["speed"] / 1.609344 * 128).to_bytes(2, "big"))  # mph x 128
+            items[(0x7E0, 0x22, 0xB015)] = [simulated_gear(now["speed"])]
         data = items.get((self.header, service, ident))
         if data is None:
             if self.header == 0x740 and service == 0x21:

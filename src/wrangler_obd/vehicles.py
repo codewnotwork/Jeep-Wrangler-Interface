@@ -33,9 +33,11 @@ class Vehicle:
 
 VEHICLES: dict[str, Vehicle] = {
     "jeep": Vehicle(
-        key="jeep", name="Jeep", description="2010 Jeep Wrangler JK 2-door, 3.8L V6 (EGH)",
+        # From the VIN (NHTSA decode, 2026-12-14): Sahara, 2-door, 4x4, 3.8L V6, built in Toledo.
+        # Tires: Milestar Patagonia A/T Pro 255/70R18, 32.1 in (647 revolutions per mile), the factory size.
+        key="jeep", name="Jeep", description="2010 Jeep Wrangler JK Sahara 2-door, 3.8L V6",
         app_title="Wrangler Diagnostics", data_folder="jeep-data", drive_label="jeep drive",
-        engine=0x7E0, transmission=0x7E1, tire_in=33.0, verified=True,
+        engine=0x7E0, transmission=0x7E1, tire_in=32.1, verified=True,
     ),
     # Not yet checked on the car: engine, transmission and addresses are the usual ones for
     # this model (see TRAX in extras.py). Confirm with the VIN and a first connection.

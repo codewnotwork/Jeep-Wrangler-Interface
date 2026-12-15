@@ -357,6 +357,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--duration", type=float, default=45, help="seconds to sample (default 45)")
     p.add_argument("--notes", help="conditions, e.g. 'stock' or 'throttle controller on Sport'")
     sub.add_parser("ports", help="list serial (COM) ports to find the adapter")
+    p = sub.add_parser("decode", help="work out what the hidden data items in the Pi's drives are (no adapter needed)")
+    p.add_argument("--data-dir", help="folder with the drives (default: Documents/jeep-data)")
+    p.add_argument("--max-drives", type=int, default=30, help="look at this many of the most recent drives (default 30)")
     p = sub.add_parser("bench", help="desk test bench: answer an OBD gauge as the Jeep's engine computer and log what it asks (never on the truck)")
     p.add_argument("--board", help="the bench Feather's COM port (default: find it)")
     p.add_argument("--out", help="folder for requests.csv and summary.md (default: Documents/jeep-data/bench-<date>)")
@@ -383,6 +386,10 @@ def main(argv: list[str] | None = None) -> int:
     vehicles.use(args.vehicle)
     if args.command == "ports":
         return cmd_ports()
+    if args.command == "decode":
+        from . import decoder
+
+        return decoder.main((["--data-dir", args.data_dir] if args.data_dir else []) + ["--max-drives", str(args.max_drives)])
     if args.command in ("bench", "bench-files"):
         from .bench import cli as bench_cli
 

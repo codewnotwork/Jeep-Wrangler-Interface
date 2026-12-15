@@ -26,7 +26,7 @@ from importlib import resources
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-from . import cli, drives, economy, pisetup, receiver, updater, vehicles
+from . import cli, decoder, drives, economy, pisetup, receiver, updater, vehicles
 from .elm327 import Elm327, ElmError
 from .monitor import Monitor
 from .simulator import SimulatedTransport
@@ -41,11 +41,12 @@ IDLE_PRESETS = {
 STEP_SECONDS = {"pedal": 45, "idle": 180}
 QUIET_SHUTDOWN_S = 120
 
-#: Tire diameters in inches. The owner's 33s are effectively the stock size,
-#: so by default there is no speed correction.
-DEFAULT_SETTINGS = {"tire_in": 33.0, "pcm_tire_in": 33.0, "auto_update": True}
-#: The previous default (33 on a truck set for 32.1); a saved copy of it is read as the new default.
-_OLD_TIRE_DEFAULT = (33.0, 32.1)
+#: Tire diameters in inches. The owner's tires are the factory size (255/70R18, 32.1 in), so by
+#: default there is no speed correction. Each vehicle profile sets its own stock size.
+DEFAULT_SETTINGS = {"tire_in": 32.1, "pcm_tire_in": 32.1, "auto_update": True}
+#: Earlier defaults (33 on a truck set for 32.1, then 33 and 33, both from a mistaken note that the
+#: tires were 33s); a saved copy of either is read as today's default.
+_OLD_TIRE_DEFAULTS = {(33.0, 32.1), (33.0, 33.0)}
 
 #: The folder holding the launcher (two levels above this file).
 APP_DIR = Path(__file__).resolve().parents[2]
@@ -123,6 +124,9 @@ class App:
         self.last_seen = time.time()
         self.progress = self._load_progress()
         self.monitor: Monitor | None = None
+        #: The hidden-data decoder (decoder.py) runs in the background: is it running, and did it fail?
+        self.decoding = False
+        self.decode_error: str | None = None
 
     # -- saved progress ----------------------------------------------------
 
@@ -213,7 +217,7 @@ class App:
             saved = json.loads(self._settings_file().read_text(encoding="utf-8"))
         except (OSError, ValueError):
             saved = {}
-        if (saved.get("tire_in"), saved.get("pcm_tire_in")) != _OLD_TIRE_DEFAULT:
+        if (saved.get("tire_in"), saved.get("pcm_tire_in")) not in _OLD_TIRE_DEFAULTS:
             for key in ("tire_in", "pcm_tire_in"):
                 if isinstance(saved.get(key), (int, float)) and 20 <= saved[key] <= 50:
                     out[key] = float(saved[key])
@@ -414,6 +418,29 @@ class App:
             "now": time.time(),
         }
 
+    def decoder_state(self) -> dict:
+        """The saved decoder report (the part the page shows), and whether newer drives await it."""
+        doc = decoder.load(self.data_dir)
+        return {"running": self.decoding, "error": self.decode_error, "stale": decoder.stale(self.data_dir, doc),
+                "drives_with_items": len(decoder.drives_with_items(self.data_dir)), "report": decoder.summary(doc)}
+
+    def start_decoder(self) -> None:
+        """Work out the hidden items again from the recent drives, in the background."""
+        with self.lock:
+            if self.decoding:
+                return
+            self.decoding, self.decode_error = True, None
+
+        def run() -> None:
+            try:
+                decoder.run(self.data_dir)
+            except Exception as exc:  # shown on the page; the next run may do better
+                self.decode_error = f"The decoder stopped: {exc!r}"
+            finally:
+                self.decoding = False
+
+        threading.Thread(target=run, daemon=True).start()
+
     _mac_cache: str | None = None
 
     def _mac(self) -> str:
@@ -538,6 +565,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(self.app.live())
         if url.path == "/api/pi":
             return self._json(self.app.pi_state())
+        if url.path == "/api/decoder":
+            return self._json(self.app.decoder_state())
         if url.path == "/view":
             # Show a saved report as text. Only files inside the data folder.
             rel = parse_qs(url.query).get("f", [""])[0]
@@ -587,6 +616,8 @@ class Handler(BaseHTTPRequestHandler):
                 app.start_pi_install(body)
             elif path == "/api/pi/receiver":
                 app.start_receiver()
+            elif path == "/api/decoder/run":
+                app.start_decoder()
             elif path == "/api/pi/autostart":
                 set_autostart(bool(body.get("on")))
                 if body.get("on"):

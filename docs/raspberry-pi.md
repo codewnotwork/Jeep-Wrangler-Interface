@@ -125,6 +125,10 @@ normal logging carries on after it.
 - The tab shows when the Pi last checked in, and how many drives are waiting.
 - To update the Pi after the app updates, press **Install on Pi** again. Recorded
   drives are kept.
+- Hidden engine data: on every drive the Pi also reads three of the engine computer's
+  unlabeled items per pass (the ones the survey found) and sends them along in
+  `items.csv`. The tab's **Hidden engine data** card works out what they are once drives
+  arrive. To turn it off, set `"item_watch": false` in `/etc/wrangler-logger.json`.
 
 ## A PC that sleeps (Wake-on-LAN)
 
