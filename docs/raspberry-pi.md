@@ -94,7 +94,26 @@ router's list of devices (for example `192.168.1.57`) and type that instead.
 3. Tuck the Pi somewhere it won't get stepped on. Under or behind the dash beats the
    top of the dashboard in the sun.
 
-That's it. While a drive is being recorded, the Pi's green light blinks like a heartbeat.
+That's it. The Pi's green light tells you what the logger is doing:
+
+| Green light | Meaning |
+|---|---|
+| Solid on | Key on: reading codes and readiness. Wait a few seconds before starting the engine. |
+| Fast blink | Ready to crank: watching the battery voltage. Start the engine now. |
+| Heartbeat | Recording the drive. |
+
+Starting the engine during the fast blink records the battery check: resting voltage,
+the lowest voltage while cranking and how long it cranked. Starting it sooner is fine,
+the drive is still recorded, it just may miss the crank. Key on without starting the
+engine (10 minutes, or the key turned off again) is not kept.
+
+### Finishing the survey with a driveway idle
+
+The full survey is off: every drive is a normal log. To finish its mapping, park, then
+from the PC run `ssh <user>@<pi address> sudo systemctl start wrangler-survey-once`
+(Claude can do it in a session). Start the engine and let it idle in Park. The survey runs
+while the truck sits still and stops by itself when the mapping is done or the truck moves;
+normal logging carries on after it.
 
 ## Day to day
 

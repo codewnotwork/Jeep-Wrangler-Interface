@@ -408,11 +408,13 @@ class SimulatedTransport:
         }
         if self.header == 0x7E0 and service == 0x22 and ident >> 8 == 0xB0:
             # The B0xx block (live readings) like the truck: only after a wake-up (3E 01).
-            # B010 is the transmission fluid temperature candidate, two bytes on a 12-count grid.
+            # B010 is the transmission fluid temperature, two bytes on a 12-count grid: raw / 64 = °F
+            # (provisional on the truck). The fluid trails the coolant a little.
             if self.header not in self.woken:
                 return self._reply([0x7F, service, 0x12])
             items[(0x7E0, 0x22, 0xB000)] = [0x54]
-            items[(0x7E0, 0x22, 0xB010)] = list((0x2100 + 12 * int(coolant // 4)).to_bytes(2, "big"))
+            fluid_f = (coolant - 2) * 9 / 5 + 32
+            items[(0x7E0, 0x22, 0xB010)] = list((12 * round(fluid_f * 64 / 12)).to_bytes(2, "big"))
         data = items.get((self.header, service, ident))
         if data is None:
             if self.header == 0x740 and service == 0x21:

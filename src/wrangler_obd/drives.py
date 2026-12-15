@@ -17,7 +17,7 @@ import statistics
 from pathlib import Path
 from typing import Mapping, Sequence
 
-from . import economy, troubleshoot
+from . import checks, economy, troubleshoot
 
 Sample = tuple[float, Mapping[str, float]]
 
@@ -51,6 +51,7 @@ def drive_summary(samples: Sequence[Sample], speed_factor: float = 1.0, fuel_fac
     out: dict = {"duration_min": None, "miles": None, "mpg_est": None, "gallons_est": None,
                  "start_coolant_f": None, "warmup_min": None, "warmup_gallons_est": None, "warmup_fuel_pct": None,
                  "idle_ltft": None, "cruise_ltft": None, "idle_rpm_stdev": None}
+    out.update(checks.trend_numbers({}))
     if len(samples) < 2:
         return out
     out["duration_min"] = round((samples[-1][0] - samples[0][0]) / 60, 1)
@@ -66,7 +67,8 @@ def drive_summary(samples: Sequence[Sample], speed_factor: float = 1.0, fuel_fac
         if start < STARTED_WARM_C:
             warm_at = next((t for t, c in coolant if c >= WARM_C), None)
             if warm_at is not None:
-                t0 = samples[0][0]
+                # From the engine start, not from key on (the logger starts recording before the crank).
+                t0 = next((t for t, v in samples if v.get("rpm", 0) >= 400), samples[0][0])
                 out["warmup_min"] = round((warm_at - t0) / 60, 1)
                 warm_l = _litres([s for s in samples if s[0] <= warm_at], fuel_factor)
                 total_l = _litres(samples, fuel_factor)
@@ -80,6 +82,9 @@ def drive_summary(samples: Sequence[Sample], speed_factor: float = 1.0, fuel_fac
     rpm = [v["rpm"] for v in idle if "rpm" in v]
     if len(rpm) >= 10:
         out["idle_rpm_stdev"] = round(statistics.pstdev(rpm), 1)
+    doc = {"fuel_trims": checks.fuel_trims(samples), "coast_down": checks.coast_down(samples, speed_factor),
+           "trans_temp_b010": checks.trans_temp(samples)}
+    out.update(checks.trend_numbers(doc))
     return out
 
 

@@ -69,6 +69,7 @@ cp -r "$SRC/wrangler_obd" /opt/wrangler/src/
 install -m 600 "$SRC/wrangler-logger.json" /etc/wrangler-logger.json
 install -m 644 "$SRC/pi/wrangler-logger.service" /etc/systemd/system/wrangler-logger.service
 install -m 644 "$SRC/pi/wrangler-live.service" /etc/systemd/system/wrangler-live.service
+install -m 644 "$SRC/pi/wrangler-survey-once.service" /etc/systemd/system/wrangler-survey-once.service
 python3 -c "import sys; sys.path.insert(0, '/opt/wrangler/src'); import wrangler_obd.carlogger"
 
 step "Protecting the SD card"
@@ -103,11 +104,12 @@ done
 
 step "Allowing live sessions from the PC"
 # The user who ran the setup may start and stop a live session (read-only
-# requests to the truck, see wrangler_obd/live.py) without typing a password.
+# requests to the truck, see wrangler_obd/live.py) and arm a one-time survey
+# session without typing a password.
 # Nothing else is allowed without one.
 if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != "root" ]; then
   cat > /etc/sudoers.d/wrangler-live <<SUDO
-$SUDO_USER ALL=(root) NOPASSWD: /usr/bin/systemctl start wrangler-live, /usr/bin/systemctl stop wrangler-live, /usr/bin/systemctl status wrangler-live, /bin/systemctl start wrangler-live, /bin/systemctl stop wrangler-live, /bin/systemctl status wrangler-live
+$SUDO_USER ALL=(root) NOPASSWD: /usr/bin/systemctl start wrangler-live, /usr/bin/systemctl stop wrangler-live, /usr/bin/systemctl status wrangler-live, /bin/systemctl start wrangler-live, /bin/systemctl stop wrangler-live, /bin/systemctl status wrangler-live, /usr/bin/systemctl start wrangler-survey-once, /bin/systemctl start wrangler-survey-once
 SUDO
   chmod 440 /etc/sudoers.d/wrangler-live
   visudo -cf /etc/sudoers.d/wrangler-live >/dev/null || rm -f /etc/sudoers.d/wrangler-live

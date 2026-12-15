@@ -423,6 +423,10 @@ def to_markdown(report: dict) -> str:
     if report.get("drive") or report.get("cranking"):
         out += [""] + _drive_markdown(report.get("drive") or {}, report.get("cranking"))
 
+    from . import checks
+
+    out += checks.to_markdown(report)
+
     mil = report["check_engine_light_on"]
     out += ["", "## Trouble codes", "", f"Check engine light: {'unknown' if mil is None else 'ON' if mil else 'off'}", ""]
     for label in ("stored", "pending", "permanent"):

@@ -1,0 +1,7 @@
+[Unit]
+Description=Wrangler: run the survey once at the next engine start (parked, stops when the truck moves)
+
+[Service]
+Type=oneshot
+Environment=PYTHONPATH=/opt/wrangler/src
+ExecStart=/usr/bin/python3 -m wrangler_obd.carlogger --config /etc/wrangler-logger.json --arm-survey

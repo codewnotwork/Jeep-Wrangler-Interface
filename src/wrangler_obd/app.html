@@ -528,6 +528,14 @@ const HIST = [
     help: "Share of each drive's fuel burned before the engine was warm." },
   { name: "Long-term fuel correction", unit: "%", lines: [["idle_ltft", "Idle"], ["cruise_ltft", "Cruise"]], d: 1,
     help: "Idle well above cruise points to a small vacuum leak." },
+  { name: "Total fuel correction, bank 1", unit: "%", lines: [["idle_total_b1", "Idle"], ["cruise_total_b1", "Cruise"]], d: 1,
+    help: "Short plus long term. Lean at idle only: a leak. Lean at both: fuel delivery or MAP sensor." },
+  { name: "Total fuel correction, bank 2", unit: "%", lines: [["idle_total_b2", "Idle"], ["cruise_total_b2", "Cruise"]], d: 1,
+    help: "Compare with bank 1: a gap between banks points at one side." },
+  { name: "Coast-down, 45 to 25 mph", unit: "mph/s", lines: [["coast_mph_s", "Median slow-down"]], d: 2,
+    help: "Foot off the pedal. Rising over drives, or faster late in a drive, can mean a dragging brake. Wind and hills count too." },
+  { name: "Transmission temperature", unit: "°F", lines: [["trans_max_f", "Highest this drive"]], d: 0,
+    help: "22 B010, scale provisional (raw ÷ 64 = °F)." },
   { name: "Idle steadiness", unit: "rpm", lines: [["idle_rpm_stdev", "rpm variation at idle"]], d: 1,
     help: "Lower is smoother." },
   { name: "Battery while cranking", unit: "V", lines: [["cranking_min_v", "Lowest volts while starting"]], d: 1,
@@ -601,15 +609,18 @@ async function loadHistory() {
   const cols = [["Drive", r => esc(driveLabel(r))], ["Minutes", r => r.duration_min], ["Miles", r => r.miles],
     ["Est. mpg", r => r.mpg_est], ["Start °F", r => r.start_coolant_f], ["Warm-up min", r => r.warmup_min],
     ["Warm-up fuel %", r => r.warmup_fuel_pct], ["Idle LTFT %", r => r.idle_ltft], ["Cruise LTFT %", r => r.cruise_ltft],
+    ["Idle total B1/B2 %", r => pair(r.idle_total_b1, r.idle_total_b2)], ["Cruise total B1/B2 %", r => pair(r.cruise_total_b1, r.cruise_total_b2)],
+    ["Coast mph/s", r => r.coast_mph_s], ["Trans max °F", r => r.trans_max_f],
     ["Idle rpm var.", r => r.idle_rpm_stdev], ["Crank V", r => r.cranking_min_v]];
   $("hist-table").innerHTML = `<tr>${cols.map(c => `<th>${c[0]}</th>`).join("")}<th>Notes</th></tr>` +
     rows.slice().reverse().map(r => `<tr>${cols.map(c => `<td>${c[1](r) ?? "–"}</td>`).join("")}<td class="note">${esc(r.notes)}</td></tr>`).join("");
 }
+function pair(a, b) { return a == null && b == null ? null : `${a ?? "–"} / ${b ?? "–"}`; }
 let historyFor = null;
 loadHistory();
 
 // ---- Dashboard ----------------------------------------------------------
-const DEFAULT_TILES = ["rpm", "speed", "coolant_temp", "x_trans_temp", "stft_b1", "ltft_b1", "stft_b2", "ltft_b2",
+const DEFAULT_TILES = ["rpm", "speed", "coolant_temp", "x_trans_temp_b010", "stft_b1", "ltft_b1", "stft_b2", "ltft_b2",
                        "map", "engine_load", "timing_advance", "module_voltage", "o2_b1s1", "o2_b2s1", "evap_purge", "throttle"];
 let mon = { catalog: [], samples: [], markers: [], since: -1, folder: null, running: false };
 let tiles = null, windowS = 300, dragKey = null, layoutLoaded = false;

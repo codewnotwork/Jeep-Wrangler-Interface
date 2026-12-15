@@ -50,9 +50,12 @@ _F = 5.0 / 9.0  # the set gives some temperatures in °F; they are stored here i
 
 EXTRAS = [
     # Found on Bryan's 2010 (live session 2026-12-10): answers only after a wake-up (3E 01),
-    # tracks coolant with a lag. Logged raw until a cold start settles the scale.
-    Extra("trans_temp_b010", "Transmission fluid temperature candidate (22 B010, raw)", ENGINE, 0x22, 0xB010,
-          0, 2, 1, 0, "raw", 0, 65535),
+    # tracks coolant with a lag. Scale PROVISIONAL: both bytes / 64 = °F fits 134 °F at the end
+    # of a long warm session (0x2162) and 101 °F 7.5 min after a cold start (0x1943). Stored in
+    # °C like every reading (raw = °F x 64). A cold-soak key-on reading near the outside air
+    # temperature confirms it (see checks.trans_temp).
+    Extra("trans_temp_b010", "Transmission fluid temperature (22 B010, provisional scale)", ENGINE, 0x22, 0xB010,
+          0, 2, _F / 64, -32 * _F, "°C", -40, 160),
     Extra("trans_temp", "Transmission fluid temperature", TRANSMISSION, 0x21, 0x30, 11, 1, 1, -50, "°C", -40, 160),
     Extra("trans_temp_5c", "Transmission fluid temperature (variant 21 5C)", TRANSMISSION, 0x21, 0x5C, 4, 1, 1, -50, "°C", -40, 160),
     Extra("trans_temp_04fe", "Transmission fluid temperature (variant 22 04FE)", TRANSMISSION, 0x22, 0x04FE, 0, 1, 1, -40, "°C", -40, 160),

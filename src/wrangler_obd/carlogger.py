@@ -1,10 +1,17 @@
 """The in-Jeep logger: runs on a Raspberry Pi and records every drive by itself.
 
 It starts when the Pi boots (the Pi powers up with the ignition), waits for
-the OBDLink adapter and a running engine, and records the drive with the
-same ``Monitor`` the app's dashboard uses, so each drive gets the same
-log.csv, report.md and report.json. When the engine has been off for a
-little while, or the truck stops answering, the drive is finished.
+the OBDLink adapter and the truck, and records the drive with the same
+``Monitor`` the app's dashboard uses, so each drive gets the same log.csv,
+report.md and report.json. When the engine has been off for a little while,
+or the truck stops answering, the drive is finished.
+
+A drive starts at key on, before the engine runs, so the battery check
+(resting voltage, the dip while cranking, how long it cranked) is part of
+the drive. The green light says when it is safe to crank: solid while the
+logger reads codes and readiness, a fast blink once it is watching the
+voltage, the usual heartbeat once the engine runs. Key on without a start
+is not kept.
 
 Whenever home WiFi is in range, finished drives are sent to the drive
 receiver on the PC (see ``sync.py``), and kept on the Pi until they are.
@@ -43,7 +50,7 @@ from glob import glob
 from pathlib import Path
 from typing import Callable
 
-from . import __version__, economy, report, scan as scan_mod, survey as survey_mod, sync, vehicles
+from . import __version__, battery, checks, drives, economy, report, scan as scan_mod, survey as survey_mod, sync, vehicles
 from .elm327 import Elm327, ElmError
 from .monitor import Monitor
 from .transport import SerialTransport, TransportError
@@ -52,6 +59,7 @@ log = logging.getLogger("wrangler-logger")
 
 KEY_OFF_POWER = "key off (power went off)"
 KEY_OFF_QUIET = "key off (truck went quiet)"
+SURVEY_ARMED = "session.armed"
 
 DEFAULTS: dict = {
     #: Vehicle profile (see vehicles.py): "jeep" or "trax". Sets the report name, the
@@ -72,6 +80,9 @@ DEFAULTS: dict = {
     "speed_factor": 1.0,         #: tire size correction, from the app's settings
     "tires": None,
     "engine_on_rpm": 300,
+    #: Start the drive at key on (engine off) to catch the battery dip while cranking.
+    "crank_capture": True,
+    "crank_wait_s": 600,         #: key on this long without a start: that recording is not kept
     "engine_off_s": 20,          #: engine off this long ends the drive
     "min_drive_s": 60,           #: shorter drives (moving the truck) are not kept
     "sync_every_s": 5,           #: how often the log is forced onto the card
@@ -97,7 +108,11 @@ DEFAULTS: dict = {
     #: Spend drives on a full survey of every module and data item instead of the
     #: normal log, until it finishes (several drives). Progress lives in
     #: data_dir/survey/state.json; delete that folder to start over.
-    "survey": True,
+    #: Off since 2026-12-15: drives are normal logs. To finish the mapping, park, arm a
+    #: one-time session (``sudo systemctl start wrangler-survey-once`` on the Pi) and
+    #: start the engine: the survey runs while the truck sits still and stops when the
+    #: mapping is done or the truck moves. Then normal logging carries on.
+    "survey": False,
     "survey_listen_s": 30,
     "trans_hunt_ranges": [["trans", "21", "00", "FF"], ["trans", "22", "0400", "04FF"],
                           ["engine", "21", "00", "FF"]],
@@ -315,6 +330,8 @@ class DriveStore:
                     doc = report.offline_report(summary, "log.csv", notes=notes,
                                                 fuel_economy=economy.summarize(samples, speed_factor))
                     doc["recovered_after_power_loss"] = True
+                    doc["drive"] = drives.drive_summary(samples, speed_factor)
+                    checks.add_to_report(doc, samples, speed_factor)
                     (partial / "report.json").write_text(report.to_json(doc), encoding="utf-8")
                     (partial / "report.md").write_text(report.to_markdown(doc), encoding="utf-8")
             except Exception as exc:  # the log itself is still worth keeping
@@ -435,7 +452,15 @@ def hunt_markdown(summary: dict, reason: str | None) -> str:
 
 
 class Led:
-    """Blinks the Pi's green activity light like a heartbeat while a drive is recorded."""
+    """The Pi's green activity light says what the logger is doing.
+
+    * ``solid``: key on, reading codes and readiness. Wait before cranking.
+    * ``fast``: watching the voltage. Ready to crank.
+    * ``heartbeat``: recording a drive (engine running).
+    * ``off``: back to the Pi's own use (SD card activity flicker).
+    """
+
+    FAST_MS = 100
 
     def __init__(self, enabled: bool) -> None:
         paths = [p for p in ("/sys/class/leds/ACT", "/sys/class/leds/led0") if os.path.isdir(p)]
@@ -449,10 +474,23 @@ class Led:
                 self.path = None
 
     def recording(self, on: bool) -> None:
-        if not self.path:
+        self.show("heartbeat" if on else "off")
+
+    def show(self, mode: str) -> None:
+        if not self.path or getattr(self, "mode", None) == mode:
             return
+        self.mode = mode
         try:
-            self.path.write_text("heartbeat" if on else (self.default or "mmc0"))
+            if mode == "solid":
+                self.path.write_text("default-on")
+            elif mode == "fast":
+                self.path.write_text("timer")
+                for name in ("delay_on", "delay_off"):
+                    (self.path.parent / name).write_text(str(self.FAST_MS))
+            elif mode == "heartbeat":
+                self.path.write_text("heartbeat")
+            else:
+                self.path.write_text(self.default or "mmc0")
         except OSError:
             pass
 
@@ -547,15 +585,21 @@ class CarLogger:
                     pass
             self.quit.wait(2)
 
-    def _engine_running(self, elm: Elm327) -> bool:
+    def _rpm(self, elm: Elm327) -> float | None:
+        """Engine speed, or None when the truck does not answer (key off)."""
         r = elm.read_pids(["rpm"]).get("rpm")
-        return r is not None and r.value >= float(self.cfg["engine_on_rpm"])
+        return None if r is None else r.value
+
+    def _engine_running(self, elm: Elm327) -> bool:
+        rpm = self._rpm(elm)
+        return rpm is not None and rpm >= float(self.cfg["engine_on_rpm"])
 
     def _wait_and_record(self, elm: Elm327) -> None:
-        self.state = "waiting for the engine to start"
+        self.state = "waiting for the key"
         quiet_since = time.monotonic()
         while not self.quit.is_set() and not self.power_lost.is_set():
-            if self._engine_running(elm):
+            rpm = self._rpm(elm)
+            if rpm is not None and rpm >= float(self.cfg["engine_on_rpm"]):
                 if self._survey_wanted():
                     self.survey(elm)
                 elif self._hunt_wanted():
@@ -563,32 +607,57 @@ class CarLogger:
                 else:
                     self.record(elm)
                 quiet_since = time.monotonic()
-                self.state = "waiting for the engine to start"
+                self.state = "waiting for the key"
+            elif (rpm is not None and rpm < battery.CRANK_RPM and self.cfg.get("crank_capture")
+                  and not self._survey_wanted() and not self._hunt_wanted()):
+                # Key on, engine off: start now, so the crank is part of the drive.
+                self.record(elm, key_on=True)
+                quiet_since = time.monotonic()
+                self.state = "waiting for the key"
             elif time.monotonic() - quiet_since > 120:
                 return  # reconnect now and then: a long wait may mean the adapter went to sleep
             self.quit.wait(2)
 
-    def record(self, elm: Elm327) -> Path | None:
-        """Record one drive, until the engine stops or the power goes. Returns the finished folder."""
+    def record(self, elm: Elm327, key_on: bool = False) -> Path | None:
+        """Record one drive, until the engine stops or the power goes. Returns the finished folder.
+
+        With ``key_on`` the engine is not running yet: the recording starts now and watches
+        the voltage for the crank, then carries on as the drive. If the engine is never
+        started (key turned off again, or left on for ``crank_wait_s``), nothing is kept.
+        """
         cfg = self.cfg
         drive_id, folder = self.store.new()
         start_epoch, synced = time.time(), clock_synced()
         monitor = Monitor(elm, folder, notes=cfg.get("notes", ""), speed_factor=float(cfg.get("speed_factor") or 1.0),
-                          tires=cfg.get("tires"), sync_every_s=float(cfg["sync_every_s"]), live_analysis=False)
+                          tires=cfg.get("tires"), sync_every_s=float(cfg["sync_every_s"]), live_analysis=False,
+                          crank_focus=key_on)
         self.idle.clear()
         self.monitor = monitor
-        self.state = "recording a drive"
-        self.led.recording(True)
-        log.info("recording %s", drive_id)
+        self.state = "key on: reading codes before the start (wait for the fast blink)" if key_on else "recording a drive"
+        self.led.show("solid" if key_on else "heartbeat")
+        log.info("recording %s%s", drive_id, " from key on" if key_on else "")
         monitor.start()
-        last_running, reason = time.time(), None
+        started = not key_on
+        last_running: float | None = time.time() if started else None
+        key_on_at, reason = time.time(), None
         try:
             while reason is None:
-                self.quit.wait(1)
+                self.quit.wait(0.25 if not started else 1)
                 now = time.time()
                 recent = [v for t, v in monitor.window(5) if monitor.started + t >= now - 3]
                 if any(v.get("rpm", 0) >= float(cfg["engine_on_rpm"]) for v in recent):
                     last_running = now
+                    if not started:
+                        started = True
+                        log.info("engine started")
+                        self.state = "recording a drive"
+                        self.led.show("heartbeat")
+                if not started:
+                    if monitor.ready_to_crank:
+                        self.state = "ready to crank (key on, watching the battery voltage)"
+                        self.led.show("fast")
+                    elif monitor.crank.done:
+                        self.led.show("heartbeat")  # cranked; waiting for the rpm to climb
                 if not monitor.running:
                     reason = monitor.error or "recording stopped"
                     if monitor.lost_contact is not None:
@@ -600,20 +669,27 @@ class CarLogger:
                     reason = "logger stopped"
                 elif self.power_lost.is_set():
                     reason = KEY_OFF_POWER
-                elif now - last_running >= float(cfg["engine_off_s"]):
+                elif not started and now - key_on_at >= float(cfg.get("crank_wait_s") or 600):
+                    reason = "key on, but the engine was not started"
+                elif started and last_running is not None and now - last_running >= float(cfg["engine_off_s"]):
                     reason = "engine off"
             self.state = "saving the drive"
             monitor.stop()
             monitor.join(180)
             samples = monitor.window()
             duration = samples[-1][0] - samples[0][0] if len(samples) > 1 else 0.0
-            if duration < float(cfg["min_drive_s"]):
+            if not started and monitor.crank.result is None:
+                log.info("key on without a start (%s), not kept", reason)
+                self.store.discard(folder)
+                return None
+            if started and duration < float(cfg["min_drive_s"]):
                 log.info("drive %s too short (%.0f s), not kept", drive_id, duration)
                 self.store.discard(folder)
                 return None
             meta = {
                 "drive_id": drive_id, "start_epoch": start_epoch, "end_epoch": time.time(),
                 "duration_s": round(duration, 1), "samples": len(samples), "end_reason": reason,
+                "started_at_key_on": key_on, "engine_started": started,
                 "clock_synced_at_start": synced, "error": monitor.error, "recovered": False,
                 "logger_version": __version__, "pi": socket.gethostname(),
             }
@@ -707,7 +783,23 @@ class CarLogger:
     def _survey_state(self) -> Path:
         return Path(self.cfg.get("data_dir") or DEFAULTS["data_dir"]) / "survey" / "state.json"
 
+    def _survey_armed(self) -> Path:
+        """Present when a one-time survey session is wanted at the next engine start."""
+        return self._survey_state().parent / SURVEY_ARMED
+
+    def _survey_session(self) -> bool:
+        """A one-time session is armed (the survey is otherwise off) and mapping is left."""
+        if self.cfg.get("survey") or not self._survey_armed().exists():
+            return False
+        state = survey_mod.load_state(self._survey_state())
+        if state["stage"] in ("obd", "listen", "map") and survey_mod.work_left(state):
+            return True
+        self._survey_armed().unlink(missing_ok=True)  # nothing left to map
+        return False
+
     def _survey_wanted(self) -> bool:
+        if self._survey_session():
+            return True
         if not self.cfg.get("survey"):
             return False
         return survey_mod.work_left(survey_mod.load_state(self._survey_state()))
@@ -718,7 +810,13 @@ class CarLogger:
         self.state = f"full data survey (no normal log this drive): {text}"
 
     def survey(self, elm: Elm327) -> Path | None:
-        """Carry the full survey forward for one drive (see ``survey.py``). Sent to the PC like a drive."""
+        """Carry the full survey forward for one drive (see ``survey.py``). Sent to the PC like a drive.
+
+        In a one-time session (armed, survey otherwise off) it runs only while the truck
+        sits still and ends when the mapping is done or the truck moves; the session is
+        then used up and the normal log takes over.
+        """
+        session = self._survey_session()
         self._survey_state().parent.mkdir(parents=True, exist_ok=True)
         drive_id, folder = self.store.new()
         start_epoch, synced, t0 = time.time(), clock_synced(), time.monotonic()
@@ -733,14 +831,17 @@ class CarLogger:
                 keep_going=lambda: not (self.quit.is_set() or self.power_lost.is_set()),
                 listen_s=float(self.cfg.get("survey_listen_s") or 30), log=self._survey_progress,
                 end_reason=lambda exc, ctx: self.end_reason(elm, exc, ctx))
-            reason = job.run(lambda ctx: ctx.get("rpm", 0) >= on_rpm)
+            reason = job.run(lambda ctx: ctx.get("rpm", 0) >= on_rpm, session=session)
+            if session:
+                self._survey_armed().unlink(missing_ok=True)
             if self.power_lost.is_set() and reason != KEY_OFF_POWER:
                 reason = KEY_OFF_POWER
                 job.set_ended(reason)  # keep report.md and survey-drive.json in step with meta.json
             meta = {
                 "drive_id": drive_id, "start_epoch": start_epoch, "end_epoch": time.time(),
                 "duration_s": round(time.monotonic() - t0, 1), "samples": 0, "end_reason": reason,
-                "kind": "full data survey", "survey_stage": job.state["stage"],
+                "kind": "full data survey session" if session else "full data survey",
+                "survey_stage": job.state["stage"],
                 "clock_synced_at_start": synced, "error": None, "recovered": False,
                 "logger_version": __version__, "pi": socket.gethostname(),
             }
@@ -825,6 +926,8 @@ class CarLogger:
     def status(self) -> dict:
         return {
             "pi": socket.gethostname(), "logger_version": __version__, "state": self.state,
+            "ready_to_crank": bool(self.monitor and self.monitor.ready_to_crank),
+            "survey_session_armed": self._survey_armed().exists(),
             "drives_waiting": len(self.store.pending()), "drives_on_pi": len(self.store.finished()),
             "free_mb": round(_free_mb(self.store.root)), "power_board": self.power.name,
             "clock_synced": clock_synced(), "time": time.time(), **self.power.details(),
@@ -921,12 +1024,21 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--config", default="/etc/wrangler-logger.json")
     parser.add_argument("--sim", action="store_true", help="record the simulator instead of the truck")
     parser.add_argument("--data-dir", help="override where drives are kept")
+    parser.add_argument("--arm-survey", action="store_true",
+                        help="run the survey once at the next engine start (park first), then exit")
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
     cfg = load_config(args.config)
     if args.data_dir:
         cfg["data_dir"] = args.data_dir
     vehicles.use(cfg.get("vehicle"))
+    if args.arm_survey:
+        armed = Path(cfg["data_dir"]) / "survey" / SURVEY_ARMED
+        armed.parent.mkdir(parents=True, exist_ok=True)
+        _write_durable(armed, json.dumps({"armed_at": time.time()}))
+        print("Survey session armed: park, start the engine and let it idle. It stops by itself "
+              "when the mapping is done or the truck moves.")
+        return 0
     open_elm = None
     if args.sim:
         from .simulator import SimulatedTransport

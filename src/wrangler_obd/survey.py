@@ -268,15 +268,25 @@ class Survey:
 
     # main loop
 
-    def run(self, engine_running: Callable[[dict], bool]) -> str:
-        """Work until the drive ends. Returns why it ended."""
+    def run(self, engine_running: Callable[[dict], bool], session: bool = False) -> str:
+        """Work until the drive ends. Returns why it ended.
+
+        ``session``: a one-time parked session. It ends as soon as the truck moves or the
+        mapping is finished, so the normal log can take over.
+        """
         reason = "engine off"
-        started_in_watch = self.state["stage"] == "watch"
+        started_in_watch = self.state["stage"] == "watch" and not session
         try:
             while self.keep_going():
                 if not engine_running(self.context()):
                     break
+                if session and self.ctx.get("speed", 0) > 0:
+                    reason = "the truck moved: session over, normal logging takes over"
+                    break
                 stage = self.state["stage"]
+                if session and stage not in ("obd", "listen", "map"):
+                    reason = "mapping finished"
+                    break
                 if stage == "obd":
                     self.stage_obd()
                 elif stage == "listen":
