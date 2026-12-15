@@ -123,6 +123,8 @@ DEFAULTS: dict = {
     #: Does nothing until the survey has found some items. See itemwatch.py.
     "item_watch": True,
     "item_watch_per_pass": 10,
+    #: Answer live questions from the PC during drives, between passes (``live.Mailbox``).
+    "live_in_drive": True,
     "item_watch_modules": [],    #: request addresses to read, e.g. ["7E0"]; empty means every module found
     "trans_hunt_ranges": [["trans", "21", "00", "FF"], ["trans", "22", "0400", "04FF"],
                           ["engine", "21", "00", "FF"]],
@@ -567,6 +569,7 @@ class CarLogger:
         self.power_lost_at: float | None = None
         #: When the outside power actually went (the confirmation comes power_off_confirm_s later).
         self.power_off_since: float | None = None
+        self.mailbox = None  #: live.Mailbox once run() starts it
         self.powered_off = False
 
     # -- connecting ---------------------------------------------------------
@@ -624,6 +627,15 @@ class CarLogger:
         return None
 
     def run(self) -> None:
+        if self.cfg.get("live_in_drive") and self.mailbox is None:
+            try:
+                from .live import Mailbox
+
+                self.mailbox = Mailbox(Path(self.cfg.get("data_dir") or DEFAULTS["data_dir"]) / "live")
+                self.mailbox.start()
+            except Exception as exc:  # live questions are extra: the logger runs without them
+                log.warning("live questions during drives are off: %r", exc)
+                self.mailbox = None
         try:
             self.sync_clock()  # before anything is named by its start time
         except Exception as exc:
@@ -712,7 +724,7 @@ class CarLogger:
             items = None
         monitor = Monitor(elm, folder, notes=cfg.get("notes", ""), speed_factor=float(cfg.get("speed_factor") or 1.0),
                           tires=cfg.get("tires"), sync_every_s=float(cfg["sync_every_s"]),
-                          crank_focus=key_on, items=items)
+                          crank_focus=key_on, items=items, live=self.mailbox)
         self.idle.clear()
         self.monitor = monitor
         self.state = "key on: reading codes before the start (wait for the fast blink)" if key_on else "recording a drive"

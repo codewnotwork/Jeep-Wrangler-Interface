@@ -94,3 +94,71 @@ def test_existing_pc_key_is_reused(tmp_path, monkeypatch):
     (tmp_path / ".ssh").mkdir()
     (tmp_path / ".ssh" / "id_ed25519.pub").write_text("ssh-ed25519 AAAA me\n")
     assert pisetup.pc_public_key(home=tmp_path) == "ssh-ed25519 AAAA me"
+
+
+class Recording:
+    """Wraps an Elm327 to record the commands sent, in order."""
+
+    def __init__(self, elm):
+        self.elm, self.sent = elm, []
+
+    def command(self, cmd, timeout=None):
+        self.sent.append(cmd)
+        time.sleep(0.005)  # a real adapter takes a few ms per request
+        return self.elm.command(cmd, timeout=timeout)
+
+
+def _sock_path():
+    return os.path.join(tempfile.mkdtemp(), "live.sock")
+
+
+def test_questions_during_a_drive_are_answered_between_passes_and_the_adapter_put_back(tmp_path):
+    path = _sock_path()
+    box = live.Mailbox(tmp_path / "live", path=path, wait_s=10)
+    box.start()
+    elm = Recording(connected())
+    got = {}
+    asker = threading.Thread(target=lambda: got.setdefault("out", live.ask(
+        ["ATSH7E0", "22B010", "ATSP6", "04", "0100"], path=path)))
+    asker.start()
+    deadline = time.time() + 5
+    while not box.queue and time.time() < deadline:
+        time.sleep(0.02)
+    passes = 0
+    while box.queue and passes < 500:  # the logger's passes: a tiny budget makes the request span several
+        box.answer_some(elm, budget_s=0.002)
+        passes += 1
+    asker.join(5)
+    out = got["out"]
+    assert [o["cmd"] for o in out] == ["ATSH7E0", "22B010", "ATSP6", "04", "0100"]
+    assert "reply" in out[1] and "refused" in out[2] and "refused" in out[3] and "reply" in out[4]
+    assert passes > 1 and elm.sent[-1] == "ATSH7DF"  # broadcast again for the logger's own requests
+    i = elm.sent.index("22B010")
+    assert "ATSH7E0" in elm.sent[:i] and elm.sent[i - 1] == "ATSH7E0"  # module re-chosen at each new pass
+    assert (tmp_path / "live").exists() and box.answered == 5
+    box.close()
+
+
+def test_a_question_with_no_drive_running_gets_told_why(tmp_path):
+    path = _sock_path()
+    box = live.Mailbox(tmp_path / "live", path=path, wait_s=0.3)
+    box.start()
+    out = live.ask(["0100"], path=path)
+    assert "no drive is being recorded" in out[-1]["error"] and not box.queue
+    box.close()
+
+
+def test_the_monitor_answers_live_questions_while_it_records(tmp_path):
+    from wrangler_obd.monitor import Monitor
+
+    path = _sock_path()
+    box = live.Mailbox(tmp_path / "live", path=path, wait_s=10)
+    box.start()
+    m = Monitor(connected(), tmp_path / "run", live=box)
+    m.start()
+    out = live.ask(["ATSH7E0", "22B010"], path=path)
+    time.sleep(0.3)
+    m.stop()
+    m.join(20)
+    box.close()
+    assert m.error is None and "reply" in out[1] and m.count > 2

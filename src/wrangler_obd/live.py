@@ -16,6 +16,12 @@ The service gives the logger back on its own after 10 minutes without a
 request (and after 2 hours in any case), so the Pi is never left without its
 logger. Every request and answer is written to ``<data_dir>/live/``.
 
+**During a drive** the logger itself answers on the same socket (``Mailbox``):
+``live ask`` works the same, and the questions are slotted in between the
+logger's passes (at most about a second per pass), so the drive keeps being
+recorded. In a drive only read requests and ``ATSH`` (which module to ask)
+are allowed; adapter settings and ``monitor`` wait for a parked session.
+
 Read-only, enforced here and not left to whoever is asking: only services that
 read (01-03, 05-07, 09, 0A, 18, 19, 1A, 21, 22, 3E and the request to stay in
 the normal "default" session, 10 01 / 10 81) reach the truck. Anything that
@@ -32,7 +38,9 @@ import os
 import re
 import socket
 import sys
+import threading
 import time
+from collections import deque
 from pathlib import Path
 
 SOCKET = "/run/wrangler-live/live.sock"
@@ -87,6 +95,172 @@ def check(cmd: str) -> str:
 
 
 # -- the service side (runs as root, holds the adapter) -------------------------------
+
+
+DRIVE_BUDGET_S = 1.0    #: the most time one pass of the logger gives to live questions
+DRIVE_TIMEOUT_S = 2.0   #: the longest one question may wait for its answer during a drive
+DRIVE_WAIT_S = 120.0    #: an asker waits this long for a drive to answer before it is told why not
+BROADCAST_HEADER = "ATSH7DF"
+_ATSH = re.compile(r"^ATSH[0-9A-F]{3}$")
+
+
+def check_in_drive(cmd: str) -> str:
+    """``check``, and during a drive no adapter commands apart from choosing the module (ATSH)."""
+    c = check(cmd)
+    if c.startswith(("AT", "ST")) and not _ATSH.match(c):
+        raise Refused("during a drive only ATSH (which module) and read requests are sent; adapter "
+                      "settings wait for a parked live session")
+    return c
+
+
+class _Pending:
+    def __init__(self, cmds: list[str], timeout: float | None) -> None:
+        self.cmds, self.timeout = cmds[:500], timeout
+        self.results: list[dict] = []
+        self.header: str | None = None   #: the module this request chose, re-chosen if it spans passes
+        self.done = threading.Event()
+
+
+class Mailbox:
+    """Live questions while the logger records, answered between its passes.
+
+    A thread takes requests on the live socket and queues them; the logger calls
+    ``answer_some`` once per pass. Every request and answer goes in ``log_dir``."""
+
+    def __init__(self, log_dir: Path, path: str = SOCKET, wait_s: float = DRIVE_WAIT_S) -> None:
+        self.log_dir, self.path, self.wait_s = Path(log_dir), path, wait_s
+        self.queue: deque[_Pending] = deque()
+        self.lock = threading.Lock()
+        self.stop = threading.Event()
+        self.answered = 0
+        self._thread: threading.Thread | None = None
+
+    # -- the socket side --------------------------------------------------------------
+
+    def start(self) -> None:
+        Path(self.path).parent.mkdir(parents=True, exist_ok=True)
+        if os.path.exists(self.path):
+            os.unlink(self.path)
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(self.path)
+        os.chmod(self.path, 0o666)
+        srv.listen(4)
+        srv.settimeout(1.0)
+        self._thread = threading.Thread(target=self._serve, args=(srv,), daemon=True)
+        self._thread.start()
+
+    def close(self) -> None:
+        self.stop.set()
+        if self._thread is not None:
+            self._thread.join(3)
+
+    def _serve(self, srv: socket.socket) -> None:
+        try:
+            while not self.stop.is_set():
+                try:
+                    conn, _ = srv.accept()
+                except socket.timeout:
+                    continue
+                except OSError:
+                    return
+                threading.Thread(target=self._one, args=(conn,), daemon=True).start()
+        finally:
+            srv.close()
+            try:
+                os.unlink(self.path)
+            except OSError:
+                pass
+
+    def _one(self, conn: socket.socket) -> None:
+        with conn:
+            try:
+                conn.settimeout(30)
+                data = b""
+                while not data.endswith(b"\n"):
+                    chunk = conn.recv(65536)
+                    if not chunk:
+                        break
+                    data += chunk
+                request = json.loads(data.decode() or "{}")
+                if request.get("stop"):
+                    conn.sendall(b'{"note": "the logger answers these during drives; there is no session to stop"}\n')
+                    return
+                timeout = request.get("timeout")
+                p = _Pending([str(c) for c in request.get("cmds", [])],
+                             min(float(timeout), DRIVE_TIMEOUT_S) if timeout else DRIVE_TIMEOUT_S)
+                with self.lock:
+                    self.queue.append(p)
+                if not p.done.wait(self.wait_s):
+                    with self.lock:
+                        if p in self.queue:
+                            self.queue.remove(p)
+                    p.results.append({"cmd": "", "error": "not answered: no drive is being recorded right now (start "
+                                      "the engine, or use a parked live session)"})
+                for out in p.results:
+                    conn.sendall((json.dumps(out) + "\n").encode())
+            except (OSError, ValueError) as exc:
+                try:
+                    conn.sendall((json.dumps({"error": f"bad request: {exc}"}) + "\n").encode())
+                except OSError:
+                    pass
+
+    # -- the logger side --------------------------------------------------------------
+
+    def _log(self, entry: dict) -> None:
+        self.log_dir.mkdir(parents=True, exist_ok=True)
+        with open(self.log_dir / time.strftime("%Y-%m-%d.jsonl"), "a", encoding="utf-8") as fh:
+            fh.write(json.dumps({"t": round(time.time(), 2), "during_drive": True, **entry}) + "\n")
+
+    def answer_some(self, elm, budget_s: float = DRIVE_BUDGET_S) -> int:
+        """Answer queued questions for up to ``budget_s``, then put the adapter back the way the
+        logger left it. A request that doesn't fit carries on at the next pass. Returns how many."""
+        from .elm327 import ElmError
+        from .transport import TransportError
+
+        if not self.queue:
+            return 0
+        start, n, touched = time.monotonic(), 0, False
+        try:
+            while time.monotonic() - start < budget_s:
+                with self.lock:
+                    p = self.queue[0] if self.queue else None
+                if p is None:
+                    break
+                if p.header and len(p.results) < len(p.cmds):
+                    elm.command(p.header)
+                    touched = True
+                first = True  # each pass moves a request on by at least one question
+                while len(p.results) < len(p.cmds) and (first or time.monotonic() - start < budget_s):
+                    first = False
+                    cmd = p.cmds[len(p.results)]
+                    try:
+                        c = check_in_drive(cmd)
+                    except Refused as exc:
+                        out = {"cmd": cmd, "refused": str(exc)}
+                    else:
+                        t0 = time.monotonic()
+                        try:
+                            reply = elm.command(c, timeout=p.timeout)
+                            out = {"cmd": c, "reply": reply, "ms": round((time.monotonic() - t0) * 1000)}
+                        except TransportError:
+                            raise  # the adapter is gone: the drive ends as it would anyway
+                        except (ElmError, OSError) as exc:
+                            out = {"cmd": c, "error": str(exc)}
+                        if c.startswith("ATSH"):
+                            p.header, touched = c, True
+                    self._log(out)
+                    p.results.append(out)
+                    n += 1
+                if len(p.results) >= len(p.cmds):
+                    with self.lock:
+                        if self.queue and self.queue[0] is p:
+                            self.queue.popleft()
+                    p.done.set()
+        finally:
+            if touched:
+                elm.command(BROADCAST_HEADER)  # the logger's own requests go out as before
+        self.answered += n
+        return n
 
 
 class Console:
