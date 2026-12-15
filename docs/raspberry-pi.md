@@ -38,8 +38,9 @@ The original **Zero W** works too, with three differences:
 
 - **Power board.** The Pi runs from the board's small LiFePO4 battery while the
   car charger keeps it full. When you turn the key off, the board notices the
-  charger has gone dead. The logger finishes and saves the drive. It gives the
-  upload up to about 2½ minutes (less if everything is already sent, or if your PC
+  charger has gone dead. The logger finishes and saves the drive. It waits 3 minutes
+  to be sure the power is really off (a quick stop keeps the Pi running), then gives
+  the upload up to 5 minutes more (less if everything is already sent, or if your PC
   isn't answering). Then it shuts the Pi down properly, and the board cuts power. When you
   start the truck, the board powers the Pi up again. The battery also rides
   through the voltage dip while cranking. LiFePO4 handles a hot parked car far
@@ -109,9 +110,11 @@ engine (10 minutes, or the key turned off again) is not kept.
 
 ### Finishing the survey with a driveway idle
 
-The full survey is off: every drive is a normal log. To finish its mapping, park, then
-from the PC run `ssh <user>@<pi address> sudo systemctl start wrangler-survey-once`
-(Claude can do it in a session). Start the engine and let it idle in Park. The survey runs
+The full survey is off: every drive is a normal log. To finish its mapping, with the Pi on
+at home, press **Run the survey at the next idle** on the app's In-Jeep logger tab and wait
+for "Ready" (the Pi picks it up at its next check-in, within about a minute). Then start the
+engine and let it idle in Park. (By hand: `ssh <user>@<pi address> sudo systemctl start
+wrangler-survey-once`.) The survey runs
 while the truck sits still and stops by itself when the mapping is done or the truck moves;
 normal logging carries on after it.
 
@@ -164,7 +167,10 @@ you sign in, so after a Windows Update restart, turn on Settings > Accounts > Si
   the pairing code stored in `Documents\jeep-data\pi-pairing.json`, and every file
   is checked with SHA-256. A drive only counts as delivered once the PC confirms it.
 - Power board: `lifepo4wered-cli`. The logger sets `auto_boot` to 3 (start
-  when outside power appears) and `auto_shdn_time` to 5 minutes as a backstop.
+  when outside power appears) and `auto_shdn_time` to 15 minutes as a backstop. On board
+  versions with a clock (`lifepo4wered-cli get rtc_time`), the Pi copies internet time to
+  the board when it is home, and takes the board's time at start-up when it has no
+  internet, so drives get the right date.
   These go in the board's memory, not its flash, so taking the battery out for
   a few minutes resets them.
 - Installer: `wrangler_obd/pisetup.py` (SSH via `paramiko`, installed on first

@@ -127,6 +127,9 @@ class App:
         #: The hidden-data decoder (decoder.py) runs in the background: is it running, and did it fail?
         self.decoding = False
         self.decode_error: str | None = None
+        #: Set to stop an install on the Pi (the Stop button, or quitting the app).
+        self.pi_cancel: threading.Event | None = None
+        self._pc_build: dict | None = None
 
     # -- saved progress ----------------------------------------------------
 
@@ -392,6 +395,8 @@ class App:
         return ""
 
     def stop(self) -> None:
+        if self.pi_cancel is not None:
+            self.pi_cancel.set()  # an install on the Pi: stops at its next line of output, or within a second
         if self.busy() and self.elm:
             self.elm.stop()
 
@@ -407,6 +412,15 @@ class App:
 
     # -- in-Jeep logger (Raspberry Pi) -------------------------------------------
 
+    def pc_build(self) -> dict:
+        """This PC's build of the logger (worked out once: the code can't change while the app runs)."""
+        if self._pc_build is None:
+            try:
+                self._pc_build = pisetup.build_info()
+            except Exception:  # never let this break the page
+                self._pc_build = {}
+        return self._pc_build
+
     def pi_state(self) -> dict:
         return {
             "receiver_running": receiver.is_running(self.data_dir),
@@ -415,6 +429,7 @@ class App:
             "autostart_supported": platform.system() == "Windows",
             "status": receiver.status(self.data_dir),
             "requests": receiver.requests(self.data_dir),
+            "pc_build": self.pc_build(),
             "drives": receiver.received_drives(self.data_dir),
             "addresses": pisetup.local_addresses(),
             "mac": self._mac(),
@@ -469,6 +484,7 @@ class App:
             raise ValueError("Fill in the Pi's name, user name and password.")
         job = Job("pi-install", "Install the in-Jeep logger on the Pi", None, None)
         self.job = job
+        cancel = self.pi_cancel = threading.Event()
         settings, factor = self.settings(), self.speed_factor()
         receiver.pairing_token(self.data_dir)  # create the pairing code before the receiver starts
 
@@ -478,7 +494,7 @@ class App:
             try:
                 self.start_receiver()
                 pisetup.install(host, user, password, power, self.data_dir, settings, factor, echo=echo,
-                                wake_mac=wake_mac)
+                                wake_mac=wake_mac, cancel=cancel)
                 job.ok = True
             except pisetup.SetupError as exc:
                 echo(f"\nCould not finish: {exc}.")
@@ -638,6 +654,11 @@ class Handler(BaseHTTPRequestHandler):
                 rel = body.get("folder")
                 app.open_folder(app.data_dir / rel if rel else None)
             elif path == "/api/quit":
+                if app.pi_cancel is not None and app.busy():
+                    app.pi_cancel.set()  # an install on the Pi stops cleanly instead of blocking the quit
+                    deadline = time.time() + 5
+                    while app.job and app.job.finished is None and time.time() < deadline:
+                        time.sleep(0.2)
                 self._json({"ok": True})
                 threading.Thread(target=self.server.shutdown, daemon=True).start()
                 return

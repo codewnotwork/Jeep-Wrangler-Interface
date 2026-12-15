@@ -354,7 +354,7 @@
     <div class="row"><button class="primary" id="pi-install">Install on Pi</button><span class="muted">Run it again any time to update the Pi to this app's version.</span></div>
     <div class="error" id="pi-err"></div>
     <div id="pi-job" hidden>
-      <div class="times" style="margin-top:10px"><span id="pi-job-state"></span></div>
+      <div class="times" style="margin-top:10px"><span id="pi-job-state"></span> <button id="pi-stop" hidden>Stop the install</button></div>
       <pre class="log" id="pi-log"></pre>
     </div>
   </section>
@@ -529,7 +529,7 @@ $("zip").onclick = async () => {
 };
 $("open").onclick = () => api("/api/open", {});
 $("quit").onclick = async () => {
-  if (state && state.job && state.job.running) { alertBox("A step is still running. Stop it first."); return; }
+  if (state && state.job && state.job.running && state.job.step !== "pi-install") { alertBox("A step is still running. Stop it first."); return; }
   await api("/api/quit", {}).catch(() => {});
   document.body.innerHTML = "<p style='padding:40px;font-size:18px'>Wrangler Diagnostics has closed. You can close this tab.</p>";
 };
@@ -909,7 +909,12 @@ async function pollPi() {
     bits.push(`${s.drives_waiting ?? 0} drive${s.drives_waiting === 1 ? "" : "s"} waiting to be sent`);
     if (s.board_battery_mv) bits.push(`power board battery ${(s.board_battery_mv / 1000).toFixed(2)} V`);
     if (s.free_mb) bits.push(`${(s.free_mb / 1000).toFixed(1)} GB free on its card`);
-    if (s.logger_version) bits.push(`logger ${esc(s.logger_version)}`);
+    const b = s.logger_build || {}, pc = r.pc_build || {};
+    if (b.build) {
+      const same = pc.build && pc.build === b.build;
+      bits.push(`logger build ${esc(b.build)}${b.commit ? ` (commit ${esc(b.commit)})` : ""}` +
+        (pc.build ? (same ? " · same as this PC" : ` · <b>this PC has ${esc(pc.build)}${pc.commit ? ` (commit ${esc(pc.commit)})` : ""}: press Install on Pi to update it</b>`) : ""));
+    } else if (s.logger_version) bits.push(`logger ${esc(s.logger_version)} (an older install, from before builds were recorded)`);
     $("pi-status").innerHTML = bits.join(" · ");
     $("pi-status").className = "";
   }
@@ -947,6 +952,7 @@ function renderPiJob() {
   if (!mine) return;
   $("pi-job-state").textContent = job.running ? `Installing… ${fmt(job.elapsed)}` : (job.ok ? "Finished" : "Did not finish");
   $("pi-job-state").className = job.running ? "" : (job.ok ? "ok" : "bad");
+  $("pi-stop").hidden = !job.running;
   const log = $("pi-log"), atBottom = log.scrollTop + log.clientHeight >= log.scrollHeight - 20;
   log.textContent = job.log.join("\n");
   if (atBottom) log.scrollTop = log.scrollHeight;
@@ -959,6 +965,7 @@ $("pi-install").onclick = async () => {
   } catch (e) { $("pi-err").textContent = e.message; }
   poll();
 };
+$("pi-stop").onclick = () => api("/api/stop", {}).then(poll);
 $("pi-wake-use").onclick = (e) => { e.preventDefault(); $("pi-wake").value = $("pi-wake-mac").textContent; };
 $("rcv-start").onclick = () => api("/api/pi/receiver", {}).then(() => setTimeout(pollPi, 1500)).catch(e => { $("pi-err").textContent = e.message; });
 $("rcv-auto").onchange = () => api("/api/pi/autostart", { on: $("rcv-auto").checked }).then(() => setTimeout(pollPi, 1500)).catch(e => { $("pi-err").textContent = e.message; });

@@ -32,12 +32,10 @@ Press **Connect**, then use the **Dashboard** tab:
 - **Markers**: type what you just changed ("A/C on", "cleaned throttle body") and press
   Add marker. It shows as a line on every trend and the saved report compares the
   readings before and after it.
-- **Likely causes**: while recording, the app checks combinations of readings against
-  known fault patterns for the 3.8L (vacuum leak, fuel delivery, thermostat, charging,
-  lazy oxygen sensor, catalyst, rough idle and more) and ranks what fits, each with the
-  evidence and the next thing to check. It is a pointer, not a verdict. It needs about
-  20 seconds of warm idle, and a few minutes of steady cruising to tell a vacuum leak
-  from a fuel delivery problem.
+- **Trouble codes during this recording**: the check engine light, the stored code count
+  and the pending codes are read every 30 seconds; any change is saved at once with every
+  code and the freeze frame. The app collects and tidies data only: it does not judge what
+  the readings mean. That is left to whoever reads the report (an AI model or a mechanic).
 - **Notes** (optional): anything worth knowing about the recording, such as "stereo on" or "A/C on".
   You can edit it while recording; it is saved with the report when you press Stop and save.
 - **Tire size**: both boxes match by default (no correction). Change them only if the tires are
@@ -45,14 +43,14 @@ Press **Connect**, then use the **Dashboard** tab:
   corrected for the difference.
 - **Battery check**: press Start monitoring with the key on and the engine off, then start the
   engine. The app watches the voltage while it cranks and saves the resting voltage and the lowest
-  point (above 10 V is good, under 9.6 V means a weak battery or a poor connection).
+  point.
 - **Drive history** (bottom of the Dashboard): one point per saved recording, so the same commute
   can be compared over weeks: estimated mpg, warm-up time and the share of fuel burned warming
   up, long-term fuel correction at idle and at cruise, idle steadiness and the cranking voltage.
   The mpg is an estimate, fine for comparing drives with each other but not exact.
 - **Stop and save** writes a folder under `Documents\jeep-data` holding `report.md` and
   `report.json` (written for an AI model or a mechanic to read: codes, readiness and on-board
-  test results, statistics for every reading, likely causes, before/after each marker), `log.csv` (every sample) and
+  test results, statistics for every reading, code checks, before/after each marker), `log.csv` (every sample) and
   `markers.json`.
 
 **Updates** happen by themselves: each time you open the app with an internet connection, it
@@ -145,19 +143,16 @@ CSV logs are always in metric (SAE native units) so they're unambiguous.
 `report` writes a folder with three files:
 
 - `report.md`: a readable summary you can paste or upload into a chat with an LLM. It
-  opens with a short prompt, then findings, trouble codes, freeze frame, readiness
+  opens with a short prompt, then trouble codes, freeze frame, readiness
   monitors, Mode 06 test results and a snapshot of every reading.
 - `report.json`: the same data in a stable structure (`"schema": "wrangler-obd-report/1"`).
 - `log.csv`: the raw recording, only when `--duration` is given.
 
 With `--duration`, the summary also includes statistics split into warm idle and warm
-cruise (a lean fuel trim only at idle suggests a vacuum leak, lean everywhere suggests
-fuel delivery or the MAP sensor) and how actively the upstream O2 sensors switch.
+cruise and how actively the upstream O2 sensors switch.
 For the most useful report, start with a warm engine, let it idle for a minute, then
 drive at a steady speed for a few minutes. Report numbers are always metric.
 
-`live` and `report` flag hot coolant, low or high system voltage and fuel trims that are
-far from zero. Thresholds are in `alerts.py`.
 
 ### Fuel economy
 
@@ -271,8 +266,8 @@ print(elm.read_dtcs())
 - `app.py`, `app.html`: the point-and-click app (local web page)
 - `updater.py`: checks GitHub for a newer version at launch and installs it
 - `monitor.py`: background recorder behind the dashboard (all readings, markers, saved report)
-- `troubleshoot.py`: live fault-pattern rules that rank likely causes
-- `alerts.py`: thresholds for overheat, voltage and fuel trim warnings
+- `troubleshoot.py`: idle/cruise segment finders used by the report (its fault-pattern rules are no longer used)
+- `alerts.py`: temperature-dependent voltage limits used by the segment math (its warnings are no longer shown)
 - `report.py`: diagnostic report (JSON + Markdown) and log statistics
 - `simulator.py`: fake ELM327 + JK PCM that speaks the real text protocol
 - `logger.py`, `cli.py`: CSV logging and the `wrangler-obd` command

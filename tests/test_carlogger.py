@@ -427,3 +427,102 @@ def test_survey_button_reaches_the_pi_through_its_check_in(tmp_path, pc):
     lg.upload_round()
     assert not lg._survey_armed().exists() and receiver.requests(data) == {}
     assert receiver.status(data)["survey_mapping_done"]
+
+
+IPCONFIG_WIRED = IPCONFIG + """
+Ethernet adapter vEthernet (Default Switch):
+
+   Description . . . . . . . . . . . : Hyper-V Virtual Ethernet Adapter
+   Physical Address. . . . . . . . . : 00-15-5D-AA-BB-CC
+   IPv4 Address. . . . . . . . . . . : 172.20.0.1(Preferred)
+"""
+
+
+def test_wake_address_prefers_a_connected_wired_card():
+    assert pisetup.wired_mac(IPCONFIG_WIRED) == "1C-69-7A-00-11-22"
+    unplugged = IPCONFIG.replace("   IPv4 Address. . . . . . . . . . . : 10.0.0.210(Preferred)\n",
+                                 "   Media State . . . . . . . . . . . : Media disconnected\n")
+    assert pisetup.wired_mac(unplugged) == ""  # then the WiFi card holding the address is used
+
+
+def test_build_fingerprint_follows_the_code_and_reaches_the_pi(tmp_path):
+    files = pisetup.package_files()
+    info = json.loads(files[f"wrangler_obd/{pisetup.BUILD_FILE}"])
+    without = {k: v for k, v in files.items() if not k.endswith(pisetup.BUILD_FILE)}
+    assert info["build"] == pisetup.build_id(without) == pisetup.build_info()["build"] and len(info["build"]) == 12
+    changed = {**without, "wrangler_obd/carlogger.py": without["wrangler_obd/carlogger.py"] + b"\n"}
+    assert pisetup.build_id(changed) != info["build"]
+    pisetup.install("10.0.0.29", "bryan", "pw", "none", tmp_path, {}, 1.0, echo=lambda _: None, connect=FakeRemote)
+    assert f"{pisetup.REMOTE_TMP}/wrangler_obd/{pisetup.BUILD_FILE}" in FakeRemote.last.files
+
+
+class Board(carlogger.NoPowerBoard):
+    def __init__(self, rtc):
+        self.rtc, self.set_to = rtc, None
+
+    def rtc_time(self):
+        return self.rtc
+
+    def set_rtc_time(self, epoch):
+        self.set_to = epoch
+        return True
+
+
+def test_clock_comes_from_the_power_board_when_there_is_no_internet(tmp_path):
+    lg, _ = logger_for(tmp_path)
+    now = 1_781_000_000.0
+    set_calls = []
+    lg.power = Board(rtc=int(now) + 3600)  # the Pi's clock is an hour behind (carried on from its last shutdown)
+    assert lg.sync_clock(now, synced=False, set_system=lambda t: set_calls.append(t) or True)
+    assert set_calls == [int(now) + 3600]
+    lg.power = Board(rtc=int(now) + 10)  # close enough: left alone
+    assert lg.sync_clock(now, synced=False, set_system=set_calls.append) is None and len(set_calls) == 1
+    lg.power = Board(rtc=int(now) - 500)  # at home with internet time: the board is corrected
+    assert lg.sync_clock(now, synced=True) and lg.power.set_to == int(now)
+    lg.power = Board(rtc=None)  # a board version without a clock
+    assert lg.sync_clock(now, synced=False) is None
+
+
+class SilentChannel:
+    def __init__(self, chunks):
+        self.chunks, self.closed = list(chunks), False
+
+    def set_combine_stderr(self, _): pass
+    def exec_command(self, _): pass
+    def sendall(self, _): pass
+    def shutdown_write(self): pass
+    def settimeout(self, _): pass
+    def close(self): self.closed = True
+    def recv_exit_status(self): return 0
+
+    def recv(self, n):
+        if not self.chunks:
+            raise socket.timeout()
+        c = self.chunks.pop(0)
+        if c == "wait":
+            raise socket.timeout()
+        return c
+
+
+def _remote_with(chan):
+    r = pisetup.SshRemote.__new__(pisetup.SshRemote)
+    r.cancel = threading.Event()
+    r.client = type("C", (), {"get_transport": lambda self: type("T", (), {"open_session": lambda self: chan})()})()
+    return r
+
+
+def test_install_stops_with_a_message_when_the_pi_goes_silent(monkeypatch):
+    monkeypatch.setattr(pisetup, "SILENT_LIMIT_S", 0.05)
+    chan = SilentChannel([b"== Installing\n", "wait", "wait", "wait"])
+    lines = []
+    with pytest.raises(pisetup.SetupError, match="sent nothing"):
+        _remote_with(chan).run("bash install.sh", echo=lines.append)
+    assert lines == ["== Installing"] and chan.closed
+
+    done = SilentChannel([b"a\nb", b"c\n", b""])
+    assert _remote_with(done).run("x", echo=lines.append) == 0 and lines[-2:] == ["a", "bc"]
+
+    stopped = _remote_with(SilentChannel(["wait"] * 100))
+    stopped.cancel.set()
+    with pytest.raises(pisetup.SetupError, match="stopped from the app"):
+        stopped.run("x", echo=lines.append)

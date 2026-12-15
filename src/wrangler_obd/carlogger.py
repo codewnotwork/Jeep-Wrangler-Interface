@@ -122,7 +122,7 @@ DEFAULTS: dict = {
     #: (items.csv in the drive's folder), so the PC can work out what they are (decoder.py).
     #: Does nothing until the survey has found some items. See itemwatch.py.
     "item_watch": True,
-    "item_watch_per_pass": 3,
+    "item_watch_per_pass": 10,
     "item_watch_modules": [],    #: request addresses to read, e.g. ["7E0"]; empty means every module found
     "trans_hunt_ranges": [["trans", "21", "00", "FF"], ["trans", "22", "0400", "04FF"],
                           ["engine", "21", "00", "FF"]],
@@ -150,10 +150,20 @@ def _run(cmd: list[str], timeout: float = 5.0) -> str | None:
     return out.stdout if out.returncode == 0 else None
 
 
+MIN_PLAUSIBLE_TIME = 1_765_000_000  #: Dec 2025: a clock reading earlier than this was never set
+CLOCK_TRUST_GAP_S = 60              #: the board's clock must be this far ahead before it replaces the Pi's
+
+
 class NoPowerBoard:
     """Nothing to ask: the Pi just loses power with the key."""
 
     name = "none"
+
+    def rtc_time(self) -> int | None:
+        return None
+
+    def set_rtc_time(self, epoch: int) -> bool:
+        return False
 
     def setup(self, cfg: dict) -> None:
         pass
@@ -196,6 +206,14 @@ class LiFePO4wered:
     def details(self) -> dict:
         return {"board_battery_mv": self._get("vbat"), "board_input_mv": self._get("vin")}
 
+    def rtc_time(self) -> int | None:
+        """The board's own clock (unix time), on board versions that have one; None otherwise."""
+        value = self._get("rtc_time")
+        return value if value is not None and value >= MIN_PLAUSIBLE_TIME else None
+
+    def set_rtc_time(self, epoch: int) -> bool:
+        return _run([self.cli, "set", "rtc_time", str(int(epoch))]) is not None
+
 
 class GpioPowerSignal:
     """A board that pulls a GPIO pin low when outside power is lost (many supercapacitor boards)."""
@@ -217,6 +235,12 @@ class GpioPowerSignal:
 
     def details(self) -> dict:
         return {}
+
+    def rtc_time(self) -> int | None:
+        return None
+
+    def set_rtc_time(self, epoch: int) -> bool:
+        return False
 
 
 def power_board(spec: str):
@@ -378,6 +402,18 @@ def _start_epoch(path: Path) -> float | None:
         return datetime.fromisoformat(first[0]).timestamp() if first else None
     except (OSError, ValueError, IndexError, StopIteration):
         return None
+
+
+def installed_build() -> dict:
+    """The build the PC's installer put here (``build.json`` beside this file), or {}."""
+    try:
+        return json.loads((Path(__file__).with_name("build.json")).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def _set_system_time(epoch: int) -> bool:
+    return _run(["date", "-s", f"@{int(epoch)}"]) is not None
 
 
 def clock_synced() -> bool | None:
@@ -562,7 +598,36 @@ class CarLogger:
 
     # -- the main loop ------------------------------------------------------
 
+    def sync_clock(self, now: float | None = None, synced: bool | None = None,
+                   set_system: Callable[[int], bool] | None = None) -> str | None:
+        """Keep the Pi's clock right away from the internet, with the power board's clock where it has one.
+
+        At home the Pi gets the time from the internet: it is copied to the board. In the Jeep (no
+        internet) the Pi's own clock only carries on from its last shutdown, so a board clock well
+        ahead of it is copied to the Pi, and the drive gets the right date and time."""
+        now = time.time() if now is None else now
+        synced = clock_synced() if synced is None else synced
+        try:
+            board = self.power.rtc_time()
+        except Exception:
+            board = None
+        if board is None:
+            return None
+        if synced:
+            if abs(board - now) > 2 and self.power.set_rtc_time(int(now)):
+                return "board clock set from the internet time"
+            return None
+        if board - now >= CLOCK_TRUST_GAP_S:
+            if (set_system or _set_system_time)(board):
+                log.info("set the clock from the power board: %s", time.ctime(board))
+                return "Pi clock set from the power board"
+        return None
+
     def run(self) -> None:
+        try:
+            self.sync_clock()  # before anything is named by its start time
+        except Exception as exc:
+            log.warning("clock check failed: %r", exc)
         for path in self.store.recover(speed_factor=float(self.cfg.get("speed_factor") or 1.0)):
             log.info("finished %s from its log after a power cut", path.name)
         try:
@@ -972,7 +1037,8 @@ class CarLogger:
 
     def status(self) -> dict:
         return {
-            "pi": socket.gethostname(), "logger_version": __version__, "state": self.state,
+            "pi": socket.gethostname(), "logger_version": __version__, "logger_build": installed_build(),
+            "state": self.state,
             "ready_to_crank": bool(self.monitor and self.monitor.ready_to_crank),
             "survey_session_armed": self._survey_armed().exists(),
             "survey_mapping_done": not self._survey_mapping_left(),
@@ -989,6 +1055,10 @@ class CarLogger:
             base = self.uploader.find()
             if base:
                 result["found"] = True
+                try:
+                    self.sync_clock()  # home, on the internet: keep the board's clock right for the next drive
+                except Exception as exc:
+                    log.warning("clock check failed: %r", exc)
                 for path in pending:
                     try:
                         pc_folder = self.uploader.upload_drive(path, path.name, self.store.meta(path))

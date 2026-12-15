@@ -136,3 +136,26 @@ def test_http_api(tmp_path):
     finally:
         server.shutdown()
         app.disconnect()
+
+
+def test_stop_reaches_an_install_on_the_pi(tmp_path, monkeypatch):
+    from wrangler_obd import pisetup
+
+    seen = {}
+
+    def slow_install(*args, cancel=None, echo=print, **kw):
+        seen["cancel"] = cancel
+        echo("Running the setup on the Pi…")
+        if cancel.wait(10):
+            raise pisetup.SetupError("stopped from the app")
+
+    monkeypatch.setattr(pisetup, "install", slow_install)
+    a = App(tmp_path / "jeep-data")
+    monkeypatch.setattr(a, "start_receiver", lambda: None)
+    a.start_pi_install({"host": "10.0.0.29", "user": "bryan", "password": "pw"})
+    time.sleep(0.2)
+    assert a.busy() and a.job.step == "pi-install"
+    a.stop()
+    wait_for(a, timeout=5)
+    assert a.job.ok is False and any("stopped from the app" in ln for ln in a.job.as_dict()["log"])
+    assert a.pi_state()["pc_build"]["build"]

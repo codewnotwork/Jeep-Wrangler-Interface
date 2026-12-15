@@ -19,27 +19,55 @@ done
 
 step() { echo; echo "== $*"; }
 
+# apt gives up instead of hanging: waits at most 2 minutes for another apt to
+# finish, and retries a stalled download before stopping with an error.
+APT_OPTS=(-o DPkg::Lock::Timeout=120 -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30)
+UPDATED=0
+# Installs only the packages that are missing, so a repeat install doesn't touch
+# apt at all (the step where an earlier install stalled).
+need() {
+  local missing=()
+  for p in "$@"; do
+    dpkg-query -W -f='${Status}' "$p" 2>/dev/null | grep -q "install ok installed" || missing+=("$p")
+  done
+  if [ ${#missing[@]} -eq 0 ]; then
+    echo "Already installed: $*"
+    return 0
+  fi
+  if [ "$UPDATED" -eq 0 ]; then
+    timeout 600 apt-get "${APT_OPTS[@]}" update -q
+    UPDATED=1
+  fi
+  timeout 900 apt-get "${APT_OPTS[@]}" install -y -q "${missing[@]}"
+}
+
 if [ "$(id -u)" -ne 0 ]; then echo "Run this with sudo."; exit 1; fi
 
 export DEBIAN_FRONTEND=noninteractive
-apt-get update -q
 
 # The power board comes first. Until its daemon runs, the board assumes the Pi
 # never finished starting and cuts power a few minutes after power-on, which
 # can land in the middle of a slow install.
 if [ "$POWER" = "lifepo4wered" ]; then
   step "Installing the LiFePO4wered/Pi+ power board software"
-  apt-get install -y -q build-essential git libsystemd-dev
+  need build-essential git libsystemd-dev
+  BEFORE=""
   if [ -d /opt/LiFePO4wered-Pi/.git ]; then
-    git -C /opt/LiFePO4wered-Pi pull -q --ff-only || true
+    BEFORE="$(git -C /opt/LiFePO4wered-Pi rev-parse HEAD 2>/dev/null || true)"
+    timeout 120 git -C /opt/LiFePO4wered-Pi pull -q --ff-only || echo "Could not check for a newer power board version; keeping the one installed."
   else
-    git clone -q https://github.com/xorbit/LiFePO4wered-Pi.git /opt/LiFePO4wered-Pi
+    timeout 300 git clone -q https://github.com/xorbit/LiFePO4wered-Pi.git /opt/LiFePO4wered-Pi
   fi
-  make -C /opt/LiFePO4wered-Pi all
-  # Not "make user-install": its enable-bus step also turns on the serial port
-  # with raspi-config, which fails on current Raspberry Pi OS. The board only
-  # needs I2C, so install the files and turn on I2C and the daemon here.
-  make -C /opt/LiFePO4wered-Pi install
+  AFTER="$(git -C /opt/LiFePO4wered-Pi rev-parse HEAD 2>/dev/null || true)"
+  if [ -n "$BEFORE" ] && [ "$BEFORE" = "$AFTER" ] && command -v lifepo4wered-cli >/dev/null 2>&1; then
+    echo "The power board software is already up to date."
+  else
+    make -C /opt/LiFePO4wered-Pi all
+    # Not "make user-install": its enable-bus step also turns on the serial port
+    # with raspi-config, which fails on current Raspberry Pi OS. The board only
+    # needs I2C, so install the files and turn on I2C and the daemon here.
+    make -C /opt/LiFePO4wered-Pi install
+  fi
   if command -v raspi-config >/dev/null 2>&1; then
     raspi-config nonint do_i2c 0 || true
   fi
@@ -59,7 +87,7 @@ if [ "$POWER" = "lifepo4wered" ]; then
 fi
 
 step "Installing what the logger needs (Python serial support)"
-apt-get install -y -q python3 python3-serial
+need python3 python3-serial
 
 step "Copying the logger"
 systemctl stop wrangler-logger 2>/dev/null || true

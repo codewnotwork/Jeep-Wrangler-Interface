@@ -90,7 +90,7 @@ def test_items_come_from_the_survey_and_new_ones_join_later(tmp_path):
 
 def test_logger_reads_items_only_once_the_survey_has_found_some(tmp_path):
     cfg = {**carlogger.DEFAULTS, "data_dir": str(tmp_path)}
-    assert cfg["item_watch"] is True and cfg["item_watch_per_pass"] == 3
+    assert cfg["item_watch"] is True and cfg["item_watch_per_pass"] == 10
     assert itemwatch.ItemWatch.for_logger(cfg) is None  # no survey yet: drives are logged as before
     write_survey(tmp_path, {"7E0": ("7E8", ["22:B010"])})
     assert itemwatch.ItemWatch.for_logger(cfg).keys == ["7E0 22:B010"]
