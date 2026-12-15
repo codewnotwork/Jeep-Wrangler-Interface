@@ -8,7 +8,7 @@ import os
 import sys
 import time
 
-from . import alerts, economy, idle as idle_mod, pedal as pedal_mod, report as report_mod, scan as scan_mod
+from . import economy, idle as idle_mod, pedal as pedal_mod, report as report_mod, scan as scan_mod
 from . import dtc as dtc_mod
 from . import vehicles
 from .elm327 import Elm327, ElmError
@@ -85,8 +85,6 @@ def cmd_live(elm: Elm327, args: argparse.Namespace) -> None:
             for k in keys:
                 r = readings.get(k)
                 print(f"  {PIDS[k].name:<38} {_fmt(k, r.value, args.metric) if r else '     --'}")
-            for alert in alerts.check({k: r.value for k, r in readings.items()}):
-                print(f"  !! {alert.severity.upper()}: {alert.message}")
             if args.once:
                 return
             time.sleep(args.interval)
@@ -135,14 +133,9 @@ def cmd_tests(elm: Elm327, args: argparse.Namespace) -> None:
         print("No on-board test results reported (they reset when codes are cleared).")
         return
     for t in results:
-        verdict = "pass" if t.passed else "FAIL"
-        if t.open_ended:
-            limits = ""
-        else:
-            limits = f"  (limits {t.minimum:g} to {t.maximum:g})"
-            if t.margin is not None and t.margin < 0.1:
-                verdict = "pass, close to limit"
-        print(f"  {t.monitor:<34} {t.test:<46} {t.value:>10g} {t.unit:<8} {verdict}{limits}")
+        word = "pass" if t.passed else "FAIL"  # the PCM's own result
+        limits = "" if t.open_ended else f"  (limits {t.minimum:g} to {t.maximum:g})"
+        print(f"  {t.monitor:<34} {t.test:<46} {t.value:>10g} {t.unit:<8} {word}{limits}")
 
 
 def cmd_report(elm: Elm327, args: argparse.Namespace) -> None:
@@ -178,8 +171,6 @@ def cmd_report(elm: Elm327, args: argparse.Namespace) -> None:
     print(f"Saved report.md and report.json" + (" and log.csv" if log_name else "") + f" in {args.out}")
     if mpg and mpg["mpg"]:
         print(f"  Estimated {mpg['mpg']} mpg over {mpg['distance_miles']} miles.")
-    for f in data["findings"]:
-        print(f"  {f['severity']}: {f['message']}")
 
 
 def cmd_idle(elm: Elm327, args: argparse.Namespace) -> None:
@@ -202,8 +193,9 @@ def cmd_idle(elm: Elm327, args: argparse.Namespace) -> None:
         with open(os.path.join(args.out, name), "w", encoding="utf-8") as fh:
             fh.write(text)
     print(f"Saved idle-report.md, idle-report.json and idle-log.csv in {args.out}")
-    for note in analysis["verdict"]:
-        print(f"  - {note}")
+    dips = analysis.get("dips") or {}
+    if dips:
+        print(f"  {dips.get('count', 0)} rpm dip(s), about {dips.get('per_minute', 0)} per minute.")
 
 
 def _hex(text: str) -> int:
@@ -357,7 +349,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--duration", type=float, default=45, help="seconds to sample (default 45)")
     p.add_argument("--notes", help="conditions, e.g. 'stock' or 'throttle controller on Sport'")
     sub.add_parser("ports", help="list serial (COM) ports to find the adapter")
-    p = sub.add_parser("decode", help="work out what the hidden data items in the Pi's drives are (no adapter needed)")
+    p = sub.add_parser("decode", help="fit the hidden data items in the Pi's drives against the known readings (no adapter needed)")
     p.add_argument("--data-dir", help="folder with the drives (default: Documents/jeep-data)")
     p.add_argument("--max-drives", type=int, default=30, help="look at this many of the most recent drives (default 30)")
     p = sub.add_parser("bench", help="desk test bench: answer an OBD gauge as the Jeep's engine computer and log what it asks (never on the truck)")

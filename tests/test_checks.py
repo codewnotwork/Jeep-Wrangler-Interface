@@ -26,17 +26,12 @@ def test_fuel_trims_split_idle_from_cruise_and_read_the_leak_pattern():
     t = checks.fuel_trims(samples)
     assert t["idle"]["b1"] == {"ltft": 12.5, "total": 13.5} and t["idle"]["b2"]["total"] == 10.4
     assert t["cruise"]["b1"]["ltft"] == 2.0 and t["cruise"]["seconds"] >= 50
-    assert "leak pattern" in t["reading"] and "Bank 1" in t["reading"] and "Bank 2" in t["reading"]
+    assert "reading" not in t  # numbers only: what they mean is left to the reader
     md = "\n".join(checks.trims_markdown(t))
-    assert "| Warm idle |" in md and "+13.5" in md
+    assert "| Warm idle |" in md and "+13.5" in md and "Less than" not in md
 
-    everywhere = checks.fuel_trims([_idle(t, 12, 12) for t in range(60)] + [_cruise(60 + t, 11, 11) for t in range(60)])
-    assert "fuel delivery" in everywhere["reading"]
     no_cruise = checks.fuel_trims([_idle(t, 3, 3) for t in range(60)])
-    assert no_cruise["reading"].startswith("Not enough steady cruise")
-    normal = checks.fuel_trims([_idle(t, 3, 2) for t in range(60)] + [_cruise(60 + t, 1, 1) for t in range(60)])
-    assert normal["reading"].endswith("normal.")
-
+    assert "Less than 20 s of steady cruise" in "\n".join(checks.trims_markdown(no_cruise))
 
 def _coast(t0, rate_mph_s, start_mph=48.0, end_mph=22.0):
     """Foot-off coast at a steady rate, 1 sample a second."""
@@ -62,13 +57,14 @@ def test_coast_down_finds_coasts_leaves_out_braking_and_sees_a_late_build_up():
     c = checks.coast_down(samples)
     assert c["left_out_braking"] == 1 and len(c["stretches"]) == 4
     assert c["early_median_mph_s"] == 0.8 and c["late_median_mph_s"] == 1.2
-    assert "faster in the second half" in c["reading"]
+    assert c["missing"] is None and "reading" not in c
     first = c["stretches"][0]
     assert first["from_mph"] <= 46 and first["to_mph"] >= 24 and first["mph_per_s"] == 0.8
-    assert "| mph per second |" in "\n".join(checks.coast_markdown(c))
+    md = "\n".join(checks.coast_markdown(c))
+    assert "| mph per second |" in md and "first half of the drive 0.8 mph/s, second half 1.2 mph/s" in md
 
     steady = checks.coast_down(sum((_drive_bit(i * 100) + _coast(i * 100 + 30, 0.9) for i in range(4)), []))
-    assert "No build-up" in steady["reading"] and steady["median_mph_s"] == 0.9
+    assert steady["median_mph_s"] == 0.9
 
     # Foot back on the pedal partway down splits the coast; too short a piece is not used.
     broken = _coast(0, 1.0, 48, 40) + [(9, {"rpm": 1500, "speed": 40 * MPH, "pedal_d": 25})] + _coast(10, 1.0, 40, 36)
@@ -84,10 +80,10 @@ def test_trans_temp_b010_scale_and_cold_soak_check():
             (600, {"x_trans_temp_b010": c(120)})]
     r = checks.trans_temp(cold)
     assert r["provisional"] and r["first_f"] == 41 and r["max_f"] == 120
-    assert r["cold_soak"]["checked"] and r["cold_soak"]["scale_fits"]
-    assert "fits: the scale looks right" in "\n".join(checks.trans_markdown(r))
+    assert r["cold_soak"]["checked"] and r["cold_soak"]["trans_minus_air_f"] == 3 and "scale_fits" not in r["cold_soak"]
+    assert "trans minus air +3 °F" in "\n".join(checks.trans_markdown(r))
     off = checks.trans_temp([(0, {"coolant_temp": c(40), "intake_temp": c(38)}), (2, {"x_trans_temp_b010": c(90)})])
-    assert off["cold_soak"]["checked"] and not off["cold_soak"]["scale_fits"]
+    assert off["cold_soak"]["checked"] and off["cold_soak"]["trans_minus_air_f"] == 52
     warm = checks.trans_temp([(0, {"coolant_temp": c(190), "intake_temp": c(80)}), (2, {"x_trans_temp_b010": c(150)})])
     assert not warm["cold_soak"]["checked"] and "not a cold-soak" in warm["cold_soak"]["why"]
     assert checks.trans_temp([(0, {"rpm": 700})]) is None
@@ -158,9 +154,9 @@ def test_logger_starts_at_key_on_catches_the_crank_and_carries_on_as_one_drive(t
     assert any(s.startswith("ready to crank") and ready for s, ready in states)
     assert any(s == "recording a drive" for s, _ in states)
     trans = doc["trans_temp_b010"]
-    assert trans["first_at_s"] < 2 and trans["cold_soak"]["checked"] and trans["cold_soak"]["scale_fits"]
+    assert trans["first_at_s"] < 2 and trans["cold_soak"]["checked"] and "trans_minus_air_f" in trans["cold_soak"]
     md = (folder / "report.md").read_text(encoding="utf-8")
-    assert "while cranking" in md and "Fuel correction: idle versus cruise" in md and "Cold-soak check" in md
+    assert "while cranking" in md and "Fuel correction: idle versus cruise" in md and "Cold-soak start" in md
 
 
 def test_key_on_without_a_start_is_not_kept(tmp_path):

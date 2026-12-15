@@ -45,10 +45,13 @@ runs every step below from buttons and saves each run in its own folder under
 you are running things for them yourself.
 
 The app's Dashboard tab records everything the truck answers and saves a folder named
-`monitor-<date>` with `report.md`, `report.json`, `log.csv` and `markers.json`. In
-`report.json`, `likely_causes` is the output of the offline rules in `troubleshoot.py`
-(each with `score`, `evidence`, `next_check`); treat it as a starting hypothesis and check
-it against `log.csv` yourself. `markers` are the owner's notes of what they changed and
+`monitor-<date>` with `report.md`, `report.json`, `log.csv` and `markers.json`.
+**The app and the Pi collect, parse and tidy; they do not judge.** There are no likely
+causes, findings, verdicts or "readings" in the reports (owner's choice, 12/2026): all
+evaluation is yours. The only pass/fail is the PCM's own (Mode 06, readiness, codes).
+`code_checks` lists the check engine light, stored code count and pending codes read every
+30 s while recording (`codes.csv`); on any change, every code and the freeze frame were
+saved at that moment (`code-events.json`). `markers` are the owner's notes of what they changed and
 when, and `segments_between_markers` holds the averages before and after each one.
 Codes, readiness and Mode 06 are read before recording starts and again at the end;
 `vehicle_data_read_at` says which copy is in the report. `not_reported` lists readings the
@@ -60,20 +63,22 @@ temperatures are the PCM's estimate (both banks identical), not sensor readings.
 `drive` holds the per-drive numbers the Drive history chart compares (mpg estimate, warm-up
 minutes and fuel share, idle and cruise long-term fuel correction, idle rpm spread), and
 `cranking` the battery check (null unless the recording began with the engine off). Mode 06
-results carry `checks` (what the test is for) and `verdict` (pass and how close to the limit).
-A `small_vacuum_leak` cause means idle LTFT is a few points above cruise: mild, and can be normal.
-`fuel_trims` puts long-term and total trim per bank at warm idle next to steady cruise (25 mph+),
-with a `reading` (lean at idle only: leak; lean at both: fuel delivery or MAP). `coast_down`
-lists foot-off coasts from about 45 to 25 mph with the slow-down rate (mph/s), early versus
-late in the drive (a dragging brake gets worse as it heats). No brake pedal, wind or grade in
-the data, so treat it as a trend across drives on the same road. `drive` carries the per-bank
+results carry `checks` (what the test is for), `result` (the PCM's pass/FAIL with the value
+and limits) and `limit_used_pct` (how far toward the limit, 0 to 100).
+`fuel_trims` puts long-term and total trim per bank at warm idle next to steady cruise (25 mph+).
+`coast_down` lists foot-off coasts from about 45 to 25 mph with the slow-down rate (mph/s),
+early versus late in the drive (`missing` says why there are none). No brake pedal, wind or
+grade in the data, so compare drives on the same road. `trans_temp_b010.cold_soak` gives the
+first trans reading next to intake air and coolant on a cold-soak start (the scale check). `drive` carries the per-bank
 trims, `coast_mph_s` and `trans_max_f` for the Drive history charts.
 
 **In-Jeep logger drives** start at key on (engine off), so `cranking` is filled on the Pi too.
 The Pi's green light: solid = reading codes (wait), fast blink = ready to crank, heartbeat =
-recording. The full survey is off; a one-time parked session finishes the mapping
-(`sudo systemctl start wrangler-survey-once` on the Pi, then start the engine and idle; it
-stops when mapping is done or the truck moves).
+recording. The full survey is off; a one-time parked session finishes the mapping: the
+owner presses **Run the survey at the next idle** on the app's In-Jeep logger tab (the Pi
+picks it up at its next check-in and the tab says "Ready"), then idles the truck parked; it
+stops when mapping is done or the truck moves. `sudo systemctl start wrangler-survey-once`
+on the Pi does the same by hand.
 
 ## Commands and what to read
 
@@ -193,17 +198,18 @@ from new to unsure, then moving (it changed; re-read often), still (3+ reads on 
 never changed; re-read now and then) or dropped (3 failures in a row while its module
 answered other items, or a "busy, answer coming" reply). That state is kept in
 `/var/lib/wrangler/itemwatch/state.json`; delete it to start over. Settings in
-`/etc/wrangler-logger.json`: `item_watch` (on), `item_watch_per_pass` (3) and
+`/etc/wrangler-logger.json`: `item_watch` (on), `item_watch_per_pass` (10) and
 `item_watch_modules` (empty: all). It only reads items the survey has already mapped.
 
 On the PC, `wrangler-obd decode` (or the **Hidden engine data** card on the app's
-In-Jeep logger tab, which runs it when new drives arrive) pairs every answer with its
+In-Jeep logger tab; it runs only when its button is pressed) pairs every answer with its
 pass's readings over the 30 most recent drives and writes `decoder/decoder-report.md` and
 `.json` in `Documents/jeep-data`. Each item gets one class: `match` (straight-line fit,
 r ≥ 0.97, shown as the tidiest formula, e.g. `AB / 64 = °F`), `state` (2 to 8 values that
 split a reading, such as a gear against `rpm_per_mph`), `counter`, `learned` (steady in a
 drive, different between drives), `flags` (one bit that goes with a reading), `possible`
-(r 0.85 to 0.97), `unexplained`, `text` or `still`. These are leads. One warm-up drive makes
+(r 0.85 to 0.97), `unexplained`, `text` or `still`. The report gives fit numbers only, no
+labels: naming an item is your call. One warm-up drive makes
 every temperature, the run time and the fuel level move together, so a match needs several
 drives and a check against something independent (a cold-soak reading, a GPS speed, a
 known gear) before it becomes a named reading in `extras.py`.

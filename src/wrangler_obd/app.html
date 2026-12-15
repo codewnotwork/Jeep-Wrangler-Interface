@@ -126,14 +126,8 @@
   .causes h2 { margin-bottom: 8px; }
   .cause { border-top: 1px solid var(--line); padding: 12px 0; color: var(--ink); }
   .cause:first-child { border-top: 0; padding-top: 0; }
-  .cause h3 { font-size: 15px; margin: 0 0 6px; display: flex; gap: 8px; align-items: baseline; justify-content: space-between; }
-  .cause .lvl { font-size: 12px; font-weight: 600; padding: 2px 8px; border-radius: 999px; white-space: nowrap; }
-  .lvl.high { background: var(--bad-soft); color: var(--bad); }
-  .lvl.med { background: var(--warn-soft); color: var(--warn); }
-  .lvl.low { background: var(--chip); color: var(--muted); }
+  .cause h3 { font-size: 15px; margin: 0 0 6px; }
   .cause ul { margin: 0 0 6px; padding-left: 18px; font-size: 14px; color: var(--muted); }
-  .cause .next { font-size: 14px; }
-  .cause .next b { color: var(--accent); }
   .empty { grid-column: 1 / -1; padding: 30px; text-align: center; color: var(--muted); border: 1px dashed var(--line); border-radius: 12px; }
   .muted { color: var(--muted); }
   .ok { color: var(--accent); } .bad { color: var(--bad); }
@@ -244,8 +238,9 @@
   <div class="dashgrid">
     <div class="tiles" id="tiles"></div>
     <aside class="card causes" id="causes">
-      <h2>Likely causes</h2>
-      <div id="causes-body" class="muted">Start monitoring. Patterns across the readings will be checked every few seconds.</div>
+      <h2>Trouble codes during this recording</h2>
+      <div id="causes-body" class="muted">Start monitoring. The check engine light, the stored code count and the
+        pending codes are read every 30 seconds; any change is saved with the codes and the freeze frame.</div>
     </aside>
   </div>
 
@@ -333,6 +328,12 @@
   <section class="card">
     <h2>The Pi in the Jeep</h2>
     <div id="pi-status" class="muted">The Pi hasn't checked in yet. It does whenever it's on and your home WiFi is in range.</div>
+    <h3 style="margin-top:14px">Data survey</h3>
+    <p class="muted" id="sv-text">Runs the rest of the survey of the truck's data addresses in one parked idle. Press the
+      button while the Pi is on at home, wait for "Ready", then start the Jeep in the driveway and let it idle. The
+      survey stops by itself when the mapping is done or the truck moves; that idle is not recorded as a normal drive.</p>
+    <div class="row"><button id="sv-arm">Run the survey at the next idle</button><button id="sv-cancel" hidden>Cancel</button>
+      <span id="sv-state" class="muted"></span></div>
   </section>
 
   <section class="card">
@@ -353,7 +354,7 @@
     <div class="row"><button class="primary" id="pi-install">Install on Pi</button><span class="muted">Run it again any time to update the Pi to this app's version.</span></div>
     <div class="error" id="pi-err"></div>
     <div id="pi-job" hidden>
-      <div class="times" style="margin-top:10px"><span id="pi-job-state"></span></div>
+      <div class="times" style="margin-top:10px"><span id="pi-job-state"></span> <button id="pi-stop" hidden>Stop the install</button></div>
       <pre class="log" id="pi-log"></pre>
     </div>
   </section>
@@ -366,12 +367,13 @@
   <section class="card" id="decoder">
     <h2>Hidden engine data</h2>
     <p>On every drive the Pi also reads a few of the engine computer's 1,800 unlabeled items, next to the normal
-      readings. Here the app checks each item against the readings it knows and says what it seems to be. A match
-      is a lead to check, not a fact.</p>
+      readings. The decoder is a separate step that runs only when you press the button: it fits each item against
+      the known readings and lists the numbers (which reading, the formula, how close the fit is, how many samples).
+      It does not label anything.</p>
     <div id="dec-summary" class="muted">No drives with hidden items yet. They start with the first drive after the
       next Install on Pi.</div>
     <div id="dec-tables" class="tablewrap"></div>
-    <div class="row" style="margin-top:10px"><button id="dec-run">Check again</button>
+    <div class="row" style="margin-top:10px"><button id="dec-run">Run the decoder</button>
       <button class="link" id="dec-view" hidden>Full report</button><span id="dec-msg" class="muted"></span></div>
   </section>
 </div>
@@ -527,7 +529,7 @@ $("zip").onclick = async () => {
 };
 $("open").onclick = () => api("/api/open", {});
 $("quit").onclick = async () => {
-  if (state && state.job && state.job.running) { alertBox("A step is still running. Stop it first."); return; }
+  if (state && state.job && state.job.running && state.job.step !== "pi-install") { alertBox("A step is still running. Stop it first."); return; }
   await api("/api/quit", {}).catch(() => {});
   document.body.innerHTML = "<p style='padding:40px;font-size:18px'>Wrangler Diagnostics has closed. You can close this tab.</p>";
 };
@@ -536,25 +538,25 @@ function alertBox(msg) { $("job-idle").hidden = false; $("job-idle").textContent
 // ---- Drive history ------------------------------------------------------
 const HIST = [
   { name: "Estimated mpg", unit: "mpg", lines: [["mpg_est", "Estimated mpg"]], d: 1,
-    help: "Higher is better. Compare similar routes." },
+    help: "Estimated from fuel rate and speed over the drive." },
   { name: "Warm-up time", unit: "min", lines: [["warmup_min", "Minutes to 176 °F"]], d: 1,
     help: "Only drives that started cold." },
   { name: "Fuel used warming up", unit: "%", lines: [["warmup_fuel_pct", "Share of the drive's fuel"]], d: 0,
     help: "Share of each drive's fuel burned before the engine was warm." },
   { name: "Long-term fuel correction", unit: "%", lines: [["idle_ltft", "Idle"], ["cruise_ltft", "Cruise"]], d: 1,
-    help: "Idle well above cruise points to a small vacuum leak." },
+    help: "Average long-term correction, both banks, at warm idle and at steady cruise. Positive = PCM adding fuel." },
   { name: "Total fuel correction, bank 1", unit: "%", lines: [["idle_total_b1", "Idle"], ["cruise_total_b1", "Cruise"]], d: 1,
-    help: "Short plus long term. Lean at idle only: a leak. Lean at both: fuel delivery or MAP sensor." },
+    help: "Short plus long term correction, bank 1 (cylinders 1, 3, 5). Positive = PCM adding fuel." },
   { name: "Total fuel correction, bank 2", unit: "%", lines: [["idle_total_b2", "Idle"], ["cruise_total_b2", "Cruise"]], d: 1,
-    help: "Compare with bank 1: a gap between banks points at one side." },
+    help: "Short plus long term correction, bank 2 (cylinders 2, 4, 6). Positive = PCM adding fuel." },
   { name: "Coast-down, 45 to 25 mph", unit: "mph/s", lines: [["coast_mph_s", "Median slow-down"]], d: 2,
-    help: "Foot off the pedal. Rising over drives, or faster late in a drive, can mean a dragging brake. Wind and hills count too." },
+    help: "Median slow-down with the foot off the pedal. Braking (over 2.5 mph/s) left out; no wind or grade data." },
   { name: "Transmission temperature", unit: "°F", lines: [["trans_max_f", "Highest this drive"]], d: 0,
     help: "22 B010, scale provisional (raw ÷ 64 = °F)." },
   { name: "Idle steadiness", unit: "rpm", lines: [["idle_rpm_stdev", "rpm variation at idle"]], d: 1,
-    help: "Lower is smoother." },
+    help: "Standard deviation of rpm at warm idle." },
   { name: "Battery while cranking", unit: "V", lines: [["cranking_min_v", "Lowest volts while starting"]], d: 1,
-    help: "Above 10 V is good; under 9.6 V is weak. Start recording before starting the engine." },
+    help: "Lowest battery voltage while the starter turned. Only drives recorded from key on." },
 ];
 const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
 function driveLabel(r) {
@@ -768,17 +770,20 @@ function hoverTile(el, e) {
   tip.textContent = `${fmtVal(best[1], c.unit)} ${c.unit} · ${fmtAgo(el._span[1] - best[0])}`;
 }
 
-function renderCauses(a) {
+function renderCodes(events) {
+  if (!Array.isArray(events) || !mon.running && !events.length) return;
   const body = $("causes-body");
-  if (!a || !a.coverage || a.coverage.samples === undefined) return;
   let html = "";
-  for (const c of a.causes) {
-    const lvl = c.score >= 75 ? ["high", "Likely"] : c.score >= 55 ? ["med", "Possible"] : ["low", "Worth a look"];
-    html += `<div class="cause"><h3><span>${c.title}</span><span class="lvl ${lvl[0]}">${lvl[1]}</span></h3>
-      <ul>${c.evidence.map(e => `<li>${e}</li>`).join("")}</ul><div class="next"><b>Next check:</b> ${c.next_check}</div></div>`;
+  for (const e of events) {
+    const b = e.before || {};
+    const codes = e.codes ? Object.entries(e.codes).map(([k, v]) => `${k} ${v.length ? v.join(", ") : "none"}`).join("; ") : "";
+    html += `<div class="cause"><h3>${fmt(e.t)} into the recording</h3><ul>
+      <li>Check engine light ${e.mil_on ? "ON" : "off"} (was ${b.mil_on ? "ON" : "off"})</li>
+      <li>Stored code count ${e.dtc_count} (was ${b.dtc_count})</li>
+      ${codes ? `<li>Now: ${esc(codes)}</li>` : ""}
+      ${e.freeze_frame ? `<li>Freeze frame saved for ${esc(e.freeze_frame.code)}</li>` : ""}</ul></div>`;
   }
-  if (!a.causes.length) html = `<div class="cause"><span class="ok">No fault patterns so far.</span></div>`;
-  html += `<div class="cause muted" style="font-size:13px">Checked ${a.coverage.warm_idle_s} s of warm idle and ${a.coverage.cruise_s} s of steady cruise.${a.notes.map(n => "<br>" + n).join("")}<br>These are leads to confirm, not a diagnosis.</div>`;
+  if (!events.length) html = `<div class="cause muted">No change in the check engine light, code count or pending codes so far.</div>`;
   body.className = ""; body.innerHTML = html;
 }
 
@@ -796,7 +801,7 @@ async function pollMonitor() {
     if (!tiles || !tiles.length) tiles = DEFAULT_TILES.filter(k => catalogEntry(k));
     buildTiles(); renderPicker();
   }
-  drawTiles(); renderCauses(r.analysis); renderMonitorControls(r);
+  drawTiles(); renderCodes(r.code_events); renderMonitorControls(r);
 }
 
 function renderMonitorControls(r) {
@@ -904,21 +909,41 @@ async function pollPi() {
     bits.push(`${s.drives_waiting ?? 0} drive${s.drives_waiting === 1 ? "" : "s"} waiting to be sent`);
     if (s.board_battery_mv) bits.push(`power board battery ${(s.board_battery_mv / 1000).toFixed(2)} V`);
     if (s.free_mb) bits.push(`${(s.free_mb / 1000).toFixed(1)} GB free on its card`);
-    if (s.logger_version) bits.push(`logger ${esc(s.logger_version)}`);
+    const b = s.logger_build || {}, pc = r.pc_build || {};
+    if (b.build) {
+      const same = pc.build && pc.build === b.build;
+      bits.push(`logger build ${esc(b.build)}${b.commit ? ` (commit ${esc(b.commit)})` : ""}` +
+        (pc.build ? (same ? " · same as this PC" : ` · <b>this PC has ${esc(pc.build)}${pc.commit ? ` (commit ${esc(pc.commit)})` : ""}: press Install on Pi to update it</b>`) : ""));
+    } else if (s.logger_version) bits.push(`logger ${esc(s.logger_version)} (an older install, from before builds were recorded)`);
     $("pi-status").innerHTML = bits.join(" · ");
     $("pi-status").className = "";
   }
+  renderSurvey(s, r.requests || {});
   if (r.drives.length) {
     const rows = r.drives.map(d => `<tr><td>${esc(d.folder.replace(/ jeep drive.*$/, ""))}</td>
       <td>${d.duration_s ? fmt(d.duration_s) : ""}</td><td>${d.mpg ? `about ${d.mpg} mpg` : ""}</td>
-      <td>${d.findings} finding${d.findings === 1 ? "" : "s"}${d.recovered ? " · <span class='muted'>saved after a power cut</span>" : ""}</td>
+      <td>${d.check_engine_light_on ? "light ON" : d.check_engine_light_on === false ? "light off" : ""}${d.code_changes ? ` · ${d.code_changes} code change${d.code_changes === 1 ? "" : "s"}` : ""}${d.recovered ? " · <span class='muted'>saved after a power cut</span>" : ""}</td>
       <td>${d.has_report ? `<button class="link" data-view="${esc(d.folder)}">View report</button> · ` : ""}<button class="link" data-open="${esc(d.folder)}">Open folder</button></td></tr>`);
-    $("pi-drives").innerHTML = `<table><tr><th>Started</th><th>Length</th><th>Fuel</th><th>Report</th><th></th></tr>${rows.join("")}</table>`;
+    $("pi-drives").innerHTML = `<table><tr><th>Started</th><th>Length</th><th>Fuel</th><th>Check engine</th><th></th></tr>${rows.join("")}</table>`;
     $("pi-drives").className = "";
     $("pi-drives").querySelectorAll("[data-view]").forEach(b => b.onclick = () => window.open(`/view?f=${encodeURIComponent(b.dataset.view + "/report.md")}`, "_blank"));
     $("pi-drives").querySelectorAll("[data-open]").forEach(b => b.onclick = () => api("/api/open", { folder: b.dataset.open }));
   }
 }
+function renderSurvey(s, req) {
+  const armed = !!s.survey_session_armed, done = !!s.survey_mapping_done, want = req.survey;
+  let text = "", showArm = !armed && !done && want !== "arm", showCancel = armed || want === "arm";
+  if (done && !armed) text = "The mapping is done: there is nothing left to survey.";
+  else if (want === "arm") text = "Waiting for the Pi to check in (about every 30 seconds while it's on at home)…";
+  else if (want === "disarm") text = "Cancelling: waiting for the Pi to check in…";
+  else if (armed) text = "Ready. Start the Jeep where it can idle, and leave it parked.";
+  if (want === "disarm") { showArm = false; showCancel = false; }
+  $("sv-arm").hidden = !showArm; $("sv-cancel").hidden = !showCancel;
+  $("sv-state").textContent = text;
+  $("sv-state").className = armed && !want ? "ok" : "muted";
+}
+$("sv-arm").onclick = () => api("/api/pi/survey", { arm: true }).then(pollPi).catch(e => { $("pi-err").textContent = e.message; });
+$("sv-cancel").onclick = () => api("/api/pi/survey", { arm: false }).then(pollPi).catch(e => { $("pi-err").textContent = e.message; });
 function renderPiJob() {
   const job = state && state.job;
   const mine = job && job.step === "pi-install";
@@ -927,6 +952,7 @@ function renderPiJob() {
   if (!mine) return;
   $("pi-job-state").textContent = job.running ? `Installing… ${fmt(job.elapsed)}` : (job.ok ? "Finished" : "Did not finish");
   $("pi-job-state").className = job.running ? "" : (job.ok ? "ok" : "bad");
+  $("pi-stop").hidden = !job.running;
   const log = $("pi-log"), atBottom = log.scrollTop + log.clientHeight >= log.scrollHeight - 20;
   log.textContent = job.log.join("\n");
   if (atBottom) log.scrollTop = log.scrollHeight;
@@ -939,6 +965,7 @@ $("pi-install").onclick = async () => {
   } catch (e) { $("pi-err").textContent = e.message; }
   poll();
 };
+$("pi-stop").onclick = () => api("/api/stop", {}).then(poll);
 $("pi-wake-use").onclick = (e) => { e.preventDefault(); $("pi-wake").value = $("pi-wake-mac").textContent; };
 $("rcv-start").onclick = () => api("/api/pi/receiver", {}).then(() => setTimeout(pollPi, 1500)).catch(e => { $("pi-err").textContent = e.message; });
 $("rcv-auto").onchange = () => api("/api/pi/autostart", { on: $("rcv-auto").checked }).then(() => setTimeout(pollPi, 1500)).catch(e => { $("pi-err").textContent = e.message; });
@@ -947,7 +974,7 @@ try {
 } catch (e) {}
 setInterval(pollPi, 5000);
 // ---- Hidden engine data (decoder) -------------------------------------------
-let decAsked = false, decPolls = 0;
+let decPolls = 0;
 function decTable(head, rows) {
   return `<table><tr>${head.map(h => `<th>${h}</th>`).join("")}</tr>${rows.map(r => `<tr>${r.map(c => `<td>${c}</td>`).join("")}</tr>`).join("")}</table>`;
 }
@@ -958,10 +985,7 @@ async function loadDecoder() {
   $("dec-run").disabled = r.running;
   $("dec-msg").textContent = r.running ? "Working through the drives…" : (r.error || "");
   $("dec-msg").className = r.error ? "bad" : "muted";
-  if (r.stale && !r.running && !r.error && !decAsked) {
-    decAsked = true;  // new drives since the last report: work them in once, by itself
-    api("/api/decoder/run", {}).then(() => setTimeout(loadDecoder, 1000)).catch(() => {});
-  }
+  if (r.stale && !r.running && !r.error && r.report) $("dec-msg").textContent = "Newer drives since the last run.";
   const d = r.report;
   $("dec-view").hidden = !d;
   if (!d) {
@@ -972,19 +996,20 @@ async function loadDecoder() {
   const pick = (k, one, many) => k === 1 ? one : many;
   $("dec-summary").className = "";
   $("dec-summary").innerHTML = `From <b>${n}</b> drive${pick(n, "", "s")}: <b>${d.items_seen.toLocaleString()}</b> item${pick(d.items_seen, "", "s")} read so far${d.survey_items ? ` of the ${d.survey_items.toLocaleString()} the survey found` : ""}.
-    <b>${c.match}</b> ${pick(c.match, "matches a reading", "match a reading")}, <b>${c.state}</b> ${pick(c.state, "looks like a state", "look like states")} (gear, on/off),
-    ${c.counter} ${pick(c.counter, "counts up", "count up")}, ${c.learned} ${pick(c.learned, "looks learned", "look learned")} (steady in a drive, different between drives),
-    ${c.flags} ${pick(c.flags, "has flag bits", "have flag bits")}, ${c.possible} ${pick(c.possible, "is a possible match", "are possible matches")},
-    ${c.unexplained} ${pick(c.unexplained, "changes but fits nothing yet", "change but fit nothing yet")}, and ${never} ${pick(never, "has never changed", "never changed")}.`;
+    Straight-line fit r 0.97 or more: <b>${c.match}</b> · few values that split a reading: <b>${c.state}</b> ·
+    only counts up: ${c.counter} · steady in a drive, different between drives: ${c.learned} ·
+    single bits that split a reading: ${c.flags} · fit r 0.85 to 0.97: ${c.possible} ·
+    changes, no fit: ${c.unexplained} · never changed: ${never}.`;
   const t = d.top;
   let html = "";
-  if (t.match.length) html += "<h3>Matches</h3>" + decTable(["Item", "Follows", "How to read it", "Strength", "Samples"],
-    t.match.map(x => [`<code>${esc(x.item)}</code>`, esc(x.best.name), esc(`${x.best.unit} = ${x.best.formula}`), Math.abs(x.best.r).toFixed(3), decSamples(x)]));
-  if (t.state.length) html += "<h3>States</h3>" + decTable(["Item", "Splits", "Values (average reading)", "Strength", "Samples"],
+  const r3 = x => (x.best.r >= 0 ? "+" : "") + x.best.r.toFixed(3);
+  if (t.match.length) html += "<h3>Straight-line fit, r 0.97 or more</h3>" + decTable(["Item", "Reading", "Formula", "r", "Samples"],
+    t.match.map(x => [`<code>${esc(x.item)}</code>`, esc(x.best.name), esc(`${x.best.unit} = ${x.best.formula}`), r3(x), decSamples(x)]));
+  if (t.state.length) html += "<h3>Few values that split a reading</h3>" + decTable(["Item", "Reading", "Values (average reading)", "Share explained", "Samples"],
     t.state.map(x => [`<code>${esc(x.item)}</code> ${esc(x.state.part)}`, esc(x.state.name),
       esc(x.state.groups.map(g => `${g.value}: ${g.mean} ${g.unit}`).join(" · ")), x.state.strength.toFixed(2), decSamples(x)]));
-  if (t.possible.length) html += "<h3>Possible matches</h3>" + decTable(["Item", "Closest", "How it would read", "Strength", "Samples"],
-    t.possible.map(x => [`<code>${esc(x.item)}</code>`, esc(x.best.name), esc(`${x.best.unit} = ${x.best.formula}`), Math.abs(x.best.r).toFixed(3), decSamples(x)]));
+  if (t.possible.length) html += "<h3>Straight-line fit, r 0.85 to 0.97</h3>" + decTable(["Item", "Reading", "Formula", "r", "Samples"],
+    t.possible.map(x => [`<code>${esc(x.item)}</code>`, esc(x.best.name), esc(`${x.best.unit} = ${x.best.formula}`), r3(x), decSamples(x)]));
   $("dec-tables").innerHTML = html;
 }
 $("dec-run").onclick = () => { $("dec-msg").textContent = "Working through the drives…"; api("/api/decoder/run", {}).then(() => setTimeout(loadDecoder, 1000)).catch(e => { $("dec-msg").textContent = e.message; }); };

@@ -138,7 +138,7 @@ def talk(elm: Elm327, req: int, resp: int) -> Iterator[None]:
 class ItemWatch:
     """Reads ``per_pass`` hidden items on each pass of a drive. One per drive: ``start``, ``read_some``, ``finish``."""
 
-    def __init__(self, data_dir: Path, per_pass: int = 3, modules: list[str] | None = None,
+    def __init__(self, data_dir: Path, per_pass: int = 10, modules: list[str] | None = None,
                  still_every: int = STILL_EVERY, clock: Callable[[], float] = time.monotonic) -> None:
         self.data_dir = Path(data_dir)
         self.path = self.data_dir / FOLDER / "state.json"
@@ -173,7 +173,7 @@ class ItemWatch:
         """The watch the in-Jeep logger uses for a drive, or None when it is off or has nothing to read."""
         if not cfg.get("item_watch"):
             return None
-        watch = cls(Path(cfg["data_dir"]), per_pass=int(cfg.get("item_watch_per_pass") or 3),
+        watch = cls(Path(cfg["data_dir"]), per_pass=int(cfg.get("item_watch_per_pass") or 10),
                     modules=cfg.get("item_watch_modules") or None)
         return watch if watch.keys else None
 

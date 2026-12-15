@@ -175,11 +175,13 @@ def test_monitor_records_everything_and_saves(elm, tmp_path):
     header = (tmp_path / "run" / "log.csv").read_text(encoding="utf-8").splitlines()[0]
     assert "rpm (rpm)" in header and "x_trans_temp (°C)" in header
     doc = json.loads((tmp_path / "run" / "report.json").read_text(encoding="utf-8"))
-    assert doc["markers"][0]["text"] == "changed plugs" and "likely_causes" in doc
+    assert doc["markers"][0]["text"] == "changed plugs" and "likely_causes" not in doc and "findings" not in doc
+    assert doc["code_checks"]["every_s"] == 30 and (tmp_path / "run" / "codes.csv").exists() is (doc["code_checks"]["checks"] > 0)
     assert [s["after_marker"] for s in doc["segments_between_markers"]] == ["Start", "changed plugs"]
     assert "x_trans_temp" in doc["log"]["overall"]
     md = (tmp_path / "run" / "report.md").read_text(encoding="utf-8")
-    for text in ("## Likely causes", "## Before and after each marker", "changed plugs", "Transmission fluid temperature"):
+    assert "## Likely causes" not in md
+    for text in ("## Before and after each marker", "changed plugs", "Transmission fluid temperature"):
         assert text in md
 
 
@@ -243,3 +245,34 @@ def test_settings_and_notes_at_stop(tmp_path):
     assert doc["owner_notes"] == "stereo on loud, A/C off"
     assert "stereo on loud" in (app.monitor.out / "report.md").read_text(encoding="utf-8")
     app.disconnect()
+
+
+def test_a_code_that_sets_mid_drive_is_caught_with_its_freeze_frame(monkeypatch, tmp_path):
+    from wrangler_obd import monitor as monitor_mod
+
+    monkeypatch.setattr(monitor_mod, "CODE_CHECK_S", 0.2)
+    vehicle = SimulatedVehicle(seed=4)
+    e = Elm327(SimulatedTransport(vehicle))
+    e.connect()
+    m = Monitor(e, tmp_path / "run")
+    m.start()
+    time.sleep(0.8)
+    vehicle.stored_dtcs = ["P0456", "P0301"]  # a misfire code sets while driving
+    vehicle.freeze_dtc = "P0301"
+    deadline = time.time() + 5
+    while not m.code_events and time.time() < deadline:
+        time.sleep(0.1)
+    m.stop()
+    m.join(20)
+    assert m.error is None and len(m.code_events) == 1
+    event = m.code_events[0]
+    assert event["before"]["dtc_count"] == 1 and event["dtc_count"] == 2
+    assert "P0301" in event["codes"]["stored"] and event["freeze_frame"]["code"] == "P0301"
+    saved = json.loads((tmp_path / "run" / "code-events.json").read_text(encoding="utf-8"))
+    assert saved[0]["freeze_frame"]["code"] == "P0301"
+    rows = (tmp_path / "run" / "codes.csv").read_text(encoding="utf-8").splitlines()
+    assert rows[0] == "elapsed_s,mil_on,dtc_count,pending,changed" and any(r.endswith(",1") for r in rows[1:])
+    doc = json.loads((tmp_path / "run" / "report.json").read_text(encoding="utf-8"))
+    assert doc["code_checks"]["changes"][0]["dtc_count"] == 2
+    md = (tmp_path / "run" / "report.md").read_text(encoding="utf-8")
+    assert "stored code count 2 (was 1)" in md and "Freeze frame for P0301" in md

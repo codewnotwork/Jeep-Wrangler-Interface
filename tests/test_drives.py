@@ -75,9 +75,10 @@ def test_mode06_plain_english():
     # Catalyst B1: 0.02 against a 0.29 limit (unit 0x20 ratio, 1/128 per count).
     (cat,) = decode_test_results([0x21, 0x80, 0x20, 0x00, 0x02, 0x00, 0x00, 0x00, 0x25])
     assert "catalytic converter" in cat.purpose
-    assert cat.verdict().startswith("Passed with plenty of room")
+    assert cat.result() == "pass: 0.007812 (limits 0 to 0.1445)" and cat.limit_used_pct() is not None
+    assert "verdict" not in cat.as_dict() and cat.as_dict()["result"] == cat.result()
     (miss,) = decode_test_results([0xA2, 0x0C, 0x24, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF])
-    assert miss.verdict() == "No misfires counted."
+    assert miss.result() == "pass: 0 counted"
     (unknown,) = decode_test_results([0x21, 0x99, 0x20, 0x00, 0x02, 0x00, 0x00, 0x00, 0x25])
     assert "definition not published" in unknown.test
 
@@ -90,12 +91,11 @@ def test_crank_watch():
         w.feed(t, None, v)  # PCM quiet mid-crank
     w.feed(2.8, 800.0, 14.0)
     assert w.done and w.result["resting_v"] == 12.6 and w.result["cranking_min_v"] == 9.9
-    assert w.result["verdict"].startswith("Borderline")
+    assert "verdict" not in w.result
 
     running = battery.CrankWatch()
     running.feed(0.0, 700.0, 14.2)
     assert running.done and running.result is None
-    assert battery.verdict(12.6, 9.2).startswith("Weak") and battery.verdict(12.1, 10.5).startswith("Good")
 
 
 def test_monitor_records_the_cranking_dip(tmp_path):
@@ -113,6 +113,6 @@ def test_monitor_records_the_cranking_dip(tmp_path):
     doc = json.loads((tmp_path / "run" / "report.json").read_text(encoding="utf-8"))
     crank = doc["cranking"]
     assert crank and crank["resting_v"] > 12.3 and 10.0 <= crank["cranking_min_v"] < 10.8
-    assert crank["verdict"].startswith("Good") and doc["drive"]["cranking_min_v"] == crank["cranking_min_v"]
+    assert "verdict" not in crank and doc["drive"]["cranking_min_v"] == crank["cranking_min_v"]
     md = (tmp_path / "run" / "report.md").read_text(encoding="utf-8")
     assert "## Warm-up and battery" in md and "while cranking" in md

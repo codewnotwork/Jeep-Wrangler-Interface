@@ -190,7 +190,11 @@ class Uploader:
                               headers={"Content-Type": "application/json"})
         return str(reply.get("folder") or "")
 
-    def send_status(self, status: dict) -> None:
-        if self.base:
-            self._request("POST", f"{self.base}/status", data=json.dumps(status).encode(),
-                          headers={"Content-Type": "application/json"}, timeout=5)
+    def send_status(self, status: dict) -> dict:
+        """Check in with the PC. The reply carries what the app asks of the Pi (``{"survey": "arm"}``)."""
+        if not self.base:
+            return {}
+        reply = self._request("POST", f"{self.base}/status", data=json.dumps(status).encode(),
+                              headers={"Content-Type": "application/json"}, timeout=5)
+        req = reply.get("requests") if isinstance(reply, dict) else None
+        return req if isinstance(req, dict) else {}

@@ -108,7 +108,7 @@ def analyze(
     rows = [(t, v) for t, v in samples if "rpm" in v]
     out: dict = {"samples": len(rows)}
     if len(rows) < 5:
-        out["verdict"] = ["Too few samples to analyse."]
+        out["too_few_samples"] = True
         return out
     duration = rows[-1][0] - rows[0][0]
     rpm = [v["rpm"] for _, v in rows]
@@ -170,84 +170,29 @@ def analyze(
             for name, after in misfires_after.items()
         }
 
-    out["verdict"] = _verdict(out, baro_kpa)
+    if baro_kpa is not None:
+        out["baro_kpa"] = round(baro_kpa, 1)
     return out
-
-
-def _verdict(a: dict, baro_kpa: float | None) -> list[str]:
-    """Plain-language observations. These are leads, not a diagnosis."""
-    notes: list[str] = []
-    cond = a["conditions"]
-    if cond.get("coolant_temp", {}).get("mean", 100) < 80:
-        notes.append("Engine was not fully warm (coolant under 80 °C); repeat warm for a fair comparison.")
-    if cond.get("speed", {}).get("max", 0) > 0:
-        notes.append("The truck was moving for part of the capture; idle results are less reliable.")
-
-    dips = a["dips"]
-    if dips["count"] == 0:
-        notes.append(
-            f"No RPM dips of {DIP_RPM:.0f} rpm or more were seen. RPM varied by ±{a['rpm']['stdev']} rpm (standard deviation)."
-        )
-    else:
-        notes.append(f"{dips['count']} RPM dip(s) seen, about {dips['per_minute']} per minute.")
-        spacing = dips.get("spacing_s")
-        if spacing and spacing["mean"] > 0 and spacing["stdev"] / spacing["mean"] < 0.25:
-            notes.append(
-                f"Dips are evenly spaced, about every {spacing['mean']} s. A regular rhythm suggests something "
-                "cycling (EVAP purge, A/C compressor, cooling fan, alternator load) more than a random misfire."
-            )
-        change = dips.get("mean_change_at_dip", {})
-        volts = change.get("module_voltage")
-        if volts is not None and volts <= -0.3:
-            notes.append(f"System voltage sags {abs(volts):.2f} V at the dips: look at electrical load and charging.")
-        purge = change.get("evap_purge")
-        if purge is not None and abs(purge) >= 5:
-            notes.append(
-                f"Commanded EVAP purge is {purge:+.0f}% from its usual level at the dips: the purge valve "
-                "or the vapor it draws in is a suspect."
-            )
-        b1, b2 = change.get("o2_b1s1"), change.get("o2_b2s1")
-        if b1 is not None and b2 is not None and abs(b1 - b2) >= 0.15:
-            bank = "1 (cylinders 1, 3, 5)" if b1 < b2 else "2 (cylinders 2, 4, 6)"
-            notes.append(f"The upstream O2 sensor on bank {bank} reads leaner at the dips, pointing at that bank.")
-
-    if cond.get("egr_cmd", {}).get("max", 0) > 2:
-        notes.append(
-            f"The PCM commanded EGR up to {cond['egr_cmd']['max']:.0f}% during the capture. EGR should be "
-            "closed at idle, and a valve that leaks or sticks open causes exactly this kind of stumble."
-        )
-    for name, c in a.get("misfire_counters", {}).items():
-        if c["new"]:
-            notes.append(f"{name}: the PCM counted {c['new']:.0f} new misfire(s) during the capture.")
-    if a.get("misfire_counters") and not any(c["new"] for c in a["misfire_counters"].values()):
-        notes.append("The PCM's misfire counters did not move during the capture.")
-
-    for bank in ("b1", "b2"):
-        if f"ltft_{bank}" in cond:
-            total = cond[f"ltft_{bank}"]["mean"] + cond.get(f"stft_{bank}", {"mean": 0})["mean"]
-            if abs(total) >= 8:
-                side = "lean (possible vacuum leak if cruise trims are normal)" if total > 0 else "rich"
-                notes.append(f"Bank {bank[1]} idle fuel trim totals {total:+.1f}%: running {side}.")
-    if "ltft_b1" in cond and "ltft_b2" in cond and abs(cond["ltft_b1"]["mean"] - cond["ltft_b2"]["mean"]) >= 6:
-        notes.append("Long term fuel trims differ between banks by 6% or more, so the cause is likely on one bank.")
-    if baro_kpa and "map" in cond and cond["map"]["mean"] / baro_kpa > 0.45:
-        notes.append(
-            f"Idle manifold pressure is {cond['map']['mean']:.0f} kPa against {baro_kpa:.0f} kPa barometric, "
-            "which is weak vacuum for a warm idle in Park."
-        )
-    return notes
 
 
 def to_markdown(a: dict) -> list[str]:
     """Markdown lines for the idle section of the report."""
     out = ["## Idle check", ""]
     if "rpm" not in a:
-        return out + a["verdict"]
+        return out + [f"Too few samples to work with ({a.get('samples', 0)})."]
     out.append(
         f"{a['samples']} samples over {a['duration_s']} s ({a['sample_rate_hz']} per second). "
         f"RPM mean {a['rpm']['mean']}, standard deviation {a['rpm']['stdev']}, range {a['rpm']['min']} to {a['rpm']['max']}."
     )
-    out += ["", "### Observations", ""] + [f"- {n}" for n in a["verdict"]]
+    d = a["dips"]
+    out += ["", f"RPM dips of {d['threshold_rpm']} rpm or more below the local median: {d['count']}"
+            + (f", about {d['per_minute']} per minute" if d.get("per_minute") is not None else "") + "."]
+    if d.get("spacing_s"):
+        out.append(f"Time between dips: mean {d['spacing_s']['mean']} s, standard deviation {d['spacing_s']['stdev']} s.")
+    if d.get("mean_change_at_dip"):
+        out += ["", "Average change of each reading at a dip, from its local median:", ""]
+        out += ["| Reading | Change |", "|---|---|"]
+        out += [f"| {PIDS[k].name} ({PIDS[k].unit}) | {v:+.3f} |" for k, v in d["mean_change_at_dip"].items()]
     if a.get("misfire_counters"):
         out += ["", "### PCM misfire counters (Mode 06)", "", "| Monitor | Before | After | New |", "|---|---|---|---|"]
         out += [f"| {n} | {c['before']} | {c['after']} | {c['new']} |" for n, c in a["misfire_counters"].items()]

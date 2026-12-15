@@ -87,7 +87,9 @@ DEFAULTS: dict = {
     "min_drive_s": 60,           #: shorter drives (moving the truck) are not kept
     "sync_every_s": 5,           #: how often the log is forced onto the card
     "upload_every_s": 30,
-    "power_off_confirm_s": 3,    #: outside power gone this long counts as key off
+    #: Outside power gone this long counts as key off. Long enough that a quick stop (fuel,
+    #: a store) keeps the Pi running, so it doesn't shut down and boot again in between.
+    "power_off_confirm_s": 180,
     #: When the truck stops answering, how a drive's end is told apart from a real fault.
     #: On a JK the OBD port keeps its 12 V after key off until a door opens, so the bus
     #: goes quiet first and the power board only sees the power go a little later.
@@ -95,8 +97,10 @@ DEFAULTS: dict = {
     "key_off_probe_s": 10,       #: then ask for rpm and speed for this long
     "key_off_probe_every_s": 2,
     "idle_max_rpm": 1200,        #: at or below this, with speed 0, the truck counts as idling
-    "grace_s": 150,              #: time on battery for saving and uploading before shutting down
-    "auto_shutdown_min": 5,      #: power board backstop: it shuts down by itself after this long
+    "grace_s": 300,              #: time on battery for saving and uploading, after key off is confirmed
+    #: Power board backstop: the board cuts the power by itself this long after outside power
+    #: goes. Must cover power_off_confirm_s + grace_s with room to spare.
+    "auto_shutdown_min": 15,
     "keep_sent": 300,            #: drives kept on the Pi after they reached the PC
     "min_free_mb": 500,
     "retry_s": 10,
@@ -118,7 +122,7 @@ DEFAULTS: dict = {
     #: (items.csv in the drive's folder), so the PC can work out what they are (decoder.py).
     #: Does nothing until the survey has found some items. See itemwatch.py.
     "item_watch": True,
-    "item_watch_per_pass": 3,
+    "item_watch_per_pass": 10,
     "item_watch_modules": [],    #: request addresses to read, e.g. ["7E0"]; empty means every module found
     "trans_hunt_ranges": [["trans", "21", "00", "FF"], ["trans", "22", "0400", "04FF"],
                           ["engine", "21", "00", "FF"]],
@@ -146,10 +150,20 @@ def _run(cmd: list[str], timeout: float = 5.0) -> str | None:
     return out.stdout if out.returncode == 0 else None
 
 
+MIN_PLAUSIBLE_TIME = 1_765_000_000  #: Dec 2025: a clock reading earlier than this was never set
+CLOCK_TRUST_GAP_S = 60              #: the board's clock must be this far ahead before it replaces the Pi's
+
+
 class NoPowerBoard:
     """Nothing to ask: the Pi just loses power with the key."""
 
     name = "none"
+
+    def rtc_time(self) -> int | None:
+        return None
+
+    def set_rtc_time(self, epoch: int) -> bool:
+        return False
 
     def setup(self, cfg: dict) -> None:
         pass
@@ -192,6 +206,14 @@ class LiFePO4wered:
     def details(self) -> dict:
         return {"board_battery_mv": self._get("vbat"), "board_input_mv": self._get("vin")}
 
+    def rtc_time(self) -> int | None:
+        """The board's own clock (unix time), on board versions that have one; None otherwise."""
+        value = self._get("rtc_time")
+        return value if value is not None and value >= MIN_PLAUSIBLE_TIME else None
+
+    def set_rtc_time(self, epoch: int) -> bool:
+        return _run([self.cli, "set", "rtc_time", str(int(epoch))]) is not None
+
 
 class GpioPowerSignal:
     """A board that pulls a GPIO pin low when outside power is lost (many supercapacitor boards)."""
@@ -213,6 +235,12 @@ class GpioPowerSignal:
 
     def details(self) -> dict:
         return {}
+
+    def rtc_time(self) -> int | None:
+        return None
+
+    def set_rtc_time(self, epoch: int) -> bool:
+        return False
 
 
 def power_board(spec: str):
@@ -376,6 +404,18 @@ def _start_epoch(path: Path) -> float | None:
         return None
 
 
+def installed_build() -> dict:
+    """The build the PC's installer put here (``build.json`` beside this file), or {}."""
+    try:
+        return json.loads((Path(__file__).with_name("build.json")).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def _set_system_time(epoch: int) -> bool:
+    return _run(["date", "-s", f"@{int(epoch)}"]) is not None
+
+
 def clock_synced() -> bool | None:
     out = _run(["timedatectl", "show", "-p", "NTPSynchronized", "--value"])
     return None if out is None else out.strip() == "yes"
@@ -525,6 +565,8 @@ class CarLogger:
         self.state = "starting"
         self.last_upload: dict = {}       #: {"at", "found", "sent", "error"}
         self.power_lost_at: float | None = None
+        #: When the outside power actually went (the confirmation comes power_off_confirm_s later).
+        self.power_off_since: float | None = None
         self.powered_off = False
 
     # -- connecting ---------------------------------------------------------
@@ -556,7 +598,36 @@ class CarLogger:
 
     # -- the main loop ------------------------------------------------------
 
+    def sync_clock(self, now: float | None = None, synced: bool | None = None,
+                   set_system: Callable[[int], bool] | None = None) -> str | None:
+        """Keep the Pi's clock right away from the internet, with the power board's clock where it has one.
+
+        At home the Pi gets the time from the internet: it is copied to the board. In the Jeep (no
+        internet) the Pi's own clock only carries on from its last shutdown, so a board clock well
+        ahead of it is copied to the Pi, and the drive gets the right date and time."""
+        now = time.time() if now is None else now
+        synced = clock_synced() if synced is None else synced
+        try:
+            board = self.power.rtc_time()
+        except Exception:
+            board = None
+        if board is None:
+            return None
+        if synced:
+            if abs(board - now) > 2 and self.power.set_rtc_time(int(now)):
+                return "board clock set from the internet time"
+            return None
+        if board - now >= CLOCK_TRUST_GAP_S:
+            if (set_system or _set_system_time)(board):
+                log.info("set the clock from the power board: %s", time.ctime(board))
+                return "Pi clock set from the power board"
+        return None
+
     def run(self) -> None:
+        try:
+            self.sync_clock()  # before anything is named by its start time
+        except Exception as exc:
+            log.warning("clock check failed: %r", exc)
         for path in self.store.recover(speed_factor=float(self.cfg.get("speed_factor") or 1.0)):
             log.info("finished %s from its log after a power cut", path.name)
         try:
@@ -640,7 +711,7 @@ class CarLogger:
             log.warning("hidden items not read this drive: %r", exc)
             items = None
         monitor = Monitor(elm, folder, notes=cfg.get("notes", ""), speed_factor=float(cfg.get("speed_factor") or 1.0),
-                          tires=cfg.get("tires"), sync_every_s=float(cfg["sync_every_s"]), live_analysis=False,
+                          tires=cfg.get("tires"), sync_every_s=float(cfg["sync_every_s"]),
                           crank_focus=key_on, items=items)
         self.idle.clear()
         self.monitor = monitor
@@ -808,6 +879,36 @@ class CarLogger:
         self._survey_armed().unlink(missing_ok=True)  # nothing left to map
         return False
 
+    def _survey_mapping_left(self) -> bool:
+        state = survey_mod.load_state(self._survey_state())
+        return state["stage"] in ("obd", "listen", "map") and survey_mod.work_left(state)
+
+    def arm_survey(self) -> bool:
+        """Run the survey once at the next engine start. False when the mapping is already done."""
+        if not self._survey_mapping_left():
+            return False
+        armed = self._survey_armed()
+        armed.parent.mkdir(parents=True, exist_ok=True)
+        _write_durable(armed, json.dumps({"armed_at": time.time()}))
+        return True
+
+    def apply_requests(self, requests: dict) -> None:
+        """Carry out what the app asked for in the reply to a check-in."""
+        want = requests.get("survey")
+        if want == "arm" and not self._survey_armed().exists():
+            if self.arm_survey():
+                log.info("survey session armed from the app: it runs at the next engine start")
+            else:
+                log.info("the app asked for a survey session, but the mapping is already done")
+        elif want == "disarm" and self._survey_armed().exists():
+            self._survey_armed().unlink(missing_ok=True)
+            log.info("survey session disarmed from the app")
+        if requests and not self.quit.is_set():
+            try:  # tell the PC at once, so the app shows "ready" without waiting a whole round
+                self.uploader.send_status(self.status())
+            except sync.ReceiverError:
+                pass
+
     def _survey_wanted(self) -> bool:
         if self._survey_session():
             return True
@@ -936,9 +1037,11 @@ class CarLogger:
 
     def status(self) -> dict:
         return {
-            "pi": socket.gethostname(), "logger_version": __version__, "state": self.state,
+            "pi": socket.gethostname(), "logger_version": __version__, "logger_build": installed_build(),
+            "state": self.state,
             "ready_to_crank": bool(self.monitor and self.monitor.ready_to_crank),
             "survey_session_armed": self._survey_armed().exists(),
+            "survey_mapping_done": not self._survey_mapping_left(),
             "drives_waiting": len(self.store.pending()), "drives_on_pi": len(self.store.finished()),
             "free_mb": round(_free_mb(self.store.root)), "power_board": self.power.name,
             "clock_synced": clock_synced(), "time": time.time(), **self.power.details(),
@@ -952,6 +1055,10 @@ class CarLogger:
             base = self.uploader.find()
             if base:
                 result["found"] = True
+                try:
+                    self.sync_clock()  # home, on the internet: keep the board's clock right for the next drive
+                except Exception as exc:
+                    log.warning("clock check failed: %r", exc)
                 for path in pending:
                     try:
                         pc_folder = self.uploader.upload_drive(path, path.name, self.store.meta(path))
@@ -963,7 +1070,7 @@ class CarLogger:
                         log.warning("could not send %s: %s", path.name, exc)
                         break
                 try:
-                    self.uploader.send_status(self.status())
+                    self.apply_requests(self.uploader.send_status(self.status()))
                 except sync.ReceiverError:
                     pass
             elif pending and self.cfg.get("wake_mac"):
@@ -998,10 +1105,12 @@ class CarLogger:
                 log.info("power is back, carrying on")
                 self.power_lost.clear()
                 self.power_lost_at = None
+                self.power_off_since = None
             return
         if not self.power_lost.is_set() and now - self._off_since >= float(cfg["power_off_confirm_s"]):
             log.info("outside power is gone (key off)")
             self.power_lost_at = now
+            self.power_off_since = self._off_since
             self.power_lost.set()
             self.last_upload = {}
             self.kick.set()
@@ -1014,12 +1123,18 @@ class CarLogger:
 
     def ready_to_power_off(self, now: float) -> bool:
         lost = self.power_lost_at if self.power_lost_at is not None else now
+        off = self.power_off_since if self.power_off_since is not None else lost
         grace = float(self.cfg["grace_s"])
+        # The power board counts its own backstop from when the outside power actually went,
+        # not from when the logger confirmed it: shut down cleanly 30 s before it cuts the power.
+        minutes = float(self.cfg.get("auto_shutdown_min") or 0)
+        backstop = minutes * 60 - 30 if minutes > 0 else None
+        if backstop is not None and now - off >= backstop:
+            return True
         if not self.idle.is_set():
             # Still saving the drive (a long one on a slow Pi can take a minute or two): give it
-            # longer, but stop before the power board's own backstop would cut the power.
-            backstop = float(self.cfg.get("auto_shutdown_min") or 0) * 60 - 30
-            return now - lost >= max(grace + 60, backstop)
+            # longer, up to the power board's backstop.
+            return backstop is None and now - lost >= grace + 60
         if now - lost >= grace:
             return True
         tried = self.last_upload.get("at") is not None

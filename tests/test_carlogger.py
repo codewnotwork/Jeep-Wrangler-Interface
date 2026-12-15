@@ -194,7 +194,7 @@ def test_drive_cut_off_by_power_loss_is_recovered(tmp_path):
 
 def test_key_off_shutdown_waits_for_upload_then_powers_off(tmp_path):
     off = []
-    lg, _ = logger_for(tmp_path, grace_s=100)
+    lg, _ = logger_for(tmp_path, grace_s=100, power_off_confirm_s=3)
     lg.poweroff = lambda: off.append(True)
     make_drive(lg.store.root, "pi-20261120-081500")
     (lg.store.root / "pi-20261120-081500" / "meta.json").write_text("{}")
@@ -218,14 +218,32 @@ def test_key_off_shutdown_waits_for_upload_then_powers_off(tmp_path):
 
 
 def test_shutdown_after_everything_sent_or_grace(tmp_path):
-    lg, _ = logger_for(tmp_path, grace_s=100)
+    lg, _ = logger_for(tmp_path, grace_s=100, power_off_confirm_s=3)
     lg.check_power(0, False)
     lg.check_power(5, False)
     assert not lg.ready_to_power_off(6)  # not tried yet
     lg.last_upload = {"at": 6, "found": True}
     assert lg.ready_to_power_off(7)  # nothing waiting
     lg.idle.clear()
-    assert not lg.ready_to_power_off(260) and lg.ready_to_power_off(276)  # saving: up to the board backstop
+    # Saving: up to the board backstop, 15 min less 30 s, counted from when the power went (0).
+    assert not lg.ready_to_power_off(860) and lg.ready_to_power_off(870)
+
+
+def test_default_power_timing_fits_inside_the_board_backstop(tmp_path):
+    d = carlogger.DEFAULTS
+    assert d["power_off_confirm_s"] == 180 and d["grace_s"] == 300 and d["auto_shutdown_min"] == 15
+    assert d["power_off_confirm_s"] + d["grace_s"] + 60 < d["auto_shutdown_min"] * 60 - 30
+    lg, _ = logger_for(tmp_path)
+    lg.check_power(0, False)
+    lg.check_power(179, False)
+    assert not lg.power_lost.is_set()  # a quick stop: still running
+    lg.check_power(181, False)
+    assert lg.power_lost.is_set()
+    lg.last_upload = {"at": 200, "found": True, "sent": 0}
+    make_drive(lg.store.root, "pi-20261120-081500")
+    (lg.store.root / "pi-20261120-081500" / "meta.json").write_text("{}")
+    assert not lg.ready_to_power_off(400)  # drive still waiting, inside the 300 s window
+    assert lg.ready_to_power_off(481)
 
 
 def test_lifepo4wered_reads_input_voltage(monkeypatch):
@@ -321,7 +339,8 @@ def test_pi_wakes_the_pc_when_drives_wait_and_nobody_answers(tmp_path, monkeypat
 
 def test_key_off_waits_for_a_woken_pc(tmp_path):
     off = []
-    lg, _ = logger_for(tmp_path, grace_s=150, wake_mac="A1-B2-C3-D4-E5-F6", wake_wait_s=90)
+    lg, _ = logger_for(tmp_path, grace_s=150, wake_mac="A1-B2-C3-D4-E5-F6", wake_wait_s=90,
+                         power_off_confirm_s=3)
     lg.poweroff = lambda: off.append(True)
     make_drive(lg.store.root)
     (lg.store.root / "pi-20261120-081500" / "meta.json").write_text("{}")
@@ -378,3 +397,132 @@ def test_installer_passes_the_wake_address(tmp_path):
     with pytest.raises(pisetup.SetupError):
         pisetup.install("10.0.0.29", "bryan", "pw", "none", tmp_path, {}, 1.0,
                         echo=lambda _: None, connect=FakeRemote, wake_mac="garbage")
+
+
+def test_survey_button_reaches_the_pi_through_its_check_in(tmp_path, pc):
+    data, port = pc
+    lg, _ = logger_for(tmp_path, port)
+    assert lg.upload_round()["found"] and not lg._survey_armed().exists()
+
+    receiver.request_survey(data, arm=True)  # the app's button
+    assert receiver.requests(data) == {"survey": "arm", "survey_asked_at": receiver.requests(data)["survey_asked_at"]}
+    lg.upload_round()
+    assert lg._survey_armed().exists()
+    status = receiver.status(data)
+    assert status["survey_session_armed"] and not status["survey_mapping_done"]
+    assert receiver.requests(data) == {}  # done: the request is dropped
+
+    receiver.request_survey(data, arm=False)  # cancel
+    lg.upload_round()
+    assert not lg._survey_armed().exists() and receiver.requests(data) == {}
+
+    # Mapping already finished: nothing to arm, and the request is still settled.
+    from wrangler_obd import survey
+
+    state = survey.load_state(lg._survey_state())
+    state["stage"] = "watch"
+    lg._survey_state().parent.mkdir(parents=True, exist_ok=True)
+    lg._survey_state().write_text(json.dumps(state))
+    receiver.request_survey(data, arm=True)
+    lg.upload_round()
+    assert not lg._survey_armed().exists() and receiver.requests(data) == {}
+    assert receiver.status(data)["survey_mapping_done"]
+
+
+IPCONFIG_WIRED = IPCONFIG + """
+Ethernet adapter vEthernet (Default Switch):
+
+   Description . . . . . . . . . . . : Hyper-V Virtual Ethernet Adapter
+   Physical Address. . . . . . . . . : 00-15-5D-AA-BB-CC
+   IPv4 Address. . . . . . . . . . . : 172.20.0.1(Preferred)
+"""
+
+
+def test_wake_address_prefers_a_connected_wired_card():
+    assert pisetup.wired_mac(IPCONFIG_WIRED) == "1C-69-7A-00-11-22"
+    unplugged = IPCONFIG.replace("   IPv4 Address. . . . . . . . . . . : 10.0.0.210(Preferred)\n",
+                                 "   Media State . . . . . . . . . . . : Media disconnected\n")
+    assert pisetup.wired_mac(unplugged) == ""  # then the WiFi card holding the address is used
+
+
+def test_build_fingerprint_follows_the_code_and_reaches_the_pi(tmp_path):
+    files = pisetup.package_files()
+    info = json.loads(files[f"wrangler_obd/{pisetup.BUILD_FILE}"])
+    without = {k: v for k, v in files.items() if not k.endswith(pisetup.BUILD_FILE)}
+    assert info["build"] == pisetup.build_id(without) == pisetup.build_info()["build"] and len(info["build"]) == 12
+    changed = {**without, "wrangler_obd/carlogger.py": without["wrangler_obd/carlogger.py"] + b"\n"}
+    assert pisetup.build_id(changed) != info["build"]
+    pisetup.install("10.0.0.29", "bryan", "pw", "none", tmp_path, {}, 1.0, echo=lambda _: None, connect=FakeRemote)
+    assert f"{pisetup.REMOTE_TMP}/wrangler_obd/{pisetup.BUILD_FILE}" in FakeRemote.last.files
+
+
+class Board(carlogger.NoPowerBoard):
+    def __init__(self, rtc):
+        self.rtc, self.set_to = rtc, None
+
+    def rtc_time(self):
+        return self.rtc
+
+    def set_rtc_time(self, epoch):
+        self.set_to = epoch
+        return True
+
+
+def test_clock_comes_from_the_power_board_when_there_is_no_internet(tmp_path):
+    lg, _ = logger_for(tmp_path)
+    now = 1_781_000_000.0
+    set_calls = []
+    lg.power = Board(rtc=int(now) + 3600)  # the Pi's clock is an hour behind (carried on from its last shutdown)
+    assert lg.sync_clock(now, synced=False, set_system=lambda t: set_calls.append(t) or True)
+    assert set_calls == [int(now) + 3600]
+    lg.power = Board(rtc=int(now) + 10)  # close enough: left alone
+    assert lg.sync_clock(now, synced=False, set_system=set_calls.append) is None and len(set_calls) == 1
+    lg.power = Board(rtc=int(now) - 500)  # at home with internet time: the board is corrected
+    assert lg.sync_clock(now, synced=True) and lg.power.set_to == int(now)
+    lg.power = Board(rtc=None)  # a board version without a clock
+    assert lg.sync_clock(now, synced=False) is None
+
+
+class SilentChannel:
+    def __init__(self, chunks):
+        self.chunks, self.closed = list(chunks), False
+
+    def set_combine_stderr(self, _): pass
+    def exec_command(self, _): pass
+    def sendall(self, _): pass
+    def shutdown_write(self): pass
+    def settimeout(self, _): pass
+    def close(self): self.closed = True
+    def recv_exit_status(self): return 0
+
+    def recv(self, n):
+        if not self.chunks:
+            raise socket.timeout()
+        c = self.chunks.pop(0)
+        if c == "wait":
+            raise socket.timeout()
+        return c
+
+
+def _remote_with(chan):
+    r = pisetup.SshRemote.__new__(pisetup.SshRemote)
+    r.cancel = threading.Event()
+    r.client = type("C", (), {"get_transport": lambda self: type("T", (), {"open_session": lambda self: chan})()})()
+    return r
+
+
+def test_install_stops_with_a_message_when_the_pi_goes_silent(monkeypatch):
+    monkeypatch.setattr(pisetup, "SILENT_LIMIT_S", 0.05)
+    chan = SilentChannel([b"== Installing\n", "wait", "wait", "wait"])
+    lines = []
+    with pytest.raises(pisetup.SetupError, match="sent nothing"):
+        _remote_with(chan).run("bash install.sh", echo=lines.append)
+    assert lines == ["== Installing"] and chan.closed
+
+    done = SilentChannel([b"a\nb", b"c\n", b""])
+    assert _remote_with(done).run("x", echo=lines.append) == 0 and lines[-2:] == ["a", "bc"]
+
+    stopped = _remote_with(SilentChannel(["wait"] * 100))
+    stopped.cancel.set()
+    with pytest.raises(pisetup.SetupError, match="stopped from the app"):
+        stopped.run("x", echo=lines.append)

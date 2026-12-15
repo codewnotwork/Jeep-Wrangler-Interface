@@ -4,6 +4,11 @@
 Mode 06 results, a snapshot of every PID) and, optionally, statistics from a
 recorded log. ``to_markdown`` renders the same data for reading or pasting
 into a chat. All numbers in the report are metric (SAE native units).
+
+The report collects and tidies; it does not judge. There are no alerts, scores,
+likely causes or "this looks bad" sentences in it: the diagnostic LLM that reads
+the report does all of that. The only pass/fail in it is the PCM's own (Mode 06,
+readiness, the check engine light).
 """
 
 from __future__ import annotations
@@ -13,7 +18,7 @@ import statistics
 from datetime import datetime, timezone
 from typing import Iterable, Mapping
 
-from . import __version__, alerts, extras, vehicles
+from . import __version__, extras, vehicles
 from . import dtc as dtc_mod
 from .elm327 import DtcReport, Elm327, ElmError
 from .pids import PIDS
@@ -51,9 +56,7 @@ def summarize_log(samples: Iterable, duration_s: float | None = None) -> dict:
     ``samples`` are ``(seconds, values)`` pairs, or bare value dicts (then
     evenly spaced over ``duration_s`` is assumed). Segments: ``idle`` (warm,
     stopped, foot off the pedal, settled) and ``cruise`` (warm, 25 mph or
-    more, foot on the pedal, not coasting). Fuel trims mean different things
-    in each: a lean trim only at idle points to a vacuum leak, lean
-    everywhere points to fuel delivery or the MAP sensor.
+    more, foot on the pedal, not coasting).
     """
     from . import troubleshoot
 
@@ -103,33 +106,28 @@ def summarize_log(samples: Iterable, duration_s: float | None = None) -> dict:
 
     notes = []
     if troubleshoot.catalyst_temps_estimated(rows):
-        notes.append("Catalyst temperatures are identical on both banks, so they are the PCM's estimate, "
-                     "not measured by a sensor.")
+        notes.append("Catalyst temperature bank 1 and bank 2 were within 1 °C of each other in at least 95% "
+                     "of the samples.")
     if notes:
         summary["notes"] = notes
 
-    findings: dict[tuple[str, str], alerts.Alert] = {}
-    for s in rows:
-        for alert in alerts.check(s):
-            if alert.key.startswith("fuel_trim") or "overcharging" in alert.message:
-                continue  # judged below on averages and sustained values, not single samples
-            findings.setdefault((alert.key, alert.severity), alert)
     high = troubleshoot.sustained_volts(items)
     if high is not None:
-        alert = alerts.high_volts_alert(high[0], high[1], sustained=True)
-        if alert:
-            findings[("module_voltage_high", alert.severity)] = alert
-    for name, seg in segments.items():
-        for bank in ("b1", "b2"):
-            if f"ltft_{bank}" in seg:
-                total = seg[f"ltft_{bank}"]["mean"] + seg.get(f"stft_{bank}", {"mean": 0})["mean"]
-                alert = alerts.trim_alert(bank, total)
-                if alert:
-                    findings[(f"{alert.key}_{name}", alert.severity)] = alerts.Alert(
-                        alert.severity, alert.key, f"At {name}: {alert.message}"
-                    )
-    summary["findings"] = [a.as_dict() for a in findings.values()]
+        # Highest rolling-median charging voltage with the engine running, and the air temperature then.
+        summary["sustained_volts"] = {"volts": _round(high[0]),
+                                      "air_temp_c": None if high[1] is None else _round(high[1])}
     return summary
+
+
+def frame_dict(frame) -> dict | None:
+    """A freeze frame as the report stores it."""
+    if frame is None:
+        return None
+    return {
+        "code": frame.dtc,
+        "description": dtc_mod.describe(frame.dtc),
+        "values": {k: {"value": _round(r.value), "unit": r.unit, "name": r.pid.name} for k, r in frame.readings.items()},
+    }
 
 
 def _codes(codes: list[str]) -> list[dict]:
@@ -186,21 +184,7 @@ def assemble_report(
     snapshot = info.get("snapshot") or {}
     tests = info.get("tests") or []
 
-    findings = [a.as_dict() for a in alerts.check({k: r.value for k, r in snapshot.items()})]
-    for t in tests:
-        if not t.passed:
-            findings.append({
-                "severity": "warning", "key": f"mode06_{t.mid:02X}_{t.tid:02X}",
-                "message": f"On-board test failing: {t.monitor}, {t.test}",
-            })
-        elif t.mid >= 0xA1 and t.unit == "counts" and t.value > 0:
-            findings.append({
-                "severity": "warning", "key": f"misfire_{t.mid:02X}",
-                "message": f"{t.monitor}: {t.value:.0f} misfire(s) counted ({t.test.lower()})",
-            })
     incomplete = [m["name"] for m in status.get("monitors", []) if not m["complete"]]
-    if log_summary:
-        findings += [f for f in log_summary.get("findings", []) if f not in findings]
 
     report = {
         "schema": SCHEMA,
@@ -222,11 +206,7 @@ def assemble_report(
             "pending": _codes(dtcs.pending),
             "permanent": _codes(dtcs.permanent),
         },
-        "freeze_frame": None if frame is None else {
-            "code": frame.dtc,
-            "description": dtc_mod.describe(frame.dtc),
-            "values": {k: {"value": _round(r.value), "unit": r.unit, "name": r.pid.name} for k, r in frame.readings.items()},
-        },
+        "freeze_frame": frame_dict(frame),
         "readiness": {
             "monitors": status.get("monitors", []),
             "incomplete": incomplete,
@@ -236,14 +216,13 @@ def assemble_report(
         "snapshot": {k: {"value": _round(r.value), "unit": r.unit, "name": r.pid.name} for k, r in snapshot.items()},
         "manufacturer_readings": info.get("manufacturer") or [],
         "onboard_tests": [t.as_dict() for t in tests],
-        "findings": findings,
     }
     if fuel_economy is not None:
         report["fuel_economy"] = fuel_economy
     if idle_check is not None:
         report["idle_check"] = {"file": log_file, **idle_check}
     if log_summary is not None:
-        report["log"] = {"file": log_file, **{k: v for k, v in log_summary.items() if k != "findings"}}
+        report["log"] = {"file": log_file, **log_summary}
     return report
 
 
@@ -265,8 +244,7 @@ def offline_report(log_summary: dict, log_file: str, notes: str = "", fuel_econo
         "snapshot": {},
         "manufacturer_readings": [],
         "onboard_tests": [],
-        "findings": list(log_summary.get("findings", [])),
-        "log": {"file": log_file, **{k: v for k, v in log_summary.items() if k != "findings"}},
+        "log": {"file": log_file, **log_summary},
     }
     if fuel_economy is not None:
         doc["fuel_economy"] = fuel_economy
@@ -331,10 +309,9 @@ def _drive_markdown(d: dict, crank: dict | None) -> list[str]:
     if d.get("warmup_min") is not None:
         pct = f", {d['warmup_fuel_pct']}% of this drive's fuel" if d.get("warmup_fuel_pct") is not None else ""
         out.append(f"- Time to full temperature (176 °F): {d['warmup_min']} min, using about "
-                   f"{d['warmup_gallons_est']} gal (estimate){pct}. A cold engine runs richer "
-                   "until it is warm, so short trips cost more per mile.")
+                   f"{d['warmup_gallons_est']} gal (estimate){pct}.")
     elif d.get("start_coolant_f") is not None and d["start_coolant_f"] >= 158:
-        out.append("- The engine was already warm when recording started, so there was no warm-up to measure.")
+        out.append("- The engine was already at 158 °F or more when recording started: no warm-up measured.")
     elif d.get("start_coolant_f") is not None:
         out.append("- The engine did not reach full temperature during this recording.")
     if d.get("idle_ltft") is not None or d.get("cruise_ltft") is not None:
@@ -345,7 +322,7 @@ def _drive_markdown(d: dict, crank: dict | None) -> list[str]:
     if crank:
         rest = f"resting {crank['resting_v']} V, " if crank.get("resting_v") is not None else ""
         out.append(f"- Battery at engine start: {rest}lowest {crank['cranking_min_v']} V while cranking "
-                   f"for {crank['crank_s']} s. {crank['verdict']}")
+                   f"for {crank['crank_s']} s.")
     else:
         out.append("- Battery cranking check: not measured (start the recording with the key on and the engine "
                    "off, then start the engine, to record it).")
@@ -380,20 +357,6 @@ def to_markdown(report: dict) -> str:
     if report["owner_notes"]:
         out += ["", "## Owner's notes", "", report["owner_notes"]]
 
-    causes = report.get("likely_causes")
-    if causes is not None:
-        out += ["", "## Likely causes (automatic pattern check)", ""]
-        cov = causes.get("coverage", {})
-        out.append(f"Based on {cov.get('warm_idle_s', 0)} s of warm idle and {cov.get('cruise_s', 0)} s of steady cruise. "
-                   "These are leads to confirm, not a diagnosis.")
-        if not causes["causes"]:
-            out += ["", "No fault patterns matched."]
-        for c in causes["causes"]:
-            out += ["", f"### {c['title']} (score {c['score']}/100)", ""]
-            out += [f"- {e}" for e in c["evidence"]]
-            out.append(f"- Next check: {c['next_check']}")
-        out += [""] + [f"_{n}_" for n in causes.get("notes", [])]
-
     if report.get("segments_between_markers"):
         segs = report["segments_between_markers"]
         keys = [k for k in COMPARE_KEYS if any(k in s["means"] for s in segs)]
@@ -403,12 +366,6 @@ def to_markdown(report: dict) -> str:
         rows = [[s["after_marker"], round(s["to_s"] - s["from_s"]), s["mpg"] if s["mpg"] is not None else ""]
                 + [s["means"].get(k, "") for k in keys] for s in segs]
         out += _table(head, rows)
-
-    out += ["", "## Findings", ""]
-    if report["findings"]:
-        out += [f"- **{f['severity']}**: {f['message']}" for f in report["findings"]]
-    else:
-        out.append("Nothing flagged automatically.")
 
     if report.get("idle_check"):
         from . import idle
@@ -434,6 +391,24 @@ def to_markdown(report: dict) -> str:
         out.append(f"- {label.capitalize()}: " + ("none" if not codes else ""))
         out += [f"  - {c['code']}: {c['description']}" for c in codes]
 
+    code_checks = report.get("code_checks")
+    if code_checks:
+        out += ["", f"Checked every {code_checks['every_s']:.0f} s during the recording ({code_checks['checks']} checks)."]
+        for e in code_checks.get("changes", []):
+            b = e["before"]
+            line = (f"- At {e['t']} s: check engine light {'ON' if e['mil_on'] else 'off'} (was "
+                    f"{'ON' if b['mil_on'] else 'off'}), stored code count {e['dtc_count']} (was {b['dtc_count']}), "
+                    f"pending before {', '.join(b['pending']) or 'none'}.")
+            codes = e.get("codes")
+            if codes:
+                line += " Now: " + "; ".join(f"{k} {', '.join(v) or 'none'}" for k, v in codes.items()) + "."
+            if e.get("freeze_frame"):
+                line += f" Freeze frame for {e['freeze_frame']['code']}: " + ", ".join(
+                    f"{x['name']} {x['value']} {x['unit']}" for x in e["freeze_frame"]["values"].values()) + "."
+            out.append(line)
+        if not code_checks.get("changes"):
+            out.append("No change in the check engine light, code count or pending codes.")
+
     out += ["", "## Freeze frame", ""]
     frame = report["freeze_frame"]
     if frame:
@@ -452,15 +427,15 @@ def to_markdown(report: dict) -> str:
     out += ["", "## On-board test results (Mode 06)", ""]
     tests = report["onboard_tests"]
     if tests:
-        out += ["The PCM's own pass/fail tests. Chrysler does not publish what its numbered tests measure, "
-                "so \"near the limit\" on those is a hint to watch, not a fault: a test only fails outside "
-                "its limits.", ""]
+        out += ["The PCM's own tests, with its own pass/fail. \"Limit used\" is how far the value has gone "
+                "toward the limit that applies (0% far from it, 100% at it). Chrysler does not publish what its "
+                "numbered tests (TID 80 and up) measure.", ""]
         groups: dict[str, list[dict]] = {}
         for t in tests:
             groups.setdefault(t["monitor"], []).append(t)
         for monitor, items in groups.items():
             out += [f"**{monitor}**" + (f": {items[0]['checks']}" if items[0].get("checks") else "")]
-            out += [f"- {t['test']}: {t.get('verdict') or ('pass' if t['passed'] else 'FAIL')}" for t in items]
+            out += [f"- {t['test']}: {t.get('result') or ('pass' if t['passed'] else 'FAIL')}" for t in items]
             out.append("")
     else:
         out.append("None reported (they reset when codes are cleared).")
@@ -478,8 +453,8 @@ def to_markdown(report: dict) -> str:
 
     if report.get("manufacturer_readings"):
         out += ["", "## Manufacturer readings", "",
-                "From Chrysler-specific requests. Unconfirmed ones have not been checked against the truck "
-                "by an independent measurement, so treat them with caution.", ""]
+                "From Chrysler-specific requests. \"Confirmed\" means the reading has been checked against an "
+                "independent measurement on this truck.", ""]
         out += _table(["Reading", "Value", "Request", "Confirmed"], [
             [x["name"], f"{x['value']} {x['unit']}", x["request"], "yes" if x["confirmed"] else "no"]
             for x in report["manufacturer_readings"]
