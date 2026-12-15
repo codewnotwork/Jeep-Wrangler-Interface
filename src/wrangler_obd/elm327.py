@@ -17,6 +17,8 @@ _BYTE_COUNT = re.compile(r"^[0-9A-F]{3}$")
 
 # Lines the ELM327 prints instead of data.
 _NO_DATA = {"NODATA", "SEARCHING...", "STOPPED", "?"}
+#: What an adapter prints when it restarts on its own (low voltage), instead of an answer.
+_RESETS = ("LVRESET", "ELM327V")
 _ERRORS = ("UNABLETOCONNECT", "BUSERROR", "CANERROR", "BUSINIT:...ERROR", "FBERROR", "DATAERROR", "BUFFERFULL")
 
 #: Protocol settings tried in order by ``connect``: automatic, then each CAN variant.
@@ -93,6 +95,9 @@ def parse_response(raw: str) -> list[list[int]]:
     for line in lines:
         if any(line.startswith(e) for e in _ERRORS):
             raise ElmError(line)
+        if any(line.startswith(r) for r in _RESETS):
+            # The adapter restarted mid-request (a voltage dip): it has lost its settings.
+            raise ElmError(f"the adapter reset itself ({line})")
 
     messages: list[list[int]] = []
     multi: list[int] | None = None
@@ -124,6 +129,7 @@ class Elm327:
         self.timeout = timeout
         self.version = ""
         self.protocol = ""
+        self.protocol_code = ""  #: the ATDPN number ``connect`` found (6 on the JK)
         self._supported: set[int] | None = None
         self._stop_requested = False
         #: When True, PID reads tell the adapter to stop waiting after one
@@ -199,7 +205,20 @@ class Elm327:
                 "Turn the key to ON or start the engine, push the plug firmly into the port"
             )
         code = self.command("ATDPN").lstrip("A")
+        self.protocol_code = code
         self.protocol = PROTOCOLS.get(code, f"unknown ({code})")
+
+    def reinit(self) -> None:
+        """Reset the adapter and set it up again on the protocol ``connect`` found, without the search.
+
+        For a quick recovery when the adapter has reset itself or garbled a reply (a voltage dip
+        while cranking): the search ``connect`` does can take tens of seconds; this takes about one.
+        Sends only adapter settings, nothing to the truck."""
+        self.command("ATZ", timeout=max(self.timeout, 5.0))
+        for cmd in ("ATD", "ATE0", "ATL0", "ATS0", "ATH0", f"ATSP{self.protocol_code or '6'}"):
+            reply = self.command(cmd)
+            if "OK" not in reply:
+                raise ElmError(f"adapter rejected {cmd}: {reply!r}")
 
     def close(self) -> None:
         self.transport.close()

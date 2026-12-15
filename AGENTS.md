@@ -73,8 +73,9 @@ first trans reading next to intake air and coolant on a cold-soak start (the sca
 trims, `coast_mph_s` and `trans_max_f` for the Drive history charts.
 
 **In-Jeep logger drives** start at key on (engine off), so `cranking` is filled on the Pi too.
-The Pi's green light: solid = reading codes (wait), fast blink = ready to crank, heartbeat =
-recording. The full survey is off; a one-time parked session finishes the mapping: the
+The Pi's green light: solid = reading codes (wait), blink code 13 (1 long, 3 short) = ready to
+crank, heartbeat = recording. A crank that knocked the adapter out shows `lost_contact_s` in
+`cranking` (its `cranking_min_v` may be null) and gaps in `crank_contact_gaps`. The full survey is off; a one-time parked session finishes the mapping: the
 owner presses **Run the survey at the next idle** on the app's In-Jeep logger tab (the Pi
 picks it up at its next check-in and the tab says "Ready"), then idles the truck parked; it
 stops when mapping is done or the truck moves. `sudo systemctl start wrangler-survey-once`

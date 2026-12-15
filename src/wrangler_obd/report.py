@@ -321,8 +321,11 @@ def _drive_markdown(d: dict, crank: dict | None) -> list[str]:
         out.append(f"- Idle steadiness: rpm varied by {d['idle_rpm_stdev']} (standard deviation) at settled idle.")
     if crank:
         rest = f"resting {crank['resting_v']} V, " if crank.get("resting_v") is not None else ""
-        out.append(f"- Battery at engine start: {rest}lowest {crank['cranking_min_v']} V while cranking "
-                   f"for {crank['crank_s']} s.")
+        low = ("lowest not read (no answer during the dip)" if crank.get("cranking_min_v") is None
+               else f"lowest {crank['cranking_min_v']} V")
+        lost = (f" Lost contact during the crank for {crank['lost_contact_s']} s."
+                if crank.get("lost_contact_s") else "")
+        out.append(f"- Battery at engine start: {rest}{low} while cranking for {crank['crank_s']} s.{lost}")
     else:
         out.append("- Battery cranking check: not measured (start the recording with the key on and the engine "
                    "off, then start the engine, to record it).")

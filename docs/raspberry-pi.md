@@ -100,13 +100,19 @@ That's it. The Pi's green light tells you what the logger is doing:
 | Green light | Meaning |
 |---|---|
 | Solid on | Key on: reading codes and readiness. Wait a few seconds before starting the engine. |
-| Fast blink | Ready to crank: watching the battery voltage. Start the engine now. |
+| Blink code 13 | Ready to crank: watching the battery voltage. Start the engine now. One long blink (1 s), a 1 s pause, three short blinks half a second apart, a 2 s pause, then it repeats. |
 | Heartbeat | Recording the drive. |
 
-Starting the engine during the fast blink records the battery check: resting voltage,
+Starting the engine during blink code 13 records the battery check: resting voltage,
 the lowest voltage while cranking and how long it cranked. Starting it sooner is fine,
 the drive is still recorded, it just may miss the crank. Key on without starting the
 engine (10 minutes, or the key turned off again) is not kept.
+
+The dip while cranking can knock the adapter out for a few seconds (CAN ERROR, a reset,
+or USB dropping). The logger carries on through that for up to 15 seconds
+(`crank_ride_through_s`), setting the adapter up again as needed, and marks the gap as
+"lost contact during the crank" in the report. A recording whose voltage dipped like a
+crank is kept even if the adapter never came back.
 
 ### Finishing the survey with a driveway idle
 
