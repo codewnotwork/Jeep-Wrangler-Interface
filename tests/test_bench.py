@@ -339,10 +339,13 @@ def test_firmware_runs_with_stand_in_hardware(monkeypatch):
             raise Stop
         return clock["t"]
 
+    lights: list[bytes] = []
     mods = {
-        "board": types.SimpleNamespace(CAN_CS=object(), SPI=lambda: object(), NEOPIXEL=None),
+        "board": types.SimpleNamespace(CAN_CS=object(), SPI=lambda: object(), NEOPIXEL=object(),
+                                       NEOPIXEL_POWER=object()),
+        "neopixel_write": types.SimpleNamespace(neopixel_write=lambda pin, buf: lights.append(bytes(buf))),
         "usb_cdc": types.SimpleNamespace(data=ser),
-        "digitalio": types.SimpleNamespace(DigitalInOut=lambda pin: types.SimpleNamespace(switch_to_output=lambda: None)),
+        "digitalio": types.SimpleNamespace(DigitalInOut=lambda pin: types.SimpleNamespace(switch_to_output=lambda **kw: None)),
         "adafruit_mcp2515": types.SimpleNamespace(MCP2515=MCP2515),
         "adafruit_mcp2515.canio": types.SimpleNamespace(Message=Msg),
         "guard": G,
@@ -350,7 +353,6 @@ def test_firmware_runs_with_stand_in_hardware(monkeypatch):
     }
     for name, mod in mods.items():
         monkeypatch.setitem(sys.modules, name, mod)
-    monkeypatch.delitem(sys.modules, "neopixel", raising=False)
 
     req = isotp.single(b"\x01\x0c")
     script += [
@@ -376,3 +378,5 @@ def test_firmware_runs_with_stand_in_hardware(monkeypatch):
     assert "OK armed" in text and "REFUSED the bench only sends replies" in text
     assert "REFUSED tripped" in text and "press the board's reset button" in text
     assert buses[-1].silent  # back to listen-only
+    # status light (GRB, dimmed): blue while listening, then green when armed, then red when tripped
+    assert lights[0] == bytes((0, 0, 25)) and bytes((25, 0, 0)) in lights and lights[-1] == bytes((0, 25, 0))
