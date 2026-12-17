@@ -380,3 +380,14 @@ def test_firmware_runs_with_stand_in_hardware(monkeypatch):
     assert buses[-1].silent  # back to listen-only
     # status light (GRB, dimmed): blue while listening, then green when armed, then red when tripped
     assert lights[0] == bytes((0, 0, 25)) and bytes((25, 0, 0)) in lights and lights[-1] == bytes((0, 25, 0))
+
+
+def test_bench_files_copies_program_and_libraries(tmp_path):
+    from wrangler_obd.bench.cli import install
+    (tmp_path / "lib" / "adafruit_mcp2515").mkdir(parents=True)
+    (tmp_path / "lib" / "adafruit_mcp2515" / "__init__.mpy").write_bytes(b"old")  # stale bundle copy
+    assert install(tmp_path, echo=lambda s: None) == 0
+    for name in ("code.py", "boot.py", "guard.py", "lib/adafruit_mcp2515/__init__.py",
+                 "lib/adafruit_mcp2515/canio/__init__.py", "lib/adafruit_bus_device/spi_device.py"):
+        assert (tmp_path / name).exists(), name
+    assert not (tmp_path / "lib" / "adafruit_mcp2515" / "__init__.mpy").exists()

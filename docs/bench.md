@@ -45,10 +45,11 @@ so nothing else powers it.
    (the .UF2 file).
 2. Plug the Feather into the PC, hold BOOT and press RESET (or double-press RESET).
    A drive called RPI-RP2 appears. Drag the .UF2 onto it. It restarts as CIRCUITPY.
-3. From Adafruit's guide page "CAN Bus Test" for this board, click "Download Project
-   Bundle", unzip it, and copy its `lib` folder onto CIRCUITPY.
-4. Double-click `Gauge Bench - copy program to board.bat` (or run
-   `wrangler-obd bench-files`). It copies `code.py`, `boot.py` and `guard.py`.
+3. Double-click `Gauge Bench - copy program to board.bat` (or run
+   `wrangler-obd bench-files`). It copies `code.py`, `boot.py`, `guard.py` and the two
+   libraries the board needs (`lib/adafruit_mcp2515`, `lib/adafruit_bus_device`). No
+   download from Adafruit is needed.
+4. If Windows asks whether to replace files on CIRCUITPY, say yes.
 5. Press RESET once. The light on the board turns blue: listening.
 
 Light colors: blue = listening, green = answering as the engine computer, red =

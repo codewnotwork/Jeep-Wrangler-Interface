@@ -23,7 +23,7 @@ wrangler-app = "wrangler_obd.app:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-wrangler_obd = ["app.html", "pi/*", "bench/feather/*"]
+wrangler_obd = ["app.html", "pi/*", "bench/feather/*", "bench/feather/lib/*/*", "bench/feather/lib/*/*/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
