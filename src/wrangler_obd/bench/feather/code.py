@@ -37,9 +37,20 @@ cs = DigitalInOut(board.CAN_CS)
 cs.switch_to_output()
 spi = board.SPI()
 
+# Status light. Uses CircuitPython's built-in neopixel_write, so no extra library
+# file is needed on the board. The light only shows what the guard decided.
+pixel = None
 try:
-    import neopixel
-    pixel = neopixel.NeoPixel(board.NEOPIXEL, 1, brightness=0.1)
+    import neopixel_write
+    if getattr(board, "NEOPIXEL_POWER", None) is not None:
+        _pixel_power = DigitalInOut(board.NEOPIXEL_POWER)
+        _pixel_power.switch_to_output(value=True)
+    _pixel_pin = DigitalInOut(board.NEOPIXEL)
+    _pixel_pin.switch_to_output()
+
+    def pixel(rgb):
+        # GRB order, dimmed to a tenth so it doesn't dazzle
+        neopixel_write.neopixel_write(_pixel_pin, bytearray((rgb[1] // 10, rgb[0] // 10, rgb[2] // 10)))
 except Exception:  # the light is only a nicety
     pixel = None
 
@@ -58,7 +69,7 @@ def open_bus(silent):
 
 def show(g):
     if pixel is not None:
-        pixel[0] = COLORS.get(g.state, (255, 255, 255))
+        pixel(COLORS.get(g.state, (255, 255, 255)))
     say("STATE " + g.state + " " + g.reason)
 
 

@@ -17,8 +17,10 @@ FEATHER_FILES = Path(__file__).parent / "feather"
 #: Files that go on the CIRCUITPY drive, from this package.
 BOARD_FILES = {"code.py": FEATHER_FILES / "code.py", "boot.py": FEATHER_FILES / "boot.py",
                "guard.py": Path(__file__).parent / "guard.py"}
-#: Libraries the firmware needs in CIRCUITPY/lib (from the Adafruit CircuitPython bundle).
-LIBRARIES = ["adafruit_mcp2515", "adafruit_bus_device"]  # neopixel.mpy is optional (status light)
+#: Libraries the firmware needs in CIRCUITPY/lib. Shipped here as .py source (MIT, from
+#: Adafruit), so they work on any CircuitPython version and no bundle download is needed.
+LIBRARIES = ["adafruit_mcp2515", "adafruit_bus_device"]
+LIB_FILES = FEATHER_FILES / "lib"
 
 
 def default_out() -> Path:
@@ -42,9 +44,16 @@ def install(drive: Path, echo=print) -> int:
         shutil.copyfile(src, drive / name)
         echo(f"Copied {name}")
     lib = drive / "lib"
-    missing = [name for name in LIBRARIES if not (lib / name).exists()]
+    lib.mkdir(exist_ok=True)
+    for name in LIBRARIES:
+        # an .mpy copy from a bundle would be found first and may not match this
+        # CircuitPython version, so the source copy replaces any older one
+        shutil.rmtree(lib / name, ignore_errors=True)
+        shutil.copytree(LIB_FILES / name, lib / name, ignore=shutil.ignore_patterns("__pycache__", "LICENSE"))
+        echo(f"Copied lib/{name}")
+    missing = [name for name in LIBRARIES if not (lib / name / "__init__.py").exists()]
     if missing:
-        echo("Still needed in CIRCUITPY/lib (from the Adafruit CircuitPython bundle): " + ", ".join(missing))
+        echo("Could not copy to CIRCUITPY/lib: " + ", ".join(missing) + ". Is the drive full or read-only?")
         return 1
     echo("Done. Press the board's reset button once so the new boot.py takes effect.")
     return 0
