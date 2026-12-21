@@ -59,6 +59,26 @@ def install(drive: Path, echo=print) -> int:
     return 0
 
 
+def run_script(lines, bench, stop, echo=print, sleep=time.sleep) -> None:
+    """Run bench commands from a script. ``wait <seconds>`` pauses; # starts a comment."""
+    for raw in lines:
+        line = raw.split("#", 1)[0].strip()
+        if not line or stop.is_set():
+            continue
+        if line.lower() in ("quit", "exit", "q"):
+            break
+        parts = line.split()
+        if parts[0].lower() == "wait" and len(parts) == 2:
+            end = time.monotonic() + float(parts[1])
+            while time.monotonic() < end and not stop.is_set():
+                sleep(min(0.2, max(0.0, end - time.monotonic())))
+            continue
+        echo("> " + line)
+        reply = bench.command(line)
+        if reply:
+            echo(reply)
+
+
 def main(args) -> int:
     if args.command == "bench-files":
         drive = Path(args.drive) if args.drive else find_circuitpy()
@@ -84,6 +104,10 @@ def main(args) -> int:
 
     stop = threading.Event()
 
+    def scripted() -> None:
+        run_script(Path(args.script).read_text(encoding="utf-8").splitlines(), bench, stop)
+        stop.set()
+
     def keyboard() -> None:
         for line in sys.stdin:
             line = line.strip()
@@ -94,7 +118,7 @@ def main(args) -> int:
                 print(reply, flush=True)
         stop.set()
 
-    threading.Thread(target=keyboard, daemon=True).start()
+    threading.Thread(target=scripted if getattr(args, "script", None) else keyboard, daemon=True).start()
     try:
         bench.run(stop.is_set)
     except KeyboardInterrupt:

@@ -361,18 +361,25 @@ def test_firmware_runs_with_stand_in_hardware(monkeypatch):
         (1.0, "pc", "ARM"),                        # too early: refused
         (1.1, "pc", "T 7E8 04410c0ac8000000"),     # not armed: refused
         (3.5, "pc", "ARM"),
+        (3.55, "pc", "A 02010c 04410c1000000000"),  # a ready answer in the table
         (3.6, "pc", "T 7E8 04410c0ac8000000"),
+        (3.65, "bus", (0x7DF, req)),               # answered by the board itself, at once
+        (3.66, "bus", (0x7DF, isotp.single(b"\x01\x0d"))),  # not in the table: left to the PC
+        (3.67, "pc", "A 02010d 0941"),             # longer than a frame: refused
         (3.7, "pc", "T 7E0 0201000000000000"),     # a request: never sent
         (4.0, "pc", "PING"),
         (5.0, "bus", (0x7E8, bytes(8))),           # someone else answers: trip
         (5.5, "pc", "T 7E8 04410c0ac8000000"),     # refused after the trip
+        (5.6, "bus", (0x7DF, req)),                # and the table is not used once tripped
         (6.0, "pc", "ARM"),                        # refused until reset
     ]
     src = Path(BOARD_FILES["code.py"]).read_text()
     with pytest.raises(Stop):
         exec(compile(src, "code.py", "exec"), {"__name__": "__main__"})
 
-    assert wire == [(0x7E8, bytes.fromhex("04410c0ac8000000"))]
+    assert wire == [(0x7E8, bytes.fromhex("04410c0ac8000000")), (0x7E8, bytes.fromhex("04410c1000000000"))]
+    heard = [line for line in out if line.startswith("R ")]
+    assert heard[1].endswith(" A") and not heard[2].endswith(" A") and not heard[-1].endswith(" A")
     text = "\n".join(out)
     assert out[0].startswith("HELLO wrangler-bench")
     assert "REFUSED still listening" in text and "REFUSED not armed" in text
@@ -404,3 +411,102 @@ def test_gauge_protocol_scan_29_bit_frames_do_not_block_arming():
     g2.heard(0x18DAF110, True, 0.1)  # a 29-bit reply to the tester: a real computer
     g2.heard(0x7DF, False, 0.2)
     assert "not the bench" in g2.why_not(4.0)
+
+
+class TableBoard(FakeBoard):
+    """Like feather/code.py version 2: answers from the table the PC loads, by itself."""
+
+    def __init__(self, clock):
+        super().__init__(clock)
+        self.table: dict[str, bytes] = {}
+
+    def bus(self, can_id, data):
+        now = self.clock()
+        n = data[0]
+        reply = self.table.get(data[: n + 1].hex()) if n <= 7 else None
+        if self.guard.state == G.ARMED and reply is not None:
+            self.wire.append((0x7E8, reply))
+            self.events.append(Event("frame", now, can_id, False, data, answered=True))
+        else:
+            super().bus(can_id, data)
+
+    def send(self, line):
+        cmd, *rest = line.split()
+        if cmd == "PING":
+            self.guard.checkin(self.clock())
+            self.events.append(Event("pong", text=f"wrangler-bench 2 {self.guard.state}"))
+        elif cmd == "A":
+            if len(rest) == 1:
+                self.table.pop(rest[0], None)
+            else:
+                self.table[rest[0]] = bytes.fromhex(rest[1])
+        else:
+            super().send(line)
+
+
+def test_board_answers_simple_requests_itself_and_keeps_up_with_changes(tmp_path):
+    clock = Clock()
+    board = TableBoard(clock)
+    bench = Bench(board, out_dir=tmp_path, echo=lambda s: None, clock=clock)
+    board.bus(0x7DF, isotp.single(b"\x01\x00"))
+    run(bench, clock, 3.6)
+    assert bench.state == G.ARMED and board.table["02010c"] == isotp.single(bytes([0x41, 0x0C, 0x0A, 0xC8]))
+    assert "0104" not in board.table and "0103" in board.table   # never clear codes on its own
+
+    # an rpm request: answered by the board, not sent again by the PC
+    board.wire.clear()
+    board.bus(0x7DF, isotp.single(b"\x01\x0c"))
+    run(bench, clock, 0.1)
+    assert board.wire == [(0x7E8, isotp.single(bytes([0x41, 0x0C, 0x0A, 0xC8])))]
+
+    # a change at the keyboard reaches the board's table
+    bench.command("set rpm 1500")
+    bench.command("codes P0456")
+    run(bench, clock, 0.1)
+    assert board.table["02010c"][:5] == bytes([4, 0x41, 0x0C, 0x17, 0x70])
+    assert board.table["0103"][:5] == bytes([4, 0x43, 0x01, 0x04, 0x56])
+
+    # clearing codes goes through the PC, and the table follows
+    board.wire.clear()
+    board.bus(0x7DF, isotp.single(b"\x04"))
+    run(bench, clock, 0.1)
+    assert board.wire == [(0x7E8, isotp.single(b"\x44"))]
+    assert board.table["0103"][:3] == bytes([2, 0x43, 0x00])
+
+    # a repeat straight after is counted
+    board.bus(0x7DF, isotp.single(b"\x01\x0d"))
+    board.bus(0x7DF, isotp.single(b"\x01\x0d"))
+    run(bench, clock, 0.1)
+    s = bench.close()
+    assert s["answered_by_board"] >= 3 and s["repeats_within_250ms"] == 1
+    rows = list(csv.reader(open(tmp_path / "requests.csv", encoding="utf-8")))
+    assert any(r[2] == "010c" and r[4] == "answered by the board" for r in rows)
+
+
+def test_old_board_program_still_works_and_says_to_update(tmp_path):
+    clock = Clock()
+    board = FakeBoard(clock)   # version 1: no table
+    msgs = []
+    bench = Bench(board, out_dir=tmp_path, echo=msgs.append, clock=clock)
+    run(bench, clock, 1.1)
+    assert any("older bench program" in m for m in msgs)
+    bench.close()
+
+
+def test_bench_script_runs_commands_and_waits():
+    import threading
+
+    from wrangler_obd.bench.cli import run_script
+
+    class B:
+        def __init__(self):
+            self.done = []
+
+        def command(self, line):
+            self.done.append(line)
+            return "ok"
+
+    b, said, slept = B(), [], []
+    run_script(["set rpm 2000  # first", "", "wait 0", "mark rpm 2000", "quit", "set rpm 9"],
+               b, threading.Event(), echo=said.append, sleep=slept.append)
+    assert b.done == ["set rpm 2000", "mark rpm 2000"] and "> set rpm 2000" in said

@@ -70,3 +70,29 @@ tripped (something else answered; press RESET).
 The bench starts at a warm idle based on the truck's real answers (the same 41
 standard readings, no MAF sensor). Manufacturer items (service 22, such as B010) only
 answer after a `3E 01` wake-up, the same as the truck.
+
+**Fast answers.** A scan tool waits only about 50 ms for an answer before asking
+again, and a trip over USB to the PC can take longer. So the PC keeps the board loaded
+with ready one-frame answers (every Mode 01 reading, the code lists 03/07/0A, the
+"supported" lists) and the board answers those itself, at once. Long replies (VIN),
+clearing codes (04), wake-ups and manufacturer items still go through the PC. `set`,
+`raw` and `codes` update the board's table within a fraction of a second. In
+`requests.csv` the note "answered by the board" marks these, and `summary.md` counts
+how often the gauge asked the same thing again within 0.25 s. After updating the app,
+run `Gauge Bench - copy program to board.bat` once so the board has the new program;
+with the old one everything still works, only slower, and the window says so.
+
+**Scripts.** `wrangler-obd bench --script steps.txt` runs commands from a file instead
+of the keyboard, one per line, with `wait <seconds>` between them and `#` for comments.
+The session ends when the script does. Handy for sweeping a reading while you watch
+the gauge, for example:
+
+```
+mark sweep coolant
+set coolant_temp 40
+wait 10
+set coolant_temp 90
+wait 10
+set coolant_temp 120
+wait 10
+```

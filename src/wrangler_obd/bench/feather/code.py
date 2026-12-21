@@ -1,8 +1,12 @@
 # Wrangler bench firmware for the Adafruit RP2040 CAN Bus Feather (CircuitPython).
 #
-# The board is a dumb bridge between the CAN bus and the PC: it reports every
-# frame it hears, and sends the reply frames the PC asks for. All the "engine
-# computer" logic lives in the PC program (wrangler-obd bench).
+# The board is a bridge between the CAN bus and the PC: it reports every frame it
+# hears, and sends the reply frames the PC asks for. All the "engine computer"
+# logic lives in the PC program (wrangler-obd bench). So that simple requests are
+# answered as fast as a real engine computer would (well inside the 50 ms a scan
+# tool waits), the PC also loads the board with a table of ready-made one-frame
+# answers ("A" lines). The board answers those itself, straight away, and marks the
+# request it reports with " A" so the PC knows not to answer it a second time.
 #
 # Safety (see guard.py): it starts listening (it acknowledges frames, as every
 # CAN node does, but sends no messages) and only starts answering when the
@@ -12,11 +16,15 @@
 #
 # Lines to the PC (second USB serial port):
 #   HELLO wrangler-bench <version>
-#   R <seconds> <id hex, x prefix if 29-bit> <data hex>     a frame heard
+#   R <seconds> <id hex, x prefix if 29-bit> <data hex> [A]   a frame heard (A: answered from the table)
 #   STATE <listening|armed|tripped> <reason>
 #   OK <what> / REFUSED <why>
 # Lines from the PC:
 #   PING, ARM, SAFE, T <id hex> <data hex>
+#   A <request hex> <reply frame hex>    put a ready answer in the table (request = PCI byte
+#                                        plus payload, e.g. 02010c; reply = the whole frame)
+#   A <request hex>                      take it out again
+#   ACLEAR                               empty the table
 
 import time
 
@@ -30,7 +38,9 @@ from adafruit_mcp2515.canio import Message
 
 import guard as G
 
-VERSION = "1"
+VERSION = "2"
+REPLY_ID = 0x7E8  # the engine computer's reply address, the only one the table answers on
+TABLE_MAX = 128
 BAUD = 500000  # the 2010 JK's diagnostic bus: 11-bit CAN at 500 kbaud
 
 ser = usb_cdc.data
@@ -54,6 +64,20 @@ try:
         neopixel_write.neopixel_write(_pixel_pin, bytearray((rgb[1] // 10, rgb[0] // 10, rgb[2] // 10)))
 except Exception:  # the light is only a nicety
     pixel = None
+
+# Ready answers from the PC: request (PCI byte + payload, hex) -> reply frame (bytes).
+auto = {}
+
+
+def request_key(data):
+    """The table key for a single-frame request, or None for anything else."""
+    if not data:
+        return None
+    n = data[0]
+    if n < 1 or n > 7 or n + 1 > len(data):
+        return None
+    return hexlify(bytes(data[: n + 1])).decode()
+
 
 COLORS = {G.LISTENING: (0, 0, 255), G.ARMED: (0, 255, 0), G.TRIPPED: (255, 0, 0)}
 
@@ -133,6 +157,23 @@ def handle(line, now):
                 bus.send(Message(id=can_id, data=data, extended=False))
             except RuntimeError as exc:
                 say("REFUSED send failed: " + str(exc))
+    elif cmd == "A":
+        if len(parts) == 2:
+            auto.pop(parts[1].lower(), None)
+            return
+        if len(parts) != 3:
+            say("REFUSED usage: A <request> [<reply frame>]")
+            return
+        reply = unhexlify(parts[2])
+        if len(reply) > 8:
+            say("REFUSED a table answer is one frame")
+        elif len(auto) >= TABLE_MAX and parts[1].lower() not in auto:
+            say("REFUSED table full")
+        else:
+            auto[parts[1].lower()] = reply
+    elif cmd == "ACLEAR":
+        auto.clear()
+        say("OK table cleared")
     else:
         say("REFUSED unknown command " + cmd)
 
@@ -145,10 +186,22 @@ while True:
             break
         ext = bool(getattr(msg, "extended", False))
         data = getattr(msg, "data", b"") or b""
-        say("R %.4f %s%X %s" % (now, "x" if ext else "", msg.id, hexlify(data).decode()))
         if g.heard(msg.id, ext, now):
+            say("R %.4f %s%X %s" % (now, "x" if ext else "", msg.id, hexlify(data).decode()))
             go_silent("")
             say("REFUSED tripped: " + g.reason)
+            continue
+        answered = ""
+        if (not ext and g.state == G.ARMED and msg.id in (G.FUNCTIONAL, 0x7E0)
+                and G.may_send(REPLY_ID)):
+            reply = auto.get(request_key(data))
+            if reply is not None:
+                try:
+                    bus.send(Message(id=REPLY_ID, data=reply, extended=False))
+                    answered = " A"
+                except RuntimeError:
+                    pass  # the PC sees no " A" and answers it instead
+        say("R %.4f %s%X %s%s" % (now, "x" if ext else "", msg.id, hexlify(data).decode(), answered))
     if g.check_quiet(now):
         go_silent("the PC stopped checking in")
     if ser is not None and ser.in_waiting:
