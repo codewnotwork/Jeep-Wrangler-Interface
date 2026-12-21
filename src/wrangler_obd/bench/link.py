@@ -19,6 +19,7 @@ class Event:
     extended: bool = False
     data: bytes = b""
     text: str = ""
+    answered: bool = False  #: the board already answered this request from its table
 
 
 def parse(line: str) -> Event:
@@ -28,7 +29,8 @@ def parse(line: str) -> Event:
         ident = parts[2]
         ext = ident.startswith("x")
         data = bytes.fromhex(parts[3]) if len(parts) > 3 and parts[3] else b""
-        return Event("frame", float(parts[1]), int(ident.lstrip("x"), 16), ext, data)
+        answered = len(parts) > 4 and parts[4] == "A"
+        return Event("frame", float(parts[1]), int(ident.lstrip("x"), 16), ext, data, answered=answered)
     rest = line.strip()[len(head):].strip()
     kinds = {"STATE": "state", "OK": "ok", "REFUSED": "refused", "HELLO": "hello", "PONG": "pong"}
     return Event(kinds.get(head, "text"), text=rest if head in kinds else line.strip())

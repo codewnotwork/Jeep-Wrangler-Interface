@@ -355,6 +355,8 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("bench", help="desk test bench: answer an OBD gauge as the Jeep's engine computer and log what it asks (never on the truck)")
     p.add_argument("--board", help="the bench Feather's COM port (default: find it)")
     p.add_argument("--out", help="folder for requests.csv and summary.md (default: Documents/jeep-data/bench-<date>)")
+    p.add_argument("--script", help="a text file of bench commands to run in order instead of typing them "
+                   "('wait 10' pauses 10 s); the session ends when the script does")
     p = sub.add_parser("bench-files", help="copy the bench program onto the Feather's CIRCUITPY drive")
     p.add_argument("--drive", help="the CIRCUITPY drive, e.g. E:\\ (default: find it)")
     p = sub.add_parser("clear", help="clear trouble codes and turn off the check engine light")

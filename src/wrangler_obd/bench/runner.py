@@ -4,6 +4,12 @@ Every request the gauge makes is written to ``requests.csv`` with the time,
 the request and the reply. ``summary.md`` / ``summary.json`` (written when the
 session ends) list each kind of request, how many times it was asked and how
 often. That is the raw material for working out what the gauge does.
+
+Speed matters: a scan tool waits only about 50 ms for an answer before it asks
+again, and a round trip over USB to this program can take longer. So the bench
+keeps the board loaded with a table of ready one-frame answers (every Mode 01
+reading, the trouble-code lists...) and the board answers those itself, at once.
+Anything else (long replies, clearing codes, manufacturer items) still comes here.
 """
 
 from __future__ import annotations
@@ -23,6 +29,13 @@ from .link import Event
 PING_EVERY = 1.0
 ARM_EVERY = 1.0
 FC_WAIT = 1.0
+REPEAT_S = 0.25   # the same request again this soon counts as a repeat (a retry, or asking twice)
+TABLE_VERSION = 2  # board program version that answers from a table
+
+
+def request_key(payload: bytes) -> str:
+    """The board's table key for a request: its single-frame PCI byte plus payload, hex."""
+    return bytes([len(payload), *payload]).hex()
 
 
 def refuse_on_pi() -> str:
@@ -70,6 +83,12 @@ class Bench:
         self.unanswered: dict[str, int] = defaultdict(int)
         self.markers: list[dict] = []
         self.order: list[str] = []      # first 200 requests in order, for the start-up sequence
+        self.repeats = 0                # requests that repeat the one just before within REPEAT_S
+        self.by_board = 0               # requests the board answered from its table
+        self._prev: tuple[str, float] = ("", -1e9)
+        self.board_version = 0
+        self._table_sent: dict[str, str] = {}
+        self._table_dirty = True
         if self.out_dir:
             self.out_dir.mkdir(parents=True, exist_ok=True)
             self._csv = open(self.out_dir / "requests.csv", "w", newline="", encoding="utf-8")
@@ -89,6 +108,8 @@ class Bench:
         if self.state == guard.LISTENING and now - self._last_arm >= ARM_EVERY:
             self.link.send("ARM")
             self._last_arm = now
+        if self._table_dirty and self.board_version >= TABLE_VERSION:
+            self.sync_table()
         if self._tx and now - self._tx_since > FC_WAIT:
             self._log("", "", "gauge never sent flow control; dropped the rest of the reply")
             self._tx = []
@@ -116,10 +137,46 @@ class Bench:
             elif ev.text != self._last_refusal:
                 self.echo("Waiting: " + ev.text)
             self._last_refusal = ev.text
-        elif ev.kind == "pong":
+        elif ev.kind in ("pong", "hello"):
             parts = ev.text.split()
-            if len(parts) >= 3 and parts[2] != self.state:
+            version = int(parts[1]) if len(parts) >= 2 and parts[1].isdigit() else 0
+            if ev.kind == "hello":
+                self._table_sent = {}   # the board restarted with an empty table
+                self._table_dirty = True
+            if version != self.board_version:
+                self.board_version = version
+                self._table_dirty = True
+                if version < TABLE_VERSION:
+                    self.echo("Note: the board has an older bench program, so every answer goes through the PC "
+                              "and may be slow. Run 'Gauge Bench - copy program to board' to update it.")
+            if ev.kind == "pong" and len(parts) >= 3 and parts[2] != self.state:
                 self.state = parts[2]
+
+    # -- the board's table of ready answers --------------------------------------
+    def table(self) -> dict[str, str]:
+        """Every one-frame answer the board can give by itself: request key -> reply frame (hex).
+        Only requests whose answer has no side effects (so not 04, 3E or 22)."""
+        asks = [bytes([0x01, pid]) for pid in sorted(self.ecu.mode01)]
+        asks += [bytes([0x01, base]) for base in range(0, 0x100, 0x20)]
+        asks += [b"\x03", b"\x07", b"\x0a", b"\x09\x00"]
+        out = {}
+        for ask in asks:
+            reply = self.ecu.answer(ask, True)
+            if reply is not None and len(reply) <= 7:
+                out[request_key(ask)] = isotp.single(reply).hex()
+        return out
+
+    def sync_table(self) -> None:
+        """Send the board only what changed since last time."""
+        want = self.table()
+        for key in [k for k in self._table_sent if k not in want]:
+            self.link.send(f"A {key}")
+            del self._table_sent[key]
+        for key, frame in want.items():
+            if self._table_sent.get(key) != frame:
+                self.link.send(f"A {key} {frame}")
+                self._table_sent[key] = frame
+        self._table_dirty = False
 
     # -- frames ----------------------------------------------------------------
     def _frame(self, ev: Event) -> None:
@@ -143,11 +200,17 @@ class Bench:
             return
         if payload is None:
             return
-        self._request(ev.can_id, payload, functional, t)
+        self._request(ev.can_id, payload, functional, t, ev.answered)
 
-    def _request(self, can_id: int, payload: bytes, functional: bool, t: float) -> None:
+    def _request(self, can_id: int, payload: bytes, functional: bool, t: float, answered: bool = False) -> None:
         key = describe(payload)
         self._count(key, t)
+        if answered:
+            # the board already sent this from its table; log what it sent
+            self.by_board += 1
+            reply = self.ecu.answer(payload, functional)
+            self._log(f"{can_id:X}", payload.hex(), reply.hex() if reply else "", "answered by the board")
+            return
         if self.state != guard.ARMED:
             self._log(f"{can_id:X}", payload.hex(), f"not answered: board is {self.state}")
             return
@@ -156,6 +219,7 @@ class Bench:
             self.unanswered[key] += 1
             self._log(f"{can_id:X}", payload.hex(), "no reply (the truck would not answer either)")
             return
+        self._table_dirty = True  # e.g. clearing codes changes the 03 and 01 01 answers
         frames = isotp.segment(reply)
         self._send(frames[0])
         if len(frames) > 1:
@@ -185,6 +249,10 @@ class Bench:
         self.link.send(f"T {ENGINE_REPLY:X} {frame.hex()}")
 
     def _count(self, key: str, t: float) -> None:
+        prev_key, prev_t = self._prev
+        if key == prev_key and t - prev_t <= REPEAT_S:
+            self.repeats += 1
+        self._prev = (key, t)
         self.counts[key] += 1
         self.first_seen.setdefault(key, t)
         self.last_seen[key] = t
@@ -213,6 +281,7 @@ class Bench:
     )
 
     def command(self, line: str) -> str:
+        self._table_dirty = True
         parts = line.split()
         if not parts:
             return ""
@@ -242,6 +311,8 @@ class Bench:
                 return f"marked: {note}"
             if cmd == "stats":
                 return self.stats_text()
+            if cmd == "wait" and len(args) == 1:
+                return ""   # only means something in a script (see cli.py)
         except (KeyError, ValueError) as exc:
             return f"Not done: {exc}"
         return "Not understood. Type help for the list."
@@ -256,12 +327,17 @@ class Bench:
                 "first_s": round(self.first_seen[key], 3),
                 "every_s": round(span / (n - 1), 3) if n > 1 else None,
             })
+        total = sum(self.counts.values())
         return {"duration_s": round(self.clock() - self.t0, 1), "requests": rows,
+                "total_requests": total, "answered_by_board": self.by_board,
+                "repeats_within_250ms": self.repeats,
                 "start_order": self.order, "markers": self.markers, "final_state": self.state}
 
     def stats_text(self) -> str:
         s = self.summary()
-        lines = [f"{len(s['requests'])} kinds of request in {s['duration_s']} s:"]
+        lines = [f"{len(s['requests'])} kinds of request in {s['duration_s']} s "
+                 f"({s['total_requests']} in all, {s['answered_by_board']} answered by the board, "
+                 f"{s['repeats_within_250ms']} repeats):"]
         for r in s["requests"]:
             every = f"every {r['every_s']} s" if r["every_s"] else "once"
             lines.append(f"  {r['request']:14} x{r['count']:<5} {every}")
@@ -278,6 +354,8 @@ class Bench:
         if self.out_dir:
             (self.out_dir / "summary.json").write_text(json.dumps(s, indent=2), encoding="utf-8")
             md = ["# Bench session", "", f"Duration: {s['duration_s']} s", "",
+                  f"Requests: {s['total_requests']}, answered straight from the board: {s['answered_by_board']}, "
+                  f"same request again within 0.25 s: {s['repeats_within_250ms']}", "",
                   "| Request | Count | Every (s) | First at (s) | Not answered |", "|---|---|---|---|---|"]
             for r in s["requests"]:
                 md.append(f"| {r['request']} | {r['count']} | {r['every_s'] or ''} | {r['first_s']} | {r['unanswered']} |")
