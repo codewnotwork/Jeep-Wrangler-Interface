@@ -225,7 +225,9 @@ class SimulatedTransport:
         #: Modules that answer diagnostic requests (request id -> reply id). The transmission
         #: computer sits where the active vehicle profile says (7E1 Jeep, 7E2 Trax).
         self.trans = vehicles.current().transmission
-        self.modules = {0x7E0: 0x7E8, self.trans: self.trans + 8, 0x740: 0x748}
+        self.modules = {0x7E0: 0x7E8, self.trans: self.trans + 8, 0x740: 0x748, 0x241: 0x641}
+        #: The adapter's reply filter (ATCRA); None: automatic (request + 8).
+        self.cra: int | None = None
         self._supported = {p.pid for p in PIDS.values()} | {0x01, 0x03}
         #: Modules woken with tester present (3E 01) since the last adapter reset.
         self.woken: set[int] = set()
@@ -411,7 +413,17 @@ class SimulatedTransport:
             (0x7E0, 0x22, 0x9E20): [0x12, 0x34],                       # a setting that never changes
             (0x740, 0x22, 0x1200): [0x01],                             # start of a block
             (0x740, 0x22, 0x1234): [int(coolant) + 40],                # a body module item
+            # Laid out like the 12/15 drive (OBDb set): fuel mass cyl 1 /64, injector raw count,
+            # odometer x 8.192 mi, fine MAP /5 kPa.
+            (0x7E0, 0x22, 0x0255): [0x03, 0xF4],
+            (0x7E0, 0x22, 0x0234): [0x02, 0x45],
+            (0x7E0, 0x22, 0x043B): [0x33, 0xC5],
+            (0x7E0, 0x22, 0x0174): [0x00, 0xBE],
+            # Trax tire pressure, front left: kPa x 16, from the tire module (asked at 241, answers on 641).
+            (0x241, 0x22, 0x5005): list(round(230 * 16).to_bytes(2, "big")),
         }
+        if self.header == 0x241 and self.cra != 0x641:
+            return "NO DATA"  # the answer comes on 641: an adapter listening on 249 never sees it
         if self.header == 0x7E0 and service == 0x22 and ident >> 8 == 0xB0:
             # The B0xx block (live readings) like the truck: only after a wake-up (3E 01).
             # B010 is the transmission fluid temperature, two bytes on a 12-count grid: raw / 64 = °F
@@ -426,6 +438,7 @@ class SimulatedTransport:
             items[(0x7E0, 0x22, 0xB012)] = list(max(0, int(now["rpm"] * 4)).to_bytes(2, "big"))  # rpm x 4
             items[(0x7E0, 0x22, 0xB013)] = list(round(now["speed"] / 1.609344 * 128).to_bytes(2, "big"))  # mph x 128
             items[(0x7E0, 0x22, 0xB015)] = [simulated_gear(now["speed"])]
+            items[(0x7E0, 0x22, 0xB028)] = list((-200).to_bytes(2, "big", signed=True))  # converter slip, rpm
         data = items.get((self.header, service, ident))
         if data is None:
             if self.header == 0x740 and service == 0x21:
@@ -437,6 +450,7 @@ class SimulatedTransport:
         if cmd in ("Z", "WS"):
             self.echo, self.spaces = True, True
             self.header = 0x7DF
+            self.cra = None
             return "\r\rELM327 v1.5"
         if cmd == "I":
             return "ELM327 v1.5"
@@ -456,6 +470,9 @@ class SimulatedTransport:
             return "OK"
         if cmd in ("H0", "H1"):
             self.headers = cmd == "H1"
+            return "OK"
+        if cmd.startswith("CRA"):
+            self.cra = int(cmd[3:], 16) if cmd[3:] else None
             return "OK"
         if cmd in ("L0", "L1") or cmd.startswith(("ST", "CRA", "CF", "CM", "FCS")):
             return "OK"

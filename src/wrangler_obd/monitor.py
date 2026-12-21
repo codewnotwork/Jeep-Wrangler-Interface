@@ -35,7 +35,7 @@ from .pids import PIDS, to_imperial
 from .transport import TransportError
 
 SLOW_EVERY = 10      #: slow readings are read on every Nth pass
-EXTRAS_EVERY = 20    #: Chrysler extras on every Nth pass (they need a module switch)
+EXTRAS_EVERY = 20    #: manufacturer extras: the usual pass interval (each one sets its own, ``Extra.every``)
 BUFFER = 40000       #: samples kept in memory for the dashboard
 CODE_CHECK_S = 30.0  #: how often the check engine light, code count and pending codes are read
 MIN_INTERVAL_S = 0.05
@@ -150,11 +150,11 @@ class Monitor:
 
     def _read_extras(self, found: list[extras.Extra]) -> dict[str, float]:
         values: dict[str, float] = {}
-        for module in sorted({e.module for e in found}):
-            with self.elm.ecu(module):
+        for module, reply in extras.modules(found):
+            with self.elm.ecu(module, reply):
                 extras.wake(self.elm)
                 for e in found:
-                    if e.module == module:
+                    if (e.module, e.reply) == (module, reply):
                         data = self.elm.read_data(e.service, e.ident)
                         value = e.decode(data) if data is not None else None
                         if value is not None:
@@ -198,8 +198,9 @@ class Monitor:
                         wanted = ["rpm"]
                     try:
                         values = {k: r.value for k, r in self.elm.read_pids(wanted).items()}
-                        if found and self.count % EXTRAS_EVERY == 0 and not focus:
-                            values.update(self._read_extras(found))
+                        reading_now = extras.due(found, self.count) if found and not focus else []
+                        if reading_now:
+                            values.update(self._read_extras(reading_now))
                     except (ElmError, TransportError) as exc:
                         if not self._ride_through(exc, tick):
                             raise
