@@ -8,19 +8,20 @@ dataclasses or f-string tricks.
 
 The rule:
 
-1. The board starts deaf and mute: listen-only, it does not even acknowledge
-   frames. It may be switched to answering ("armed") only after it has listened
+1. The board starts listening: it sends no messages (it only acknowledges
+   frames, as every CAN node does, which the gauge needs on a bench where
+   nothing else would). It may be switched to answering ("armed") only after it has listened
    for ``LISTEN_S`` seconds, heard at least one OBD request (the gauge asking),
    and heard nothing else at all: no engine computer answering and no other
    traffic. On a vehicle, the engine computer answers the gauge's first request
    within milliseconds, so arming is refused.
 2. While armed, hearing any reply from an engine-computer address, or any frame
    that is not an OBD request, means another computer is on the bus. The board
-   trips: it goes back to listen-only and stays there until it is reset.
+   trips: it stops answering and stays that way until it is reset.
 3. It only ever transmits on the reply addresses 7E8-7EF. It never sends a
    request, so it cannot ask anything of a real computer or command anything.
 4. If the PC program stops checking in for ``QUIET_S`` seconds while armed,
-   the board goes back to listen-only.
+   the board stops answering.
 """
 
 LISTENING = "listening"
@@ -34,9 +35,12 @@ FUNCTIONAL = 0x7DF
 
 
 def is_request(can_id, extended=False):
-    """An OBD request from a scan tool or gauge (functional 7DF or physical 7E0-7E7)."""
+    """A frame from a scan tool or gauge: functional 7DF or physical 7E0-7E7, or any
+    29-bit frame whose source address (low byte) is F1, the address OBD reserves for
+    external test equipment. A gauge's protocol scan sends 29-bit requests too, and
+    they must not count as "other traffic". Replies (to F1) are never requests."""
     if extended:
-        return can_id == 0x18DB33F1 or (can_id & 0xFFFF00FF) == 0x18DA00F1
+        return (can_id & 0xFF) == 0xF1 and not is_reply(can_id, True)
     return can_id == FUNCTIONAL or 0x7E0 <= can_id <= 0x7E7
 
 
