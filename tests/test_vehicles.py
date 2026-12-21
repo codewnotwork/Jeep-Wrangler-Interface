@@ -42,8 +42,10 @@ def test_trax_profile_reads_its_own_transmission_computer():
     vehicles.use("trax")
     elm = sim_elm()
     found = {x["key"]: x for x in extras.probe(elm)}
-    # Only the Trax candidate is asked for: none of the Jeep's Chrysler items.
-    assert set(found) == {"trans_temp"}
+    # Only the Trax candidates are asked for: none of the Jeep's Chrysler items. The simulator
+    # answers the fluid temperature and the front-left tire (on 641).
+    assert set(found) == {"trans_temp", "tire_fl"}
+    assert found["tire_fl"]["value"] == 230 and found["tire_fl"]["request"].startswith("241 ")
     assert found["trans_temp"]["request"] == "7E2 221940" and found["trans_temp"]["value"] == 86
     assert found["trans_temp"]["confirmed"] is False
     assert scan.address("trans") == 0x7E2 and scan.address("engine") == 0x7E0

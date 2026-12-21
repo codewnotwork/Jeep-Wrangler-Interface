@@ -75,8 +75,12 @@ of the Wrangler launcher. It is the same app with the Trax profile, so:
   apart from the Jeep's `Documents\jeep-data`;
 - reports name the Trax, and the transmission computer is asked for at **7E2** (GM's
   usual address) instead of the Jeep's 7E1;
-- the manufacturer readings tried are the Trax list in `extras.py` (for now only
-  transmission fluid temperature, `22 1940` on 7E2, **not yet confirmed on the car**);
+- the manufacturer readings tried are the Trax list in `extras.py`: transmission fluid
+  temperature (`22 1940` on 7E2), current gear, input shaft speed, converter slip, boost,
+  total knock retard, misfire counts, oil temperature and pressure, A/C pressure and the four
+  tire pressures (asked of the tire module at 241, which answers on 641). From the
+  [OBDb Chevrolet-Trax set](https://github.com/OBDb/Chevrolet-Trax) (CC BY-SA 4.0); **none
+  confirmed on the car yet**;
 - the In-Jeep logger tab is hidden until the drive receiver can tell two cars apart.
 
 On the command line, add `--vehicle trax` (for example
@@ -196,9 +200,14 @@ reliable evidence when the two disagree.
 
 Every `report` also tries a short list of Chrysler-specific requests and includes any the
 truck answers under "Manufacturer readings": transmission fluid temperature (three known
-variants), engine oil temperature and pressure, knock sensors and injector pulse widths.
-The identifiers come from the community [OBDb Wrangler JK signal set](https://github.com/OBDb/Jeep-Wrangler-JK)
-(CC BY-SA 4.0). That set spans every JK engine and year and its own test data shows a
+variants), engine oil temperature and pressure, knock sensors, injector pulse widths (raw
+counts: the published scale doesn't fit this engine), fuel mass and required fuel per
+cylinder, the odometer, torque converter slip, and finer manifold and barometric pressure.
+The identifiers come from the community OBDb signal sets
+[Jeep-Wrangler-JK](https://github.com/OBDb/Jeep-Wrangler-JK) and
+[Jeep-Wrangler](https://github.com/OBDb/Jeep-Wrangler) (CC BY-SA 4.0). Each reading sets how
+often a drive reads it: fuel mass for cylinder 1 about once a second (it is logged beside the
+mpg estimate, which is unchanged), the odometer rarely. Those sets span many engines and years and their test data shows a
 2010 truck rejecting some of them, so each is marked unconfirmed until checked on this
 truck. The list is in `extras.py`.
 

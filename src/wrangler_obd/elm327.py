@@ -362,19 +362,30 @@ class Elm327:
     # -- Manufacturer data (services 0x21 and 0x22) ----------------------
 
     @contextmanager
-    def ecu(self, address: int):
+    def ecu(self, address: int, reply: int | None = None):
         """Talk to one module directly, e.g. ``ENGINE`` or ``TRANSMISSION``.
 
         Normal OBD requests are broadcast to every emissions module. The
         manufacturer's own data has to be asked of one module by address.
         The broadcast address is restored afterwards.
+
+        ``reply``: the address the module answers from, when it is not the usual
+        request + 8 (a GM tire module asked at 241 answers on 641). The adapter is told
+        to listen there (ATCRA, an adapter setting: nothing is sent to the vehicle) and
+        set back to its automatic choice afterwards.
         """
-        reply = self.command(f"ATSH{address:03X}")
-        if "OK" not in reply:
-            raise ElmError(f"adapter rejected the module address: {reply!r}")
+        reply_cmd = self.command(f"ATSH{address:03X}")
+        if "OK" not in reply_cmd:
+            raise ElmError(f"adapter rejected the module address: {reply_cmd!r}")
         try:
+            if reply is not None:
+                answer = self.command(f"ATCRA{reply:03X}")
+                if "OK" not in answer:
+                    raise ElmError(f"adapter rejected the reply address: {answer!r}")
             yield
         finally:
+            if reply is not None:
+                self.command("ATCRA")
             self.command(f"ATSH{BROADCAST:03X}")
 
     def read_data(self, service: int, ident: int) -> list[int] | None:
