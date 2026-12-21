@@ -7,6 +7,7 @@ import json
 import os
 import sys
 import time
+from pathlib import Path
 
 from . import economy, idle as idle_mod, pedal as pedal_mod, report as report_mod, scan as scan_mod
 from . import dtc as dtc_mod
@@ -359,6 +360,22 @@ def build_parser() -> argparse.ArgumentParser:
                    "('wait 10' pauses 10 s); the session ends when the script does")
     p = sub.add_parser("bench-files", help="copy the bench program onto the Feather's CIRCUITPY drive")
     p.add_argument("--drive", help="the CIRCUITPY drive, e.g. E:\\ (default: find it)")
+    def _lcd_channels(p):
+        p.add_argument("--out", default=str(Path.home() / "Documents" / "jeep-data" / "lcd" / "screen"),
+                       help="folder for screen.png, screen.txt (and writes.log) (default: Documents/jeep-data/lcd/screen)")
+        p.add_argument("--clock", type=int, help="analyzer channel of the screen clock (default 4 = D4)")
+        p.add_argument("--data", type=int, help="channel of the screen data (default 3)")
+        p.add_argument("--select", type=int, help="channel of chip select (default 7)")
+        p.add_argument("--command-line", type=int, help="channel of the command/data line (default 5)")
+    p = sub.add_parser("lcd-decode", help="rebuild the gauge's screen from logic-analyzer recordings (.sr files)")
+    p.add_argument("files", nargs="+", help=".sr files, oldest first; later ones draw over earlier ones")
+    _lcd_channels(p)
+    p = sub.add_parser("lcd-watch", help="keep recording the gauge's screen wires and keep screen.png up to date")
+    p.add_argument("--seconds", type=float, default=3.0, help="length of each recording (default 3)")
+    p.add_argument("--rate", default="12m", help="sample rate for sigrok (default 12m)")
+    p.add_argument("--count", type=int, default=0, help="stop after this many recordings (default: until Ctrl+C)")
+    p.add_argument("--keep", action="store_true", help="also keep every recording as capture-NNNN.sr")
+    _lcd_channels(p)
     p = sub.add_parser("clear", help="clear trouble codes and turn off the check engine light")
     p.add_argument("--yes", action="store_true", help="skip the confirmation prompt")
     p = sub.add_parser("log", help="record PIDs to a CSV file")
@@ -384,6 +401,10 @@ def main(argv: list[str] | None = None) -> int:
         from . import decoder
 
         return decoder.main((["--data-dir", args.data_dir] if args.data_dir else []) + ["--max-drives", str(args.max_drives)])
+    if args.command in ("lcd-decode", "lcd-watch"):
+        from .bench import lcd
+
+        return lcd.main(args)
     if args.command in ("bench", "bench-files"):
         from .bench import cli as bench_cli
 

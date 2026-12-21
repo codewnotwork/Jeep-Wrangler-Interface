@@ -96,3 +96,33 @@ wait 10
 set coolant_temp 120
 wait 10
 ```
+
+## Screen tap (reading the gauge's LCD)
+
+A logic analyzer on the gauge's LCD ribbon records what the gauge draws. Wiring
+(2026-12-21): two 0.5 mm FPC breakouts with the LCD's ribbon in board A and a short
+ribbon from the gauge's J2 into board B, joined through breadboard rows 1-10 (A pin r
+in row r, B pin n in row 11-n). Analyzer: GND row 4, CH1-CH8 (sigrok D0-D7) to rows
+1, 2, 5, 6, 7, 8, 9, 10, but leave CH2 off row 2 (backlight control: the analyzer
+input pulls it low and the backlight goes out). Row 3 (5 V) gets nothing.
+
+| Row | Signal |
+|---|---|
+| 4 | ground |
+| 5 (D2) | screen 3.3 V |
+| 6 (D3) | SPI data |
+| 7 (D4) | SPI clock (idles low, mode 0) |
+| 8 (D5) | command (low) / data (high) |
+| 9 (D6) | screen reset |
+| 10 (D7) | chip select, low per byte |
+
+The screen is an ST7565-family controller. At power-up the gauge sends
+`AE A3 C8 24 81 1A 2C 2E 2F 40 AF`, clears the screen and draws it whole; after that
+it only sends what changes. Software: PulseView/sigrok-cli from sigrok.org, analyzer
+on the WinUSB driver (Zadig).
+
+- `wrangler-obd lcd-decode capture.sr ...` rebuilds the screen from recordings
+  (oldest first) into `screen.png` and `screen.txt`, and lists every screen write.
+- `Gauge Screen Watch.bat` (`wrangler-obd lcd-watch`) keeps recording 3 s at a time
+  and keeps `Documents/jeep-data/lcd/screen/screen.png` current, with every write in
+  `writes.log`. Start it before the gauge powers up so it catches the full screen.
