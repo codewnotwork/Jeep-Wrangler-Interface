@@ -4,10 +4,11 @@
 # frame it hears, and sends the reply frames the PC asks for. All the "engine
 # computer" logic lives in the PC program (wrangler-obd bench).
 #
-# Safety (see guard.py): it starts listen-only and only starts answering when
-# the bench looks like a bench (a gauge asking, nobody answering, no other
-# traffic). It only ever sends on reply addresses 7E8-7EF, and goes back to
-# listen-only the moment another computer answers or the PC goes quiet.
+# Safety (see guard.py): it starts listening (it acknowledges frames, as every
+# CAN node does, but sends no messages) and only starts answering when the
+# bench looks like a bench (a gauge asking, nobody answering, no other
+# traffic). It only ever sends on reply addresses 7E8-7EF, and stops answering
+# the moment another computer answers or the PC goes quiet.
 #
 # Lines to the PC (second USB serial port):
 #   HELLO wrangler-bench <version>
@@ -62,8 +63,13 @@ def say(line):
         ser.write((line + "\n").encode())
 
 
-def open_bus(silent):
-    bus = MCP2515(spi, cs, baudrate=BAUD, silent=silent)
+def open_bus():
+    # Normal mode, not the chip's listen-only mode: on the bench the gauge is the
+    # only other node, so if this board did not acknowledge (ACK) its frames, the
+    # gauge would see every frame fail and the board would never hear a request.
+    # Acknowledging sends no message. Messages are only sent by the "T" command,
+    # which the guard refuses unless armed. Re-opening also drops anything queued.
+    bus = MCP2515(spi, cs, baudrate=BAUD, silent=False)
     return bus, bus.listen(timeout=0)
 
 
@@ -73,7 +79,7 @@ def show(g):
     say("STATE " + g.state + " " + g.reason)
 
 
-bus, listener = open_bus(True)
+bus, listener = open_bus()
 g = G.Guard(time.monotonic())
 say("HELLO wrangler-bench " + VERSION)
 show(g)
@@ -82,7 +88,7 @@ pending = b""
 
 def go_silent(why):
     global bus, listener
-    bus, listener = open_bus(True)
+    bus, listener = open_bus()
     if why:
         g.reason = why
     show(g)
@@ -103,7 +109,7 @@ def handle(line, now):
             say("REFUSED " + why)
         elif g.state != G.ARMED:
             g.arm(now)
-            bus, listener = open_bus(False)
+            bus, listener = open_bus()
             say("OK armed")
             show(g)
         else:

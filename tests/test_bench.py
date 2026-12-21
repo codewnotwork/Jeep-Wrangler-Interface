@@ -298,6 +298,7 @@ def test_firmware_runs_with_stand_in_hardware(monkeypatch):
     class MCP2515:
         def __init__(self, spi, cs, baudrate, silent):
             assert baudrate == 500000
+            assert silent is False, "the board must acknowledge frames or a lone gauge is never heard"
             self.silent, self.rx = silent, []
             buses.append(self)
 
@@ -305,7 +306,7 @@ def test_firmware_runs_with_stand_in_hardware(monkeypatch):
             return Listener(self)
 
         def send(self, msg):
-            assert not self.silent, "sent while listen-only"
+            assert not self.silent
             wire.append((msg.id, bytes(msg.data)))
 
     class Serial:
@@ -377,7 +378,7 @@ def test_firmware_runs_with_stand_in_hardware(monkeypatch):
     assert "REFUSED still listening" in text and "REFUSED not armed" in text
     assert "OK armed" in text and "REFUSED the bench only sends replies" in text
     assert "REFUSED tripped" in text and "press the board's reset button" in text
-    assert buses[-1].silent  # back to listen-only
+    assert len(buses) >= 3  # re-opened (pending frames dropped) when armed and when tripped
     # status light (GRB, dimmed): blue while listening, then green when armed, then red when tripped
     assert lights[0] == bytes((0, 0, 25)) and bytes((25, 0, 0)) in lights and lights[-1] == bytes((0, 25, 0))
 
@@ -391,3 +392,15 @@ def test_bench_files_copies_program_and_libraries(tmp_path):
                  "lib/adafruit_mcp2515/canio/__init__.py", "lib/adafruit_bus_device/spi_device.py"):
         assert (tmp_path / name).exists(), name
     assert not (tmp_path / "lib" / "adafruit_mcp2515" / "__init__.mpy").exists()
+
+
+def test_gauge_protocol_scan_29_bit_frames_do_not_block_arming():
+    g = G.Guard(0.0)
+    g.heard(0x18DB33F1, True, 0.1)   # standard 29-bit functional request
+    g.heard(0x0F1B33F1, True, 0.2)   # seen from the UltraGauge's protocol scan on 12/21
+    g.heard(0x7DF, False, 0.5)
+    assert g.why_not(4.0) == "" and g.arm(4.0)
+    g2 = G.Guard(0.0)
+    g2.heard(0x18DAF110, True, 0.1)  # a 29-bit reply to the tester: a real computer
+    g2.heard(0x7DF, False, 0.2)
+    assert "not the bench" in g2.why_not(4.0)

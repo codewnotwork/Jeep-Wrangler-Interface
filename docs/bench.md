@@ -5,7 +5,7 @@ watching what it asks for and what it shows for answers we control. Nothing is r
 out of the gauge itself.
 
 **Bench only.** The bench board pretends to be the engine computer. It must never be
-plugged into the truck. It protects itself anyway: it starts listen-only, refuses to
+plugged into the truck. It protects itself anyway: it starts out only listening (it acknowledges frames but sends no messages), refuses to
 answer if anything else on the bus answers or talks, trips (and stays off until its
 reset button is pressed) the moment another computer replies, only ever transmits on
 the reply addresses 7E8-7EF, and goes quiet if the PC program stops. The PC program
