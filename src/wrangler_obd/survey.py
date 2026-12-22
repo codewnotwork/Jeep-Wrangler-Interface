@@ -36,6 +36,7 @@ import time
 from pathlib import Path
 from typing import Callable
 
+from . import vehicles
 from .elm327 import BROADCAST, Elm327, ElmError
 
 SCHEMA = "wrangler-survey/2"
@@ -54,9 +55,17 @@ CONTEXT = ["rpm", "speed", "coolant_temp", "intake_temp", "engine_load", "ambien
 #: 12/21). The sweep's first version covered 0x700-0x7F7 with one quick try each, so 7B9, 7F0 and 7F8
 #: may never have been heard. Each is asked again the way the Autel does: identify (1A 87), up to
 #: three tries about half a second apart, listening for a reply on any id. Read-only.
+#: The list is the Jeep's; each car has its own (``RECHECK_BY_VEHICLE``), and a car with none
+#: (the Trax, until a scan tool's list for it is known) skips this step.
 RECHECK = {0x7E0: "PCM", 0x7E1: "TCM", 0x784: "ABS", 0x6E0: "ORC", 0x6A0: "MIC/CCN", 0x620: "CGW",
            0x622: "SAS", 0x6B0: "RADIO", 0x670: "ITM", 0x7F0: "AMP", 0x7F8: "HFM", 0x600: "WCM/TPMS",
            0x7B9: "ASBS"}
+RECHECK_BY_VEHICLE: dict[str, dict[int, str]] = {"jeep": RECHECK}
+
+
+def recheck_list() -> dict[int, str]:
+    """The scan-tool addresses to ask again on the active car (vehicles.py); {} if it has none."""
+    return RECHECK_BY_VEHICLE.get(vehicles.current().key, {})
 RECHECK_PROBE, RECHECK_TRIES, RECHECK_GAP_S = "1A87", 3, 0.5
 
 
@@ -167,7 +176,7 @@ def items_progress(m: dict) -> tuple[int, int]:
 def recheck_left(state: dict) -> list[int]:
     """The scan-tool addresses not asked again yet (``RECHECK``)."""
     done = state.get("recheck") or {}
-    return [a for a in sorted(RECHECK) if f"{a:03X}" not in done]
+    return [a for a in sorted(recheck_list()) if f"{a:03X}" not in done]
 
 
 def work_left(state: dict) -> bool:
@@ -443,7 +452,7 @@ class Survey:
 
     def recheck(self, req: int) -> None:
         """Ask one scan-tool address again: identify, up to three tries, a reply on any id."""
-        name = RECHECK[req]
+        name = recheck_list().get(req, f"{req:03X}")
         results = self.state.setdefault("recheck", {})
         busy = {int(i, 16) for i in self.state["bus"].get("ids", {})}
         if f"{req:03X}" in self.state["modules"]:
@@ -677,7 +686,7 @@ def report_markdown(state: dict, drive: dict) -> str:
                  "(only while stopped).")
     rechecked = state.get("recheck") or {}
     if rechecked:
-        lines.append(f"- Scan-tool addresses asked again: {len(rechecked)} of {len(RECHECK)}.")
+        lines.append(f"- Scan-tool addresses asked again: {len(rechecked)} of {len(recheck_list())}.")
         lines += [f"  - {k}: {v}" for k, v in sorted(rechecked.items())]
     lines += ["", "## Modules found", "", "| Asks on | Replies on | Items | Refused | 21 | 22 | Notes |",
               "|---|---|---|---|---|---|---|"]

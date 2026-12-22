@@ -30,7 +30,7 @@ from importlib import resources
 from pathlib import Path
 from typing import Callable, Protocol
 
-from . import __version__, receiver, sync, updater
+from . import __version__, receiver, sync, updater, vehicles
 
 PACKAGE_DIR = Path(__file__).resolve().parent
 APP_DIR = PACKAGE_DIR.parents[1]
@@ -283,6 +283,9 @@ def pc_public_key(echo: Callable[[str], None] = print, home: Path | None = None)
 
 def logger_config(data_dir: Path, power: str, settings: dict, speed_factor: float, wake_mac: str = "") -> dict:
     return {
+        # Which car this Pi rides in: its profile (vehicles.py) and the pairing code that files its
+        # drives in this car's folder on the PC.
+        "vehicle": vehicles.current().key,
         "token": receiver.pairing_token(data_dir),
         "pc_hosts": local_addresses(),
         "wake_mac": wake_mac,

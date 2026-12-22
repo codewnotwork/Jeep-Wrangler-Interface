@@ -326,12 +326,12 @@
   </section>
 
   <section class="card">
-    <h2>The Pi in the Jeep</h2>
+    <h2><span>The Pi in the <span class="car">Jeep</span></span></h2>
     <div id="pi-status" class="muted">The Pi hasn't checked in yet. It does whenever it's on and your home WiFi is in range.</div>
     <h3 style="margin-top:14px">Data survey</h3>
-    <p class="muted" id="sv-text">Runs the rest of the survey of the truck's data addresses in one parked idle. Press the
-      button while the Pi is on at home, wait for "Ready", then start the Jeep in the driveway and let it idle. The
-      survey stops by itself when the mapping is done or the truck moves; that idle is not recorded as a normal drive.</p>
+    <p class="muted" id="sv-text">Runs the rest of the survey of the <span class="car">Jeep</span>'s data addresses in one parked idle. Press the
+      button while the Pi is on at home, wait for "Ready", then start the <span class="car">Jeep</span> in the driveway and let it idle. The
+      survey stops by itself when the mapping is done or the <span class="car">Jeep</span> moves; that idle is not recorded as a normal drive.</p>
     <div class="row"><button id="sv-arm">Run the survey at the next idle</button><button id="sv-cancel" hidden>Cancel</button>
       <span id="sv-state" class="muted"></span></div>
   </section>
@@ -339,7 +339,7 @@
   <section class="card">
     <h2>Set up the Pi</h2>
     <ol>
-      <li>Prepare the SD card with <b>Raspberry Pi Imager</b> as described in the setup guide (name <b>wrangler-pi</b>, your WiFi, SSH turned on).</li>
+      <li>Prepare the SD card with <b>Raspberry Pi Imager</b> as described in the setup guide (name <b id="pi-name-hint">wrangler-pi</b>, your WiFi, SSH turned on).</li>
       <li>Put the card in the Pi and power it from any USB charger here at home. Wait 3 minutes.</li>
       <li>Fill in the user name and password you chose in Imager, then press Install. It takes 5 to 15 minutes, and the Pi restarts at the end.</li>
     </ol>
@@ -388,7 +388,7 @@
 
 <script>
 const $ = (id) => document.getElementById(id);
-let state = null, ports = [], lastStep = null;
+let state = null, ports = [], lastStep = null, carNamed = null;
 
 async function api(path, body) {
   const opts = body === undefined ? {} : { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) };
@@ -430,9 +430,12 @@ function render() {
   if (a.vehicle && a.vehicle !== "jeep") {
     $("connect-hint").textContent = `Plug the OBDLink into the port under the dash on the driver's side and into this laptop, then turn the key to ON.`;
   }
-  if (a.pi_logger === false) {
-    $("tab-pi").hidden = true;
-    if ($("tab-pi").classList.contains("on")) $("tab-dash").click();
+  if (a.name && carNamed !== a.vehicle) {
+    carNamed = a.vehicle;
+    $("tab-pi").textContent = `In-${a.name} logger`;
+    document.querySelectorAll(".car").forEach(e => { e.textContent = a.name; });
+    $("pi-name-hint").textContent = a.pi_host;
+    loadPiForm();
   }
   const busy = (state.job && state.job.running) || state.monitoring;
   const v = state.vehicle || {};
@@ -890,14 +893,20 @@ function ago(epoch, now) {
   if (s < 129600) return `${Math.round(s / 3600)} hours ago`;
   return `${Math.round(s / 86400)} days ago`;
 }
+const carName = () => (state && state.app && state.app.name) || "Jeep";
 async function pollPi() {
   if ($("panel-pi").hidden) return;
   const r = await api("/api/pi").catch(() => null);
   if (!r) return;
-  $("rcv-status").innerHTML = r.receiver_running
+  // One receiver serves every car. This car's pairing code is made by Install on Pi, so before
+  // that a receiver that is up counts as running. After it, one that refuses the code is an old copy.
+  const up = r.receiver_running || (r.receiver_other && !r.paired);
+  $("rcv-status").innerHTML = !up && r.receiver_other
+    ? `<span class="dot"></span><span class="bad">An older copy of the receiver is running and doesn't know the ${esc(carName())}. Restart this PC once.</span>`
+    : up
     ? `<span class="dot on"></span>Running${r.addresses.length ? ` on ${esc(r.addresses.join(", "))}` : ""}`
     : `<span class="dot"></span>Not running`;
-  $("rcv-start").hidden = r.receiver_running;
+  $("rcv-start").hidden = up || r.receiver_other;
   $("rcv-auto-row").hidden = !r.autostart_supported;
   $("rcv-auto").checked = r.autostart;
   $("pi-wake-hint").hidden = !r.mac;
@@ -926,7 +935,7 @@ async function pollPi() {
   }
   renderSurvey(s, r.requests || {});
   if (r.drives.length) {
-    const rows = r.drives.map(d => `<tr><td>${esc(d.folder.replace(/ jeep drive.*$/, ""))}</td>
+    const rows = r.drives.map(d => `<tr><td>${esc(d.folder.replace(/ \w+ drive.*$/, ""))}</td>
       <td>${d.duration_s ? fmt(d.duration_s) : ""}</td><td>${d.mpg ? `about ${d.mpg} mpg` : ""}</td>
       <td>${d.check_engine_light_on ? "light ON" : d.check_engine_light_on === false ? "light off" : ""}${d.code_changes ? ` · ${d.code_changes} code change${d.code_changes === 1 ? "" : "s"}` : ""}${d.recovered ? " · <span class='muted'>saved after a power cut</span>" : ""}</td>
       <td>${d.has_report ? `<button class="link" data-view="${esc(d.folder)}">View report</button> · ` : ""}<button class="link" data-open="${esc(d.folder)}">Open folder</button></td></tr>`);
@@ -942,7 +951,7 @@ function renderSurvey(s, req) {
   if (done && !armed) text = "The mapping is done: there is nothing left to survey.";
   else if (want === "arm") text = "Waiting for the Pi to check in (about every 30 seconds while it's on at home)…";
   else if (want === "disarm") text = "Cancelling: waiting for the Pi to check in…";
-  else if (armed) text = "Ready. Start the Jeep where it can idle, and leave it parked.";
+  else if (armed) text = `Ready. Start the ${carName()} where it can idle, and leave it parked.`;
   if (want === "disarm") { showArm = false; showCancel = false; }
   $("sv-arm").hidden = !showArm; $("sv-cancel").hidden = !showCancel;
   $("sv-state").textContent = text;
@@ -967,7 +976,6 @@ $("pi-install").onclick = async () => {
   $("pi-err").textContent = "";
   try {
     await api("/api/pi/install", { host: $("pi-host").value, user: $("pi-user").value, password: $("pi-pass").value, power: $("pi-power").value, wake_mac: $("pi-wake").value });
-    try { localStorage.setItem("pi-user", $("pi-user").value); localStorage.setItem("pi-host", $("pi-host").value); localStorage.setItem("pi-power", $("pi-power").value); localStorage.setItem("pi-wake", $("pi-wake").value); } catch (e) {}
   } catch (e) { $("pi-err").textContent = e.message; }
   poll();
 };
@@ -975,9 +983,18 @@ $("pi-stop").onclick = () => api("/api/stop", {}).then(poll);
 $("pi-wake-use").onclick = (e) => { e.preventDefault(); $("pi-wake").value = $("pi-wake-mac").textContent; };
 $("rcv-start").onclick = () => api("/api/pi/receiver", {}).then(() => setTimeout(pollPi, 1500)).catch(e => { $("pi-err").textContent = e.message; });
 $("rcv-auto").onchange = () => api("/api/pi/autostart", { on: $("rcv-auto").checked }).then(() => setTimeout(pollPi, 1500)).catch(e => { $("pi-err").textContent = e.message; });
-try {
-  for (const k of ["pi-user", "pi-host", "pi-power", "pi-wake"]) { const v = localStorage.getItem(k); if (v) $(k).value = v; }
-} catch (e) {}
+// The setup form as last used for this car (saved by the app in the car's folder). Before that was
+// kept there it was in the browser's storage, which only ever held the Jeep's.
+async function loadPiForm() {
+  const a = state.app, r = await api("/api/pi").catch(() => null);
+  const saved = (r && r.form) || {};
+  for (const [id, key] of [["pi-host", "host"], ["pi-user", "user"], ["pi-power", "power"], ["pi-wake", "wake_mac"]]) {
+    let v = saved[key];
+    if (v === undefined && a.vehicle === "jeep") { try { v = localStorage.getItem(id); } catch (e) {} }
+    if (v) $(id).value = v;
+    else if (id === "pi-host") $(id).value = `${a.pi_host}.local`;
+  }
+}
 setInterval(pollPi, 5000);
 // ---- Hidden engine data (decoder) -------------------------------------------
 let decPolls = 0;

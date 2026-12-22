@@ -1,13 +1,18 @@
-"""The drive receiver: runs quietly on the PC and accepts drives from the in-Jeep Pi.
+"""The drive receiver: runs quietly on the PC and accepts drives from the cars' Pis.
 
 Start it with ``python -m wrangler_obd.receiver`` (the app starts it for you,
 and can add it to Windows startup). It listens on the home network for the
-Pi (see ``sync.py`` for how the two talk), and files each drive as a folder
-in ``Documents/jeep-data`` named like ``2026-11-20 0815 jeep drive``, holding
-the same report.md, report.json and log.csv as a recording made in the app.
+Pis (see ``sync.py`` for how they talk), and files each drive as a folder in
+that car's own folder: ``Documents/jeep-data`` with names like
+``2026-11-20 0815 jeep drive`` for the Jeep, ``Documents/trax-data`` and
+``... trax drive`` for the Trax. Each holds the same report.md, report.json and
+log.csv as a recording made in the app.
 
-Only one receiver runs at a time: a second one exits quietly. It needs the
-pairing code in ``pi-pairing.json``, which the Pi was given when it was set up.
+Only one receiver runs at a time, for every car: a second one exits quietly.
+Each car has its own pairing code, in ``pi-pairing.json`` in its folder, given
+to its Pi when it was set up. The code a Pi sends is what tells the receiver
+which car it is, so the Pis need nothing else. A car whose Pi was set up after
+the receiver started is picked up the first time its Pi (or app) calls.
 """
 
 from __future__ import annotations
@@ -27,17 +32,29 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlparse
 
-from . import sync
+from . import sync, vehicles
 
 PAIRING_FILE = "pi-pairing.json"
 STATUS_FILE = "pi-status.json"
 REQUESTS_FILE = "pi-requests.json"  #: what the app wants the Pi to do, handed over in the reply to its check-in
 INDEX_FILE = "pi-received.json"
-DRIVE_SUFFIX = "jeep drive"
+DRIVE_SUFFIX = "jeep drive"  #: the Jeep's; each car's is its profile's ``drive_label``
+RELOAD_GAP_S = 2.0  #: an unknown pairing code re-reads the cars' pairing files at most this often
 
 
 def default_data_dir() -> Path:
-    return Path.home() / "Documents" / "jeep-data"
+    """The Jeep's folder, Documents/jeep-data (the default car's)."""
+    return vehicles.data_dir(vehicles.DEFAULT)
+
+
+def drive_label(data_dir: Path | None) -> str:
+    """The end of the drive folder names in ``data_dir``: the label of the car whose folder it is,
+    else the active car's (a folder of another name, as in the tests)."""
+    name = Path(data_dir).name if data_dir else vehicles.VEHICLES[vehicles.DEFAULT].data_folder
+    for v in vehicles.VEHICLES.values():
+        if v.data_folder == name:
+            return v.drive_label
+    return vehicles.current().drive_label
 
 
 def _write_json(path: Path, data) -> None:
@@ -114,9 +131,10 @@ class KeepAwake:
 class Receiver:
     """Where received drives go, separate from the web server so it can be tested directly."""
 
-    def __init__(self, data_dir: Path, token: str, awake: KeepAwake | None = None) -> None:
+    def __init__(self, data_dir: Path, token: str, awake: KeepAwake | None = None, label: str | None = None) -> None:
         self.data_dir = Path(data_dir)
         self.token = token
+        self.label = label or drive_label(self.data_dir)  #: drive folders end with this, e.g. "jeep drive"
         self.incoming = self.data_dir / ".incoming"
         self.lock = threading.Lock()
         self.awake = awake or KeepAwake()
@@ -165,13 +183,12 @@ class Receiver:
             self.awake.poke()
             return target.name
 
-    @staticmethod
-    def _folder_name(meta: dict) -> str:
+    def _folder_name(self, meta: dict) -> str:
         try:
             start = datetime.fromtimestamp(float(meta["start_epoch"]))
         except (KeyError, TypeError, ValueError, OverflowError, OSError):
             start = datetime.now()
-        return f"{start:%Y-%m-%d %H%M} {DRIVE_SUFFIX}"
+        return f"{start:%Y-%m-%d %H%M} {self.label}"
 
     def save_status(self, status: dict) -> dict:
         """Keep what the Pi said; return the requests it hasn't carried out yet (the reply to its check-in)."""
@@ -181,8 +198,65 @@ class Receiver:
         return settle_requests(self.data_dir, keep)
 
 
+class OnePortServer(ThreadingHTTPServer):
+    """A web server that never shares its port with another program.
+
+    Python asks for address reuse, which on Windows lets two programs listen on the same port,
+    with either one getting any given request. The Jeep's and the Trax's app open together need
+    a port each, and a second receiver has to fail so it can exit.
+    """
+
+    allow_reuse_address = sys.platform != "win32"
+
+
+class Garage:
+    """Every car's ``Receiver``, picked by the pairing code its Pi sends.
+
+    ``cars`` maps a car's key ("jeep", "trax") to its folder. A car is served once
+    its folder has a pairing file; one set up later is found the first time a code
+    this receiver doesn't know arrives (at most every ``RELOAD_GAP_S``).
+    """
+
+    def __init__(self, cars: dict[str, Path], awake: KeepAwake | None = None) -> None:
+        self.cars = {key: Path(folder) for key, folder in cars.items()}
+        self.awake = awake or KeepAwake()
+        self.receivers: dict[str, Receiver] = {}
+        self.lock = threading.Lock()
+        self.loaded_at = 0.0
+        self.load()
+
+    def load(self) -> None:
+        for key, folder in self.cars.items():
+            if key in self.receivers:
+                continue  # a pairing code never changes once made
+            token = _read_json(folder / PAIRING_FILE, {}).get("token")
+            if token:
+                v = vehicles.VEHICLES.get(key)
+                self.receivers[key] = Receiver(folder, token, self.awake, label=v.drive_label if v else None)
+        self.loaded_at = time.monotonic()
+
+    def _match(self, token: str) -> Receiver | None:
+        for rec in list(self.receivers.values()):
+            if rec.allowed(token):
+                return rec
+        return None
+
+    def find(self, token: str | None) -> Receiver | None:
+        """The receiver of the car with this pairing code, or None."""
+        if not token:
+            return None
+        rec = self._match(token)
+        if rec is None and len(self.receivers) < len(self.cars):
+            with self.lock:
+                if time.monotonic() - self.loaded_at >= RELOAD_GAP_S:
+                    self.load()
+            rec = self._match(token)
+        return rec
+
+
 class Handler(BaseHTTPRequestHandler):
-    receiver: Receiver
+    garage: Garage
+    receiver: Receiver  #: the car whose pairing code this request carries (set by ``_authorised``)
     server_version = "WranglerReceiver"
 
     def log_message(self, *args) -> None:
@@ -197,7 +271,9 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def _authorised(self) -> bool:
-        if self.receiver.allowed(self.headers.get(sync.TOKEN_HEADER)):
+        rec = self.garage.find(self.headers.get(sync.TOKEN_HEADER))
+        if rec is not None:
+            self.receiver = rec
             return True
         self._json({"error": "wrong pairing code"}, 403)
         return False
@@ -285,13 +361,26 @@ def _answer_discovery(sock: socket.socket, http_port: int) -> None:
 
 
 def serve(data_dir: Path | None = None, host: str = "0.0.0.0", port: int = sync.HTTP_PORT,
-          discovery_port: int | None = sync.DISCOVERY_PORT) -> tuple[ThreadingHTTPServer, socket.socket | None]:
-    """Start listening. Raises OSError when another receiver already has the port."""
-    data_dir = Path(data_dir or default_data_dir())
-    data_dir.mkdir(parents=True, exist_ok=True)
-    receiver = Receiver(data_dir, pairing_token(data_dir))
-    handler = type("BoundReceiverHandler", (Handler,), {"receiver": receiver})
-    server = ThreadingHTTPServer((host, port), handler)
+          discovery_port: int | None = sync.DISCOVERY_PORT,
+          cars: dict[str, Path] | None = None) -> tuple[ThreadingHTTPServer, socket.socket | None]:
+    """Start listening. Raises OSError when another receiver already has the port.
+
+    With nothing given it serves every car in ``vehicles.py`` from its own Documents folder
+    (the Jeep's pairing code is made if it has none, as it always was). ``data_dir`` serves
+    only the active car, from that folder; ``cars`` names the folders outright.
+    """
+    if cars is None:
+        if data_dir is not None:
+            cars = {vehicles.current().key: Path(data_dir)}
+        else:
+            cars = {key: vehicles.data_dir(key) for key in vehicles.VEHICLES}
+            cars = {vehicles.DEFAULT: cars.pop(vehicles.DEFAULT), **cars}
+    first = Path(next(iter(cars.values())))
+    first.mkdir(parents=True, exist_ok=True)
+    pairing_token(first)
+    garage = Garage(cars)
+    handler = type("BoundReceiverHandler", (Handler,), {"garage": garage})
+    server = OnePortServer((host, port), handler)
     udp = None
     if discovery_port is not None:
         udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -306,11 +395,22 @@ def serve(data_dir: Path | None = None, host: str = "0.0.0.0", port: int = sync.
 
 
 def is_running(data_dir: Path | None = None, port: int = sync.HTTP_PORT) -> bool:
-    """Whether a receiver with this PC's pairing code answers on this computer."""
+    """Whether a receiver that knows this car's pairing code answers on this computer."""
     token = _read_json(Path(data_dir or default_data_dir()) / PAIRING_FILE, {}).get("token")
     if not token:
         return False  # never set up, so it can't be running with our code
     return sync.Uploader(token, port=port)._ping(f"http://127.0.0.1:{port}")
+
+
+def port_taken(port: int = sync.HTTP_PORT) -> bool:
+    """Whether something already listens on the receiver's port on this computer. With
+    ``is_running`` False, that's a receiver that doesn't know the car: one started before
+    this version, which serves only the Jeep until the PC restarts."""
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=1):
+            return True
+    except OSError:
+        return False
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -333,11 +433,12 @@ if __name__ == "__main__":
     sys.exit(main())
 
 
-def received_drives(data_dir: Path | None = None, limit: int = 50) -> list[dict]:
-    """Drives that came from the Pi, newest first, with a few numbers for a list."""
+def received_drives(data_dir: Path | None = None, limit: int = 50, label: str | None = None) -> list[dict]:
+    """Drives that came from the car's Pi, newest first, with a few numbers for a list."""
     data_dir = Path(data_dir or default_data_dir())
+    label = label or drive_label(data_dir)
     out = []
-    for folder in sorted(data_dir.glob(f"* {DRIVE_SUFFIX}*"), reverse=True)[:limit]:
+    for folder in sorted(data_dir.glob(f"* {label}*"), reverse=True)[:limit]:
         if not folder.is_dir():
             continue
         meta = _read_json(folder / "pi-drive.json", {})

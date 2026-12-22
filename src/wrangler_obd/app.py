@@ -55,7 +55,7 @@ APP_DIR = Path(__file__).resolve().parents[2]
 def default_data_dir() -> Path:
     """Documents/jeep-data for the Jeep, Documents/trax-data for the Trax: each car keeps its own
     recordings, settings, dashboard layout and progress."""
-    return Path.home() / "Documents" / vehicles.current().data_folder
+    return vehicles.data_dir()
 
 
 def list_ports() -> list[dict]:
@@ -421,16 +421,34 @@ class App:
                 self._pc_build = {}
         return self._pc_build
 
+    PI_FIELDS = ("host", "user", "power", "wake_mac")  #: the setup form's boxes, never the password
+
+    def _pi_form_file(self) -> Path:
+        return self.data_dir / "pi-setup.json"
+
+    def pi_form(self) -> dict:
+        """What was last typed in this car's Install on Pi form. Kept in the car's folder: the
+        browser's own storage is shared (and mixed up) between the Jeep's and the Trax's app."""
+        try:
+            saved = json.loads(self._pi_form_file().read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+        return {k: str(saved[k]) for k in self.PI_FIELDS if k in saved} if isinstance(saved, dict) else {}
+
     def pi_state(self) -> dict:
+        running = receiver.is_running(self.data_dir)
         return {
-            "receiver_running": receiver.is_running(self.data_dir),
+            "receiver_running": running,
+            #: a receiver is up but doesn't know this car's code (see receiver.port_taken)
+            "receiver_other": not running and receiver.port_taken(),
+            "form": self.pi_form(),
             "paired": (self.data_dir / receiver.PAIRING_FILE).exists(),
             "autostart": autostart_enabled(),
             "autostart_supported": platform.system() == "Windows",
             "status": receiver.status(self.data_dir),
             "requests": receiver.requests(self.data_dir),
             "pc_build": self.pc_build(),
-            "drives": receiver.received_drives(self.data_dir),
+            "drives": receiver.received_drives(self.data_dir, label=vehicles.current().drive_label),
             "addresses": pisetup.local_addresses(),
             "mac": self._mac(),
             "now": time.time(),
@@ -482,7 +500,12 @@ class App:
         wake_mac = str(body.get("wake_mac") or "").strip()
         if not host or not user or not password:
             raise ValueError("Fill in the Pi's name, user name and password.")
-        job = Job("pi-install", "Install the in-Jeep logger on the Pi", None, None)
+        form = {"host": host, "user": user, "power": power, "wake_mac": wake_mac}
+        try:
+            self._pi_form_file().write_text(json.dumps(form, indent=2), encoding="utf-8")
+        except OSError:
+            pass  # only a convenience
+        job = Job("pi-install", f"Install the in-{vehicles.current().name} logger on the Pi", None, None)
         self.job = job
         cancel = self.pi_cancel = threading.Event()
         settings, factor = self.settings(), self.speed_factor()
@@ -530,8 +553,7 @@ class App:
     def state(self) -> dict:
         v = vehicles.current()
         return {
-            # The Pi logger tab is Jeep-only until the receiver can tell two cars' drives apart.
-            "app": {"title": v.app_title, "vehicle": v.key, "name": v.name, "pi_logger": v.key == "jeep"},
+            "app": {"title": v.app_title, "vehicle": v.key, "name": v.name, "pi_host": v.pi_host},
             "connected": self.elm is not None, "port": self.port, "vehicle": self.vehicle,
             "job": self.job.as_dict() if self.job else None,
             "progress": self.progress, "data_dir": str(self.data_dir),
@@ -728,7 +750,7 @@ def serve(app: App, port: int = 8765) -> ThreadingHTTPServer:
     handler = type("BoundHandler", (Handler,), {"app": app})
     for candidate in (port, port + 1, port + 2, 0):
         try:
-            return ThreadingHTTPServer(("127.0.0.1", candidate), handler)
+            return receiver.OnePortServer(("127.0.0.1", candidate), handler)
         except OSError:
             continue
     raise OSError("no free port")
