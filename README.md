@@ -92,6 +92,24 @@ On the command line, add `--vehicle trax` (for example
 On a Pi logger, `"vehicle": "trax"` in its config does the same (Install on Pi writes it). Profiles live in
 `vehicles.py`; the Jeep is the default everywhere, so nothing changes for the Jeep.
 
+## One codebase, two cars: who does what
+
+Both cars run this one program. What differs between them is data, kept in a profile per vehicle
+(`vehicles.py`, and each car's readings in `extras.py`): module addresses, readings, tire size,
+data folder and Pi name.
+
+- **The Wrangler Interface project owns this code, for both cars.** Its Development thread is the
+  only place changes are written, always as a pull request to `main`.
+- **The Trax project handles the Trax's data and diagnostics**: its drives, its findings and which
+  readings its car really answers. It doesn't write code here. Feature ideas, bugs and confirmed
+  readings go to the Wrangler Interface project, which builds them.
+- **No forks and no second copy.** Something new goes in the shared code when both cars can use it,
+  and in a profile, as a reading or a switch, when only one can.
+- **Each car's data stays separate**: its own app window, data folder and pairing code. The two Pis
+  share only the drive receiver on the PC.
+- **Every change has to work for both profiles.** The tests cover both, including two Pis sending to
+  one receiver, and must pass before a merge. Both Pis update from the same copy on the PC.
+
 ## In-Jeep logger (Raspberry Pi)
 
 A Raspberry Pi (4 Model B 1 GB, 3, Zero 2 W or Zero W) with a LiFePO4wered/Pi+ power board can live in the Jeep,
