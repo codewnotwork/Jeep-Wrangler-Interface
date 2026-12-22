@@ -15,6 +15,7 @@ command line, ``"vehicle": "trax"`` in the Pi logger's config, or the
 from __future__ import annotations
 
 from dataclasses import dataclass
+from pathlib import Path
 
 
 @dataclass(frozen=True)
@@ -25,6 +26,7 @@ class Vehicle:
     app_title: str
     data_folder: str     #: under Documents, e.g. "jeep-data"
     drive_label: str     #: Pi drive folders end with this, e.g. "jeep drive"
+    pi_host: str         #: the name its Pi is given in Raspberry Pi Imager, e.g. "wrangler-pi"
     engine: int          #: engine computer request address
     transmission: int    #: transmission computer request address
     tire_in: float       #: stock tire diameter, the app's default for both tire boxes
@@ -36,20 +38,26 @@ VEHICLES: dict[str, Vehicle] = {
         # From the VIN (NHTSA decode, 2026-12-14): Sahara, 2-door, 4x4, 3.8L V6, built in Toledo.
         # Tires: Milestar Patagonia A/T Pro 255/70R18, 32.1 in (647 revolutions per mile), the factory size.
         key="jeep", name="Jeep", description="2010 Jeep Wrangler JK Sahara 2-door, 3.8L V6",
-        app_title="Wrangler Diagnostics", data_folder="jeep-data", drive_label="jeep drive",
+        app_title="Wrangler Diagnostics", data_folder="jeep-data", drive_label="jeep drive", pi_host="wrangler-pi",
         engine=0x7E0, transmission=0x7E1, tire_in=32.1, verified=True,
     ),
     # Not yet checked on the car: engine, transmission and addresses are the usual ones for
     # this model (see TRAX in extras.py). Confirm with the VIN and a first connection.
     "trax": Vehicle(
         key="trax", name="Trax", description="2019 Chevrolet Trax AWD, 1.4L turbo I4 (LUV), 6-speed automatic (6T40 family)",
-        app_title="Trax Diagnostics", data_folder="trax-data", drive_label="trax drive",
+        app_title="Trax Diagnostics", data_folder="trax-data", drive_label="trax drive", pi_host="trax-pi",
         engine=0x7E0, transmission=0x7E2, tire_in=27.3, verified=False,
     ),
 }
 
 DEFAULT = "jeep"
 _current = VEHICLES[DEFAULT]
+
+
+def data_dir(key: str | None = None) -> Path:
+    """Documents/jeep-data, Documents/trax-data: where each car's files live (``key`` None = the active car)."""
+    v = VEHICLES[key] if key else _current
+    return Path.home() / "Documents" / v.data_folder
 
 
 def current() -> Vehicle:

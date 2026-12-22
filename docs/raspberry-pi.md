@@ -114,6 +114,22 @@ or USB dropping). The logger carries on through that for up to 15 seconds
 "lost contact during the crank" in the report. A recording whose voltage dipped like a
 crank is kept even if the adapter never came back.
 
+### A second Pi, in the Trax
+
+The Trax gets its own Pi and adapter, and sends to the same PC. Follow the steps above with
+these differences:
+
+1. In Raspberry Pi Imager, use the hostname `trax-pi`.
+2. Install from **Trax Diagnostics** (its **In-Trax logger** tab), not from Wrangler Diagnostics.
+   That is what tells the Pi which car it is in and gives it the Trax's own pairing code.
+   The Pi's name there is already `trax-pi.local`.
+3. In the router, give `trax-pi` a reserved address, as for the Jeep's Pi.
+
+Nothing changes for the Jeep, and its Pi doesn't need another install. The one receiver on the PC
+serves both cars: Jeep drives go to `Documents\jeep-data`, Trax drives to `Documents\trax-data`.
+Both Pis update themselves from the PC. If the Trax's tab says an older copy of the receiver is
+running, restart the PC once.
+
 ### Finishing the survey with a driveway idle
 
 The full survey is off: every drive is a normal log. To finish its mapping, with the Pi on

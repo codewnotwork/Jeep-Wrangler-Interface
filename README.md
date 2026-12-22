@@ -81,11 +81,15 @@ of the Wrangler launcher. It is the same app with the Trax profile, so:
   tire pressures (asked of the tire module at 241, which answers on 641). From the
   [OBDb Chevrolet-Trax set](https://github.com/OBDb/Chevrolet-Trax) (CC BY-SA 4.0); **none
   confirmed on the car yet**;
-- the In-Jeep logger tab is hidden until the drive receiver can tell two cars apart.
+- its logger tab is **In-Trax logger**, for a second Pi that rides in the Trax. Both Pis send to
+  the same PC: one drive receiver serves both cars and tells them apart by the pairing code each
+  Pi was given at Install on Pi. Trax drives arrive in `Documents\trax-data` as `... trax drive`.
+  Both apps can be open at once, each showing its own car. Setup:
+  [docs/raspberry-pi.md](docs/raspberry-pi.md#a-second-pi-in-the-trax).
 
 On the command line, add `--vehicle trax` (for example
 `python -m wrangler_obd --port COM3 --vehicle trax report --out reports/trax-baseline`).
-On a Pi logger, `"vehicle": "trax"` in its config does the same. Profiles live in
+On a Pi logger, `"vehicle": "trax"` in its config does the same (Install on Pi writes it). Profiles live in
 `vehicles.py`; the Jeep is the default everywhere, so nothing changes for the Jeep.
 
 ## In-Jeep logger (Raspberry Pi)
