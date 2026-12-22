@@ -8,7 +8,8 @@ got to in ``<data_dir>/survey/state.json``. Stages:
 2. ``listen``: listen to the bus without sending anything, to see what the
    modules broadcast to each other (and which ids carry that traffic).
 3. ``map``: find modules by asking every 11-bit address (0x000-0x7FF) who
-   is there, then ask each module that answers for every item it has:
+   is there, and ask the addresses a scan tool lists for a 2010 JK again,
+   slower (``RECHECK``), then ask each module that answers for every item it has:
    identification, stored codes, service 0x21 (00-FF) and service 0x22.
    For 0x22 it first finds which blocks of 256 (hh00-hhFF) exist, by asking
    a few items in each, then reads those blocks in full. Saved in 256-item
@@ -49,6 +50,14 @@ CHUNK = 256
 #: Negative answers that only mean "no such item"; anything else is worth noting.
 DULL_NRC = {0x10, 0x11, 0x12, 0x31}
 CONTEXT = ["rpm", "speed", "coolant_temp", "intake_temp", "engine_load", "ambient_temp"]
+#: Where the Autel MD808 Pro's module list for a 2010 JK asks each module (Reverse Engineer bench,
+#: 12/21). The sweep's first version covered 0x700-0x7F7 with one quick try each, so 7B9, 7F0 and 7F8
+#: may never have been heard. Each is asked again the way the Autel does: identify (1A 87), up to
+#: three tries about half a second apart, listening for a reply on any id. Read-only.
+RECHECK = {0x7E0: "PCM", 0x7E1: "TCM", 0x784: "ABS", 0x6E0: "ORC", 0x6A0: "MIC/CCN", 0x620: "CGW",
+           0x622: "SAS", 0x6B0: "RADIO", 0x670: "ITM", 0x7F0: "AMP", 0x7F8: "HFM", 0x600: "WCM/TPMS",
+           0x7B9: "ASBS"}
+RECHECK_PROBE, RECHECK_TRIES, RECHECK_GAP_S = "1A87", 3, 0.5
 
 
 def _write(path: Path, text: str) -> None:
@@ -62,7 +71,8 @@ def _write(path: Path, text: str) -> None:
 
 def new_state() -> dict:
     return {"schema": SCHEMA, "stage": "obd", "drives": 0, "obd": {}, "bus": {},
-            "sweep_next": SWEEP_FIRST, "sweep_skip": [], "sweep_mode": None, "modules": {}, "watch_passes": 0}
+            "sweep_next": SWEEP_FIRST, "sweep_skip": [], "sweep_mode": None, "modules": {}, "watch_passes": 0,
+            "recheck": {}}
 
 
 def _new_b22() -> dict:
@@ -154,12 +164,19 @@ def items_progress(m: dict) -> tuple[int, int]:
     return asked, total
 
 
+def recheck_left(state: dict) -> list[int]:
+    """The scan-tool addresses not asked again yet (``RECHECK``)."""
+    done = state.get("recheck") or {}
+    return [a for a in sorted(RECHECK) if f"{a:03X}" not in done]
+
+
 def work_left(state: dict) -> bool:
     if state["stage"] in ("obd", "listen", "watch"):
         return True
     if state["stage"] == "done":
         return False
-    return state["sweep_next"] <= SWEEP_LAST or any(not all(m["done"].values()) for m in state["modules"].values())
+    return (state["sweep_next"] <= SWEEP_LAST or bool(recheck_left(state))
+            or any(not all(m["done"].values()) for m in state["modules"].values()))
 
 
 # -- talking to one module ----------------------------------------------------
@@ -375,13 +392,17 @@ class Survey:
         if self.state["sweep_next"] <= SWEEP_LAST and self.stopped():
             self.sweep(8)
             return True
+        left = recheck_left(self.state)
+        if left and self.stopped():
+            self.recheck(left[0])
+            return True
         for key in sorted(self.state["modules"]):
             mod = self.state["modules"][key]
             if not all(mod["done"].values()):
                 self.map_module(int(key, 16), mod)
                 return True
-        if self.state["sweep_next"] <= SWEEP_LAST:
-            time.sleep(2)  # the sweep waits for the truck to stop
+        if self.state["sweep_next"] <= SWEEP_LAST or recheck_left(self.state):
+            time.sleep(2)  # the sweep and the recheck wait for the truck to stop
             return True
         return False
 
@@ -419,6 +440,59 @@ class Survey:
         finally:
             for cmd in ("ATCRA", "ATH0", "ATST32", f"ATSH{BROADCAST:03X}"):
                 e.command(cmd)
+
+    def recheck(self, req: int) -> None:
+        """Ask one scan-tool address again: identify, up to three tries, a reply on any id."""
+        name = RECHECK[req]
+        results = self.state.setdefault("recheck", {})
+        busy = {int(i, 16) for i in self.state["bus"].get("ids", {})}
+        if f"{req:03X}" in self.state["modules"]:
+            results[f"{req:03X}"] = f"{name}: already found by the sweep"
+            self.save()
+            return
+        if req in busy:
+            results[f"{req:03X}"] = f"{name}: not asked (that id carries the modules' own traffic)"
+            self.save()
+            return
+        results[f"{req:03X}"] = f"{name}: asking"
+        self.save()  # move on first, so an id that upsets the adapter is not retried forever
+        e = self.elm
+        answer = None
+        try:
+            e.command("ATH1")
+            e.command("ATST32")  # wait about 200 ms for an answer
+            e.command(f"ATSH{req:03X}")
+            e.command("ATCF000")
+            e.command("ATCM000")
+            for attempt in range(1, RECHECK_TRIES + 1):
+                started = time.monotonic()
+                try:
+                    raw = e.command(RECHECK_PROBE)
+                except ElmError as exc:
+                    self.this_drive["errors"].append(f"recheck {req:03X} try {attempt}: {exc}")
+                    raw = ""
+                got = [(resp, kind, value) for resp, kind, value in headed_replies(raw, RECHECK_PROBE)
+                       if resp not in busy and resp != req]
+                if got:
+                    answer = (attempt, got)
+                    break
+                if attempt < RECHECK_TRIES:
+                    time.sleep(max(0.0, RECHECK_GAP_S - (time.monotonic() - started)))
+        finally:
+            for cmd in ("ATCRA", "ATH0", "ATST32", f"ATSH{BROADCAST:03X}"):
+                e.command(cmd)
+        if answer is None:
+            results[f"{req:03X}"] = f"{name}: no answer to {RECHECK_PROBE} in {RECHECK_TRIES} tries"
+            self.note(f"recheck {req:03X} ({name}): no answer")
+        else:
+            attempt, got = answer
+            for resp, kind, value in got:
+                mod = _module(self.state, req, resp)
+                mod["found_by"].append(f"recheck {RECHECK_PROBE} try {attempt}:{kind}:{value}")
+            replies = ", ".join(f"{resp:03X}" for resp, _, _ in got)
+            results[f"{req:03X}"] = f"{name}: answered on {replies} (try {attempt})"
+            self.note(f"module answers at {req:03X} ({name}, replies on {replies}) on recheck try {attempt}")
+        self.save()
 
     def map_module(self, req: int, mod: dict) -> None:
         resp = int(mod["resp"], 16)
@@ -601,6 +675,10 @@ def report_markdown(state: dict, drive: dict) -> str:
     swept, total_ids = sweep_counts(state)
     lines.append(f"- Address sweep: {swept} of {total_ids} addresses checked "
                  "(only while stopped).")
+    rechecked = state.get("recheck") or {}
+    if rechecked:
+        lines.append(f"- Scan-tool addresses asked again: {len(rechecked)} of {len(RECHECK)}.")
+        lines += [f"  - {k}: {v}" for k, v in sorted(rechecked.items())]
     lines += ["", "## Modules found", "", "| Asks on | Replies on | Items | Refused | 21 | 22 | Notes |",
               "|---|---|---|---|---|---|---|"]
     for key in sorted(state["modules"]):

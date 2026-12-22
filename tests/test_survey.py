@@ -178,3 +178,54 @@ def test_talker_wakes_the_module_first():
     with survey.Talker(elm, 0x7E0, 0x7E8) as t:
         assert t.ask("22B010")[0] == "ok"
     assert 0x7E0 in elm.transport.woken
+
+
+class ShyModuleTransport(SimulatedTransport):
+    """A module at 7B9 that answers identify (1A 87) on 531, and only from the second try."""
+
+    def __init__(self, vehicle):
+        super().__init__(vehicle)
+        self.modules[0x7B9] = 0x531
+        self.asked = {}
+
+    def _handle(self, cmd):
+        if cmd.startswith("1A87") and self.header in (0x7B9, 0x7F0, 0x7F8):
+            self.asked[self.header] = self.asked.get(self.header, 0) + 1
+            if self.header != 0x7B9 or self.asked[self.header] < 2:
+                return "NO DATA"
+        return super()._handle(cmd)
+
+
+def test_scan_tool_addresses_are_asked_again(tmp_path, monkeypatch):
+    monkeypatch.setattr(survey, "RECHECK_GAP_S", 0.01)
+    vehicle = ParkedVehicle()
+    transport = ShyModuleTransport(vehicle)
+    elm = Elm327(transport)
+    elm.connect()
+    state_path = tmp_path / "state.json"
+    old = {**survey.new_state(), "stage": "map", "sweep_mode": "all", "bus": {"ids": {"620": {}}},
+           "sweep_next": survey.SWEEP_LAST + 1}
+    del old["recheck"]  # a state saved before the recheck existed
+    old["modules"]["7E0"] = {"resp": "7E8", "found_by": [], "ident": {}, "dtcs": {}, "items": {}, "refused": {},
+                             "next": {"21": 0, "22": 0}, "done": {"ident": True, "21": True, "22": True},
+                             "notes": [], "b22": {"probe": 256, "live": []}}
+    state_path.write_text(json.dumps(old))
+    assert survey.work_left(survey.load_state(state_path))
+    folder = tmp_path / "d"
+    folder.mkdir()
+    holder = {}
+    job = survey.Survey(elm, state_path, folder,
+                        keep_going=lambda: bool(survey.recheck_left(holder["job"].state)), listen_s=1.0)
+    holder["job"] = job
+    job.run(lambda ctx: True)
+    state = json.loads(state_path.read_text())
+    got = state["recheck"]
+    assert set(got) == {f"{a:03X}" for a in survey.RECHECK}
+    assert got["7B9"] == "ASBS: answered on 531 (try 2)"
+    assert state["modules"]["7B9"]["resp"] == "531"       # mapped like any other module from here on
+    assert got["7F0"].startswith("AMP: no answer") and transport.asked[0x7F0] == 3
+    assert got["7F8"].startswith("HFM: no answer") and transport.asked[0x7F8] == 3
+    assert got["7E0"] == "PCM: already found by the sweep"
+    assert got["620"].startswith("CGW: not asked")         # carries bus traffic: never sent on
+    assert transport.header == 0x7DF and transport.cra is None and not transport.headers
+    assert "Scan-tool addresses asked again: 13 of 13" in (folder / "report.md").read_text(encoding="utf-8")
