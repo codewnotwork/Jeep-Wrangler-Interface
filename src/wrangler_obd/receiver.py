@@ -39,6 +39,7 @@ STATUS_FILE = "pi-status.json"
 REQUESTS_FILE = "pi-requests.json"  #: what the app wants the Pi to do, handed over in the reply to its check-in
 INDEX_FILE = "pi-received.json"
 DRIVE_SUFFIX = "jeep drive"  #: the Jeep's; each car's is its profile's ``drive_label``
+LAUNCH_ENV = "WRANGLER_RECEIVER_LAUNCH"  #: set by whoever starts a receiver, to know it when it answers
 RELOAD_GAP_S = 2.0  #: an unknown pairing code re-reads the cars' pairing files at most this often
 
 
@@ -229,7 +230,16 @@ class Garage:
         self.receivers: dict[str, Receiver] = {}
         self.lock = threading.Lock()
         self.loaded_at = 0.0
+        self.busy_at: float | None = None  #: when a drive (or the logger's own update) last moved
         self.load()
+
+    def touch(self) -> None:
+        self.busy_at = time.monotonic()
+
+    def quiet_for(self, seconds: float) -> bool:
+        """No file of a drive, or of a Pi's own update, in the last ``seconds``. Check-ins don't count:
+        a Pi that is on at home sends one every 30 seconds."""
+        return self.busy_at is None or time.monotonic() - self.busy_at >= seconds
 
     def load(self) -> None:
         for key, folder in self.cars.items():
@@ -295,13 +305,15 @@ class Handler(BaseHTTPRequestHandler):
             return
         path = urlparse(self.path).path
         if path == "/ping":
-            return self._json({"ok": True, "name": socket.gethostname()})
+            return self._json({"ok": True, "name": socket.gethostname(),
+                               "launch": os.environ.get(LAUNCH_ENV)})
         if path.startswith("/update/"):
             return self._update(path[len("/update/"):])
         self._json({"error": "unknown"}, 404)
 
     def _update(self, what: str) -> None:
         """The Pi updating itself from this PC's copy of the logger (``piupdate.py``)."""
+        self.garage.touch()
         from . import pisetup  # here, not at the top: pisetup imports this module
 
         if what == "manifest":
@@ -326,6 +338,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if len(parts) != 3 or parts[0] != "drives":
                 return self._json({"error": "unknown"}, 404)
+            self.garage.touch()
             self.receiver.put_file(parts[1], parts[2], self._body(), self.headers.get(sync.SHA_HEADER))
             self._json({"ok": True})
         except ValueError as exc:
@@ -408,6 +421,14 @@ def is_running(data_dir: Path | None = None, port: int = sync.HTTP_PORT) -> bool
     return sync.Uploader(token, port=port)._ping(f"http://127.0.0.1:{port}")
 
 
+def answering(token: str, port: int = sync.HTTP_PORT) -> dict:
+    """What the receiver on this computer says about itself (``/ping``), or {} when none answers."""
+    try:
+        return sync.Uploader(token, port=port)._request("GET", f"http://127.0.0.1:{port}/ping", timeout=3)
+    except sync.ReceiverError:
+        return {}
+
+
 def port_taken(port: int = sync.HTTP_PORT) -> bool:
     """Whether something already listens on the receiver's port on this computer. With
     ``is_running`` False, that's a receiver that doesn't know the car: one started before
@@ -417,26 +438,6 @@ def port_taken(port: int = sync.HTTP_PORT) -> bool:
             return True
     except OSError:
         return False
-
-
-def main(argv: list[str] | None = None) -> int:
-    try:
-        server, udp = serve()
-    except OSError:
-        return 0  # already running
-    try:
-        server.serve_forever()
-    except KeyboardInterrupt:
-        pass
-    finally:
-        server.server_close()
-        if udp:
-            udp.close()
-    return 0
-
-
-if __name__ == "__main__":
-    sys.exit(main())
 
 
 def received_drives(data_dir: Path | None = None, limit: int = 50, label: str | None = None) -> list[dict]:
@@ -497,3 +498,17 @@ def settle_requests(data_dir: Path, status: dict) -> dict:
 def status(data_dir: Path | None = None) -> dict:
     """What the Pi said the last time it checked in, or {}."""
     return _read_json(Path(data_dir or default_data_dir()) / STATUS_FILE, {})
+
+
+def main(argv: list[str] | None = None) -> int:
+    from . import autoupdate  # here, not at the top: it imports this module
+
+    try:
+        server, udp = serve()
+    except OSError:
+        return 0  # already running
+    return autoupdate.Host(server, udp).run()
+
+
+if __name__ == "__main__":  # last: everything above must exist before the server starts
+    sys.exit(main())

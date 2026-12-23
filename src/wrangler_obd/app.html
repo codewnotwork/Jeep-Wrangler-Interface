@@ -207,12 +207,14 @@
     <details class="settings">
       <summary>App version: <span id="ver-summary">checking…</span></summary>
       <div class="row">
-        <label><input type="checkbox" id="auto-update"> Update automatically when the app starts</label>
+        <label><input type="checkbox" id="auto-update"> Update automatically (when the app starts, and once a day in the background)</label>
         <button id="update-now">Check for updates now</button>
         <span id="update-msg"></span>
       </div>
+      <p id="bg-update"></p>
       <p>Updates come from GitHub and need an internet connection. Without one (in the truck, for example) the
-        app starts as usual. Your recordings and settings in Documents\jeep-data are never changed.</p>
+        app starts as usual. The daily check is done by the drive receiver, for both cars, while no drive is arriving
+        and no app is open; it keeps the version before, and puts it back if the new one won't run. Your recordings and settings in Documents\jeep-data are never changed.</p>
     </details>
     <div class="row" id="mon-tools" hidden>
       <input class="notes" id="marker-text" placeholder="Marker: what did you just change? (e.g. unplugged purge valve)" maxlength="200">
@@ -322,6 +324,7 @@
     <p>Accepts drives from the Pi over your home WiFi. It runs quietly in the background, so this app doesn't need to be open.</p>
     <div class="row"><span id="rcv-status"><span class="dot"></span>Checking…</span><button id="rcv-start" hidden>Start it now</button></div>
     <div class="row" style="margin-top:8px" id="rcv-auto-row"><label><input type="checkbox" id="rcv-auto"> Start the receiver when Windows starts</label></div>
+    <div class="muted" id="rcv-update" style="margin-top:8px"></div>
     <p style="margin-top:10px">If Windows asks whether to allow Python on your network, click <b>Allow</b> (private networks). That lets the Pi reach this PC.</p>
   </section>
 
@@ -862,9 +865,25 @@ const UPDATE_TEXT = {
   offline: "Could not reach GitHub (no internet?). Using the installed version.",
   private: "Updates need the GitHub repository to be public.",
   developer: "This copy is a git checkout, so it is not updated automatically.",
+  undone: "The newest version was tried and would not run on this PC. Using the version before it.",
 };
 function shortDate(iso) { return iso ? new Date(iso).toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" }) : ""; }
+const BG_TEXT = {
+  current: "this is the newest version", "tests running": "a newer version is still being tested on GitHub",
+  "tests failed": "the newest version failed its tests on GitHub, so it was left alone",
+  offline: "GitHub could not be reached; it tries again within the hour",
+};
+function backgroundText(b) {
+  if (!b || !b.checked_at) return "Daily background check: none yet.";
+  const when = new Date(b.checked_at * 1000).toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
+  const short = c => c && c.commit ? c.commit.slice(0, 7) : "";
+  const what = b.status === "updated" ? `updated to ${short(b.installed)} (${(b.installed || {}).message || ""})`
+    : b.status === "undone" ? `version ${short(b.latest)} would not run here, so the version before was put back${b.error ? ` (${b.error})` : ""}`
+    : BG_TEXT[b.status] || `the check failed: ${b.error || "unknown error"}`;
+  return `Last background check, ${when}: ${what}.`;
+}
 function showVersion(v) {
+  $("bg-update").textContent = backgroundText(v.background);
   const last = v.last_check || {};
   const inst = (v.installed && v.installed.commit) ? v.installed : (last.installed || {});
   $("ver-summary").textContent = inst.commit ? `${inst.commit.slice(0, 7)} from ${shortDate(inst.date)}` : "not recorded yet";
@@ -917,6 +936,7 @@ async function pollPi() {
   $("rcv-start").hidden = up || r.receiver_other;
   $("rcv-auto-row").hidden = !r.autostart_supported;
   $("rcv-auto").checked = r.autostart;
+  $("rcv-update").textContent = backgroundText(r.background);
   $("pi-wake-hint").hidden = !r.mac;
   $("pi-wake-mac").textContent = r.mac || "";
   const s = r.status || {};

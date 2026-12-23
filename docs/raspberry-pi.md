@@ -157,6 +157,11 @@ normal logging carries on after it.
 - Mode 06 (misfire counts included) and readiness are read again about every 10 minutes, at a
   stop when there is one and by 15 minutes at the latest. Logging pauses while they are read.
 - The tab shows when the Pi last checked in, and how many drives are waiting.
+- **The PC updates itself once a day.** The receiver asks GitHub for a newer version, installs it
+  only if GitHub's tests passed, and only while no drive is arriving and neither app is open,
+  then restarts itself. If the new version won't run, it puts the one before back and doesn't try
+  that version again. The logger tab shows the last check. It needs the receiver running (tick
+  **Start the receiver when Windows starts**) and "Update automatically" on in both apps.
 - **Updates are automatic.** When the app on the PC has updated, the Pi takes the same
   logger from the PC the next time it is home with every drive sent and no drive
   running (usually in the minutes after the key goes off). Each file is checked

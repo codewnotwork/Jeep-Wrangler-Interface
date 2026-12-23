@@ -56,7 +56,8 @@ Press **Connect**, then use the **Dashboard** tab:
 
 **Updates** happen by themselves: each time you open the app with an internet connection, it
 checks GitHub for a newer version and installs it before the window opens (your recordings and
-settings are not touched). Offline, it starts as usual. You can turn this off, or check by hand,
+settings are not touched). The drive receiver also checks once a day in the background
+([details](docs/raspberry-pi.md#day-to-day)). Offline, it starts as usual. You can turn this off, or check by hand,
 under "App version" on the Dashboard tab. This needs the GitHub repository to be public.
 
 The **Guided steps** tab keeps the one-button procedures (pedal map, record a drive, idle
@@ -291,6 +292,7 @@ print(elm.read_dtcs())
 - `economy.py`: fuel use and mpg estimate from MAP, RPM and intake temperature
 - `drives.py`: one summary line per drive (mpg estimate, warm-up, fuel corrections) and the drive history
 - `battery.py`: resting, cranking and charging voltage numbers, and key ons without a start
+- `autoupdate.py`: the receiver's daily background update, with a way back if the new version won't run
 - `vehicles.py`: vehicle profiles (Jeep, Trax): report name, data folder, module addresses
 - `extras.py`: manufacturer readings to try, one list per vehicle (Jeep list from the OBDb signal set)
 - `scan.py`: finds manufacturer data items (services 21 and 22) on one module
