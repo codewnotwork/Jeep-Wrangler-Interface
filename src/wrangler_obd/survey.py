@@ -66,6 +66,7 @@ RECHECK_BY_VEHICLE: dict[str, dict[int, str]] = {"jeep": RECHECK}
 def recheck_list() -> dict[int, str]:
     """The scan-tool addresses to ask again on the active car (vehicles.py); {} if it has none."""
     return RECHECK_BY_VEHICLE.get(vehicles.current().key, {})
+CONTEXT_FILE = "survey-context.csv"  #: speed, rpm and temperatures during a survey drive
 RECHECK_PROBE, RECHECK_TRIES, RECHECK_GAP_S = "1A87", 3, 0.5
 
 
@@ -266,7 +267,7 @@ class Survey:
         self.t0 = time.monotonic()
         self.this_drive = {"drive": self.state["drives"], "started_stage": self.state["stage"], "did": [],
                            "errors": []}
-        self.context_file = open(folder / "survey-context.csv", "w", newline="", encoding="utf-8")
+        self.context_file = open(folder / CONTEXT_FILE, "w", newline="", encoding="utf-8")
         self.context_csv = csv.writer(self.context_file)
         self.context_csv.writerow(["elapsed_s", "stage", *CONTEXT])
         self.ctx: dict[str, float] = {}

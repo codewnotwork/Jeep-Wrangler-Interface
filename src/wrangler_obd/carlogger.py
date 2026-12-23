@@ -42,6 +42,7 @@ import json
 import logging
 import os
 import re
+import secrets
 import shutil
 import signal
 import socket
@@ -53,9 +54,10 @@ from glob import glob
 from pathlib import Path
 from typing import Callable
 
-from . import __version__, battery, checks, drives, economy, itemwatch, report, scan as scan_mod, survey as survey_mod, sync, vehicles
+from . import __version__, battery, checks, drives, durable, economy, itemwatch, report, scan as scan_mod, survey as survey_mod, sync, vehicles
 from .elm327 import Elm327, ElmError
 from .monitor import SELF_TEST_S, SELF_TESTS_FILE, VOLTAGE_FILE, Monitor
+from .piupdate import GOOD_AFTER_S
 from .transport import SerialTransport, TransportError
 
 log = logging.getLogger("wrangler-logger")
@@ -143,13 +145,45 @@ DEFAULTS: dict = {
 }
 
 
-def load_config(path: str | Path | None) -> dict:
+CONFIG_COPY = "settings-last-good.json"  #: in the data folder: the settings as they last read well
+
+
+def _read_config(path: Path) -> dict:
+    doc = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(doc, dict) or not doc:
+        raise ValueError("no settings in it")
+    return doc
+
+
+def load_config(path: str | Path | None, copy_dir: str | Path | None = None) -> dict:
+    """The defaults with the settings file on top.
+
+    A damaged or empty settings file (a power cut, a bad card) must not stop the logger: a copy of
+    the last good one is kept in the data folder and used instead. ``settings_problem`` then says so."""
     cfg = dict(DEFAULTS)
-    if path:
+    if not path:
+        return cfg
+    copy = Path(copy_dir or DEFAULTS["data_dir"]) / CONFIG_COPY
+    try:
+        doc = _read_config(Path(path))
+    except FileNotFoundError:
+        log.warning("no config at %s, using defaults", path)
+        return cfg
+    except (OSError, ValueError) as exc:
+        cfg["settings_problem"] = f"{path} is damaged ({exc}); "
         try:
-            cfg.update(json.loads(Path(path).read_text(encoding="utf-8")))
-        except FileNotFoundError:
-            log.warning("no config at %s, using defaults", path)
+            cfg.update(_read_config(copy))
+            cfg["settings_problem"] += "using the copy of the last good settings"
+        except (OSError, ValueError):
+            cfg["settings_problem"] += "no copy either, using the defaults. Run Install on Pi"
+        log.warning("%s", cfg["settings_problem"])
+        return cfg
+    cfg.update(doc)
+    try:
+        if copy.parent.is_dir() and (not copy.exists() or copy.read_text(encoding="utf-8") != json.dumps(doc)):
+            _write_durable(copy, json.dumps(doc), mode=0o600)  # it holds the pairing code
+    except (OSError, ValueError) as exc:
+        log.warning("no copy of the settings kept: %r", exc)
     return cfg
 
 
@@ -165,6 +199,7 @@ def _run(cmd: list[str], timeout: float = 5.0) -> str | None:
 
 
 MIN_PLAUSIBLE_TIME = 1_765_000_000  #: Dec 2025: a clock reading earlier than this was never set
+POWER_UNKNOWN_S = 30                #: the board not answering this long: the power may have been back unseen
 CLOCK_TRUST_GAP_S = 60              #: the board's clock must be this far ahead before it replaces the Pi's
 
 
@@ -269,27 +304,7 @@ def power_board(spec: str):
 # -- the drives on the card -------------------------------------------------------
 
 
-def _fsync_dir(path: Path) -> None:
-    try:
-        fd = os.open(path, os.O_RDONLY)
-    except OSError:
-        return
-    try:
-        os.fsync(fd)
-    except OSError:
-        pass
-    finally:
-        os.close(fd)
-
-
-def _write_durable(path: Path, text: str) -> None:
-    tmp = path.with_name(path.name + ".tmp")
-    with open(tmp, "w", encoding="utf-8") as fh:
-        fh.write(text)
-        fh.flush()
-        os.fsync(fh.fileno())
-    os.replace(tmp, path)
-    _fsync_dir(path.parent)
+_write_durable = durable.write_text
 
 
 def read_log(path: Path) -> list[tuple[float, dict[str, float]]]:
@@ -300,12 +315,12 @@ def read_log(path: Path) -> list[tuple[float, dict[str, float]]]:
     except OSError:
         return samples
     with fh:
-        reader = csv.reader(fh)
-        header = next(reader, None)
+        rows = battery.csv_rows(fh)
+        header = next(rows, None)
         if not header or len(header) < 2:
             return samples
         keys = [h.rsplit(" (", 1)[0] for h in header[2:]]
-        for row in reader:
+        for row in rows:
             if len(row) != len(header):
                 continue
             try:
@@ -315,6 +330,41 @@ def read_log(path: Path) -> list[tuple[float, dict[str, float]]]:
                 continue
             samples.append((t, values))
     return samples
+
+
+def _survey_or_hunt(partial: Path) -> dict | None:
+    """What a survey or transmission hunt cut off by a power loss left behind: its kind and length.
+
+    None for a normal recording. The report is written here if there is none yet."""
+    passes = []
+    for path in sorted(partial.glob("hunt-pass-*.json")):
+        try:
+            passes.append(json.loads(path.read_text(encoding="utf-8")))
+        except ValueError:
+            continue
+    if passes:
+        summary = hunt_summary(passes)
+        _write_durable(partial / "hunt-summary.json", json.dumps(summary, indent=2))
+        _write_durable(partial / "report.md", hunt_markdown(summary, "the power was cut"))
+        return {"kind": "transmission temperature hunt", "passes": len(passes),
+                "duration_s": float(passes[-1].get("ended_s") or 0)}
+    context = partial / survey_mod.CONTEXT_FILE
+    if not context.is_file():
+        return None
+    times = []
+    with open(context, newline="", encoding="utf-8", errors="replace") as fh:
+        for row in battery.csv_rows(fh):
+            try:
+                times.append(float(row[0]))
+            except (ValueError, IndexError):
+                continue
+    if len(times) < 2:
+        return None  # it had barely begun: nothing to keep
+    if not (partial / "report.md").is_file():
+        _write_durable(partial / "report.md", "# Full data survey\n\nThe power was cut before this part of the "
+                       "survey was saved. What it found is kept with the survey's progress on the Pi, and the next "
+                       "survey report includes it.\n")
+    return {"kind": "full data survey", "duration_s": times[-1] - times[0]}
 
 
 def _add_end_reason(folder: Path, reason: str) -> None:
@@ -366,7 +416,7 @@ def read_self_tests(path: Path) -> list[dict]:
     """``self-tests.jsonl`` back into its readings; a line cut short by a power loss is left out."""
     out = []
     try:
-        for line in path.read_text(encoding="utf-8").splitlines():
+        for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
             try:
                 out.append(json.loads(line))
             except ValueError:
@@ -383,6 +433,7 @@ class DriveStore:
     """
 
     SENT = ".sent"
+    DAMAGED = ".damaged"  #: ends the name of a leftover that could not be finished
 
     def __init__(self, root: Path) -> None:
         self.root = Path(root)
@@ -391,23 +442,31 @@ class DriveStore:
     def new(self, now: float | None = None) -> tuple[str, Path]:
         stamp = datetime.fromtimestamp(now or time.time()).strftime("%Y%m%d-%H%M%S")
         host = re.sub(r"[^A-Za-z0-9-]", "", socket.gethostname())[:30] or "pi"
-        drive_id = f"{host}-{stamp}"
+        # The ending keeps two drives apart when the clock repeats itself (a power cut before the
+        # time was saved): the PC would take the second one for a drive it already has.
+        drive_id = f"{host}-{stamp}-{secrets.token_hex(3)}"
         path = self.root / f"{drive_id}.partial"
         path.mkdir(parents=True, exist_ok=True)
         return drive_id, path
 
     def finish(self, partial: Path, meta: dict) -> Path:
+        drive_id = partial.name[: -len(".partial")]
+        final = partial.with_name(drive_id)
+        while final.exists():
+            final = partial.with_name(f"{drive_id}-{secrets.token_hex(3)}")
+        if final.name != drive_id:
+            meta = {**meta, "drive_id": final.name}
+        durable.sync_files(partial)
         _write_durable(partial / "meta.json", json.dumps(meta, indent=2))
-        final = partial.with_name(partial.name[: -len(".partial")])
         os.replace(partial, final)
-        _fsync_dir(self.root)
+        durable.sync_dir(self.root)
         return final
 
     def discard(self, path: Path) -> None:
         shutil.rmtree(path, ignore_errors=True)
 
     def finished(self) -> list[Path]:
-        return sorted(p for p in self.root.iterdir() if p.is_dir() and not p.name.endswith(".partial")
+        return sorted(p for p in self.root.iterdir() if p.is_dir() and not p.name.endswith((".partial", self.DAMAGED))
                       and (p / "meta.json").is_file())
 
     def pending(self) -> list[Path]:
@@ -423,47 +482,98 @@ class DriveStore:
         _write_durable(path / self.SENT, json.dumps({"pc_folder": pc_folder, "at": time.time()}))
 
     def recover(self, notes: str = "", speed_factor: float = 1.0) -> list[Path]:
-        """Finish drives that were cut off by a power loss, from what reached the card."""
+        """Finish drives that were cut off by a power loss, from what reached the card.
+
+        Each one on its own: a leftover that can't be finished must not keep the logger from
+        starting. One that can't be written now (card full or read-only) is left for the next
+        start; one that is damaged beyond reading is set aside as ``<id>.damaged``."""
         recovered = []
         for partial in sorted(self.root.glob("*.partial")):
-            samples = read_log(partial / "log.csv")
-            trace = battery.read_trace(partial / VOLTAGE_FILE)
-            no_start = None
-            if trace and not any(v.get("rpm", 0) >= battery.RUNNING_RPM for _, v in samples):
-                no_start = battery.no_start(trace)  # power cut with the key on, before any start
-            if len(samples) < 2 and not (no_start and no_start["dips"]):
-                self.discard(partial)
-                continue
-            duration = samples[-1][0] - samples[0][0] if len(samples) > 1 else no_start["seconds"]
             try:
-                if not (partial / "report.json").exists():
-                    summary = report.summarize_log(samples, duration)
-                    doc = report.offline_report(summary, "log.csv", notes=notes,
-                                                fuel_economy=economy.summarize(samples, speed_factor))
-                    doc["recovered_after_power_loss"] = True
-                    doc["drive"] = drives.drive_summary(samples, speed_factor)
-                    doc["cranking"] = battery.crank_from_trace(trace)
-                    doc["drive"]["cranking_min_v"] = (doc["cranking"] or {}).get("cranking_min_v")
-                    checks.add_to_report(doc, samples, speed_factor)
-                    tests = read_self_tests(partial / SELF_TESTS_FILE)
-                    if tests:
-                        report.add_self_tests(doc, tests, SELF_TEST_S)
-                    if no_start:
-                        doc["key_on_no_start"] = no_start
-                    (partial / "report.json").write_text(report.to_json(doc), encoding="utf-8")
-                    (partial / "report.md").write_text(report.to_markdown(doc), encoding="utf-8")
-            except Exception as exc:  # the log itself is still worth keeping
-                log.warning("could not build a report for %s: %r", partial.name, exc)
-            drive_id = partial.name[: -len(".partial")]
-            start = _start_epoch(partial / "log.csv") or partial.stat().st_mtime - duration
-            meta = {"drive_id": drive_id, "start_epoch": start, "end_epoch": start + duration,
-                    "duration_s": round(duration, 1), "samples": len(samples),
-                    "end_reason": "power was cut before the drive was saved", "recovered": True,
-                    "logger_version": __version__, "pi": socket.gethostname()}
-            if no_start:
-                meta["kind"] = sync.NO_START
-            recovered.append(self.finish(partial, meta))
+                done = self._recover_one(partial, notes, speed_factor)
+            except OSError as exc:
+                log.warning("could not finish %s now, trying again at the next start: %r", partial.name, exc)
+            except Exception as exc:
+                log.warning("%s is damaged and set aside: %r", partial.name, exc)
+                self._set_aside(partial)
+            else:
+                if done is not None:
+                    recovered.append(done)
         return recovered
+
+    def _set_aside(self, partial: Path) -> None:
+        name = partial.name[: -len(".partial")]
+        target, n = self.root / f"{name}{self.DAMAGED}", 2
+        while target.exists():
+            target, n = self.root / f"{name}-{n}{self.DAMAGED}", n + 1
+        try:
+            os.replace(partial, target)
+        except OSError as exc:
+            log.warning("could not set %s aside: %r", partial.name, exc)
+
+    def set_aside(self) -> list[str]:
+        return sorted(p.name for p in self.root.glob(f"*{self.DAMAGED}"))
+
+    def _recover_one(self, partial: Path, notes: str, speed_factor: float) -> Path | None:
+        # When it was cut off, before anything is written here.
+        ended = max((p.stat().st_mtime for p in partial.iterdir()), default=partial.stat().st_mtime)
+        for leftover in partial.glob("*.tmp"):
+            leftover.unlink()  # a file that was being written when the power went
+        other = _survey_or_hunt(partial)
+        if other is not None:
+            return self._finish_recovered(partial, other, other.pop("duration_s"), 0, ended)
+        samples = read_log(partial / "log.csv")
+        trace = battery.read_trace(partial / VOLTAGE_FILE)
+        no_start = None
+        if trace and not any(v.get("rpm", 0) >= battery.RUNNING_RPM for _, v in samples):
+            no_start = battery.no_start(trace)  # power cut with the key on, before any start
+        if len(samples) < 2 and not (no_start and no_start["dips"]):
+            self.discard(partial)
+            return None
+        duration = samples[-1][0] - samples[0][0] if len(samples) > 1 else no_start["seconds"]
+        try:
+            self._recover_report(partial, samples, trace, no_start, duration, notes, speed_factor)
+        except OSError:
+            raise
+        except Exception as exc:  # the log itself is still worth keeping
+            log.warning("could not build a report for %s: %r", partial.name, exc)
+        return self._finish_recovered(partial, {"kind": sync.NO_START} if no_start else {}, duration, len(samples),
+                                      ended)
+
+    def _recover_report(self, partial: Path, samples: list, trace: list, no_start: dict | None, duration: float,
+                        notes: str, speed_factor: float) -> None:
+        """The report from the log, unless a whole one was saved before the power went."""
+        doc = None
+        try:
+            doc = json.loads((partial / "report.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            pass
+        if not isinstance(doc, dict) or not doc:
+            summary = report.summarize_log(samples, duration)
+            doc = report.offline_report(summary, "log.csv", notes=notes,
+                                        fuel_economy=economy.summarize(samples, speed_factor))
+            doc["recovered_after_power_loss"] = True
+            doc["drive"] = drives.drive_summary(samples, speed_factor)
+            doc["cranking"] = battery.crank_from_trace(trace)
+            doc["drive"]["cranking_min_v"] = (doc["cranking"] or {}).get("cranking_min_v")
+            checks.add_to_report(doc, samples, speed_factor)
+            tests = read_self_tests(partial / SELF_TESTS_FILE)
+            if tests:
+                report.add_self_tests(doc, tests, SELF_TEST_S)
+            if no_start:
+                doc["key_on_no_start"] = no_start
+            _write_durable(partial / "report.json", report.to_json(doc))
+        elif (partial / "report.md").is_file() and (partial / "report.md").stat().st_size:
+            return
+        _write_durable(partial / "report.md", report.to_markdown(doc))
+
+    def _finish_recovered(self, partial: Path, extra: dict, duration: float, samples: int, ended: float) -> Path:
+        start = _start_epoch(partial / "log.csv") or ended - duration
+        meta = {"drive_id": partial.name[: -len(".partial")], "start_epoch": start, "end_epoch": start + duration,
+                "duration_s": round(duration, 1), "samples": samples,
+                "end_reason": "power was cut before the drive was saved", "recovered": True,
+                "logger_version": __version__, "pi": socket.gethostname(), **extra}
+        return self.finish(partial, meta)
 
     def prune(self, keep_sent: int, min_free_mb: int) -> None:
         sent = [p for p in self.finished() if (p / self.SENT).exists()]
@@ -703,6 +813,9 @@ class CarLogger:
         self.update: dict = {}            #: the last self-update check (``piupdate.check``)
         self._update_at: float | None = None
         self.restart_pending = False      #: a self-update is installed and waits for a restart
+        self._proven = False              #: this version has recorded something (``_update_works``)
+        #: Drives that could not be sent for a reason of their own (a file that can't be read), and why.
+        self.unsendable: dict[str, str] = {}
         self.restart_requested = False    #: quitting so systemd starts the updated version
         self.powered_off = False
 
@@ -761,9 +874,7 @@ class CarLogger:
         return None
 
     def run(self) -> None:
-        from .piupdate import GOOD_AFTER_S
-
-        good = threading.Timer(GOOD_AFTER_S, self._mark_update_good)
+        good = threading.Timer(GOOD_AFTER_S, self._update_survived)
         good.daemon = True
         good.start()
         if self.cfg.get("live_in_drive") and self.mailbox is None:
@@ -779,8 +890,12 @@ class CarLogger:
             self.sync_clock()  # before anything is named by its start time
         except Exception as exc:
             log.warning("clock check failed: %r", exc)
-        for path in self.store.recover(speed_factor=float(self.cfg.get("speed_factor") or 1.0)):
-            log.info("finished %s from its log after a power cut", path.name)
+        try:
+            self.store.prune(int(self.cfg["keep_sent"]), int(self.cfg["min_free_mb"]))  # room to finish them
+            for path in self.store.recover(speed_factor=float(self.cfg.get("speed_factor") or 1.0)):
+                log.info("finished %s from its log after a power cut", path.name)
+        except Exception as exc:  # whatever is left over, today's drive comes first
+            log.warning("could not finish interrupted recordings: %r", exc)
         try:
             self.power.setup(self.cfg)
         except Exception as exc:
@@ -911,6 +1026,8 @@ class CarLogger:
                         self.led.show("ready")
                     elif monitor.crank.done:
                         self.led.show("heartbeat")  # cranked; waiting for the rpm to climb
+                if monitor.count and monitor.clock() >= GOOD_AFTER_S:
+                    self._update_works()
                 if not monitor.running:
                     reason, probed = monitor.error or "recording stopped", None
                     if not started and monitor.engine_ran:
@@ -940,6 +1057,8 @@ class CarLogger:
             self.state = "saving the drive"
             monitor.stop()
             monitor.join(180)
+            if monitor.count and (monitor.error is None or monitor.lost_contact is not None):
+                self._update_works()
             samples = monitor.window()
             duration = samples[-1][0] - samples[0][0] if len(samples) > 1 else 0.0
             if started:
@@ -1272,21 +1391,35 @@ class CarLogger:
 
     def _restart_if_updated(self) -> None:
         """Start the new version now if that's safe: on outside power and no drive going.
-        On the board's battery (the key-off shutdown) it waits for the next boot instead."""
+        On the board's battery (the key-off shutdown), or when the board can't say, it waits
+        for the next round or the next boot instead."""
         if self.restart_pending and self.idle.is_set() and not self.power_lost.is_set() \
-                and self.power.external() is not False:
+                and (self.power.name == "none" or self.power.external() is True):
             log.info("restarting to run the updated logger")
             self.restart_requested = True
             self.quit.set()
 
-    def _mark_update_good(self) -> None:
+    def _update_survived(self) -> None:
+        """A minute after the start: this start doesn't count against a version on trial."""
         from . import piupdate
 
         if not self.quit.is_set():
             try:
-                piupdate.mark_good(self._state_dir())
+                piupdate.survived(self._state_dir())
             except OSError as exc:
-                log.warning("could not mark the update good: %r", exc)
+                log.warning("could not note that the update runs: %r", exc)
+
+    def _update_works(self) -> None:
+        """This version has recorded: an update on trial is kept from now on."""
+        from . import piupdate
+
+        if self._proven:
+            return
+        self._proven = True
+        try:
+            piupdate.mark_good(self._state_dir())
+        except OSError as exc:
+            log.warning("could not mark the update good: %r", exc)
 
     def status(self) -> dict:
         return {
@@ -1300,6 +1433,8 @@ class CarLogger:
             "clock_synced": clock_synced(), "time": time.time(), **self.power.details(),
             "update": self.update or None, "update_waiting_for_restart": self.restart_pending,
             "update_rolled_back": _rolled_back(self._state_dir()) or None,
+            "drives_not_sendable": self.unsendable or None, "recordings_set_aside": self.store.set_aside() or None,
+            "settings_problem": self.cfg.get("settings_problem"),
         }
 
     def upload_round(self) -> dict:
@@ -1307,6 +1442,7 @@ class CarLogger:
         with self.upload_lock:
             result: dict = {"at": time.time(), "found": False, "sent": 0, "error": None}
             pending = self.store.pending()
+            self.unsendable = {}  # tried again every round
             base = self.uploader.find()
             if base:
                 result["found"] = True
@@ -1320,18 +1456,22 @@ class CarLogger:
                         self.store.mark_sent(path, pc_folder)
                         result["sent"] += 1
                         log.info("sent %s to the PC as %r", path.name, pc_folder)
+                    except sync.DriveRefused as exc:
+                        self._skip_drive(path, exc)
                     except sync.ReceiverError as exc:
                         result["error"] = str(exc)
                         log.warning("could not send %s: %s", path.name, exc)
                         break
-                if not result["error"] and not self.store.pending():
+                    except Exception as exc:  # a file on the card that can't be read
+                        self._skip_drive(path, exc)
+                if not result["error"] and not self.waiting():
                     self.maybe_update()
                 try:
                     self.apply_requests(self.uploader.send_status(self.status()))
                 except sync.ReceiverError:
                     pass
                 self._restart_if_updated()
-            elif pending and self.cfg.get("wake_mac"):
+            elif any(p.name not in self._skipped_before for p in pending) and self.cfg.get("wake_mac"):
                 now = time.monotonic()
                 if self._woke_at is None or now - self._woke_at >= float(self.cfg.get("wake_every_s") or 0):
                     if sync.wake(str(self.cfg["wake_mac"])):
@@ -1339,8 +1479,20 @@ class CarLogger:
                         result["woke"] = True
                         log.info("no receiver answered; sent a wake-up to %s", self.cfg["wake_mac"])
             self.store.prune(int(self.cfg["keep_sent"]), int(self.cfg["min_free_mb"]))
+            self._skipped_before = self.unsendable if base else self._skipped_before
             self.last_upload = result
             return result
+
+    _skipped_before: dict = {}  #: ``unsendable`` when the PC was last there: not worth waking it for
+
+    def _skip_drive(self, path: Path, exc: BaseException) -> None:
+        """One drive that can't be sent must not hold up the others, the check-in or an update."""
+        self.unsendable[path.name] = str(exc) or repr(exc)
+        log.warning("%s can't be sent, carrying on with the others: %r", path.name, exc)
+
+    def waiting(self) -> list[Path]:
+        """Finished drives the PC doesn't have yet and could get."""
+        return [p for p in self.store.pending() if p.name not in self.unsendable]
 
     # -- power ------------------------------------------------------------------
 
@@ -1351,21 +1503,33 @@ class CarLogger:
                 return
 
     _off_since: float | None = None
+    _answered_at: float = 0.0  #: when the board last said whether there is outside power
 
     def check_power(self, now: float, external: bool | None) -> None:
         """One look at the outside power. Separate from the loop so it can be tested step by step."""
         cfg = self.cfg
-        if external is False:
+        if external is None:
+            # The board didn't answer this time: that says nothing either way. Only when it goes on
+            # for a while could the power have come back unseen, and the count starts over.
+            if self._off_since is None:
+                return
+            if not self.power_lost.is_set() and now - self._answered_at > POWER_UNKNOWN_S:
+                self._off_since = None
+                return
+        elif external is False:
+            self._answered_at = now
             self._off_since = self._off_since if self._off_since is not None else now
         else:
+            self._answered_at = now
             self._off_since = None
-            if self.power_lost.is_set() and external is True:
+            if self.power_lost.is_set():
                 log.info("power is back, carrying on")
                 self.power_lost.clear()
                 self.power_lost_at = None
                 self.power_off_since = None
             return
-        if not self.power_lost.is_set() and now - self._off_since >= float(cfg["power_off_confirm_s"]):
+        if (external is False and not self.power_lost.is_set()
+                and now - self._off_since >= float(cfg["power_off_confirm_s"])):
             log.info("outside power is gone (key off)")
             self.power_lost_at = now
             self.power_off_since = self._off_since
@@ -1396,7 +1560,7 @@ class CarLogger:
         if now - lost >= grace:
             return True
         tried = self.last_upload.get("at") is not None
-        if tried and not self.store.pending():
+        if tried and not self.waiting():
             return True  # everything is on the PC
         if self.waiting_for_wake(now):
             return False  # a sleeping PC was just woken: give it time to answer

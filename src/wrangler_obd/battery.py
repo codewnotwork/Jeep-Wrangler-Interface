@@ -18,7 +18,7 @@ from __future__ import annotations
 import csv
 import statistics
 from pathlib import Path
-from typing import Mapping, Sequence
+from typing import Iterator, Mapping, Sequence
 
 CRANK_RPM = 100.0       #: below this the engine is off
 RUNNING_RPM = 400.0     #: above this it has started
@@ -241,12 +241,24 @@ def crank_from_trace(trace: Trace) -> dict | None:
     return watch.result
 
 
+def csv_rows(fh) -> Iterator[list[str]]:
+    """Rows of a CSV file that a power cut may have damaged: a line the reader can't take is left out."""
+    reader = csv.reader(line for line in fh if "\0" not in line)
+    while True:
+        try:
+            yield next(reader)
+        except StopIteration:
+            return
+        except csv.Error:
+            continue
+
+
 def read_trace(path: Path) -> list[tuple[float, float | None, float | None]]:
     """A ``voltage.csv`` back into (seconds, rpm, volts); a line cut short by a power loss is left out."""
     out = []
     try:
         with open(path, newline="", encoding="utf-8", errors="replace") as fh:
-            for row in csv.reader(fh):
+            for row in csv_rows(fh):
                 try:
                     t, rpm, volts = row
                     out.append((float(t), float(rpm) if rpm else None, float(volts) if volts else None))

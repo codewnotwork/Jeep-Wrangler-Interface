@@ -97,7 +97,9 @@ on the Pi does the same by hand.
 
 The Pi updates its own logger from the PC's copy (`piupdate.py`) when home, idle and
 with every drive sent; check-ins report `logger_build`, `update` and
-`update_rolled_back`. During a drive, `python3 -m wrangler_obd.live ask ...` on the Pi
+`update_rolled_back`, plus `drives_not_sendable` (a drive and why), `recordings_set_aside` and
+`settings_problem` when there is one. An update stays on trial until it has recorded something.
+During a drive, `python3 -m wrangler_obd.live ask ...` on the Pi
 is answered by the logger between passes (read requests and `ATSH` only), with no need
 to stop it; ask the owner before any SSH to the Pi.
 

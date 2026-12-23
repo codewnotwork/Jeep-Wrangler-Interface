@@ -306,6 +306,7 @@ print(elm.read_dtcs())
 - `simulator.py`: fake ELM327 + JK PCM that speaks the real text protocol
 - `logger.py`, `cli.py`: CSV logging and the `wrangler-obd` command
 - `carlogger.py`: the in-Jeep logger that runs on the Raspberry Pi
+- `durable.py`: writing files so that a power cut can't leave them empty or half written
 - `itemwatch.py`: on the Pi, reads a few of the engine computer's unlabeled items on every pass (`items.csv`)
 - `decoder.py`: on the PC, matches those items against the known readings (`wrangler-obd decode`)
 - `sync.py`, `receiver.py`: sending drives from the Pi, and the receiver on the PC

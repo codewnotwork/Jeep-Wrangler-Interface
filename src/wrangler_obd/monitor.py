@@ -40,7 +40,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
 
-from . import battery, checks, drives, economy, extras, itemwatch, report
+from . import battery, checks, drives, durable, economy, extras, itemwatch, report
 from .elm327 import Elm327, ElmError
 from .pids import PIDS, to_imperial
 from .transport import TransportError
@@ -433,9 +433,7 @@ class Monitor:
                 event["read_error"] = str(exc)
             self.code_events.append(event)
             # Kept on the card at once: a stall right after a code sets must not lose it.
-            tmp = self.out / "code-events.json.tmp"
-            tmp.write_text(json.dumps(self.code_events, indent=1), encoding="utf-8")
-            os.replace(tmp, self.out / "code-events.json")
+            durable.write_text(self.out / "code-events.json", json.dumps(self.code_events, indent=1))
         self._code_state = state
 
     def _read_self_tests(self, t: float, speed: float | None) -> None:
@@ -650,6 +648,6 @@ class Monitor:
             doc["item_watch"] = self.item_summary
         doc["markers"] = list(self.markers)
         doc["segments_between_markers"] = report.segments_between(data, self.markers, self.speed_factor)
-        (self.out / "report.json").write_text(report.to_json(doc), encoding="utf-8")
-        (self.out / "report.md").write_text(report.to_markdown(doc), encoding="utf-8")
-        (self.out / "markers.json").write_text(json.dumps(self.markers, indent=2), encoding="utf-8")
+        durable.write_text(self.out / "report.json", report.to_json(doc))
+        durable.write_text(self.out / "report.md", report.to_markdown(doc))
+        durable.write_text(self.out / "markers.json", json.dumps(self.markers, indent=2))

@@ -89,6 +89,10 @@ class ReceiverError(IOError):
     pass
 
 
+class DriveRefused(ReceiverError):
+    """The PC answered, and won't take this drive as it is. The next one may be fine."""
+
+
 class Uploader:
     """The Pi's side: find the PC's receiver and send drives to it."""
 
@@ -112,7 +116,9 @@ class Uploader:
                 detail = json.loads(exc.read() or b"{}").get("error", "")
             except ValueError:
                 detail = ""
-            raise ReceiverError(f"the PC refused {method} {url}: {exc.code} {detail}".strip()) from exc
+            # 401 and 403 are about the pairing code, 5xx about the PC: every drive would get the same.
+            kind = DriveRefused if exc.code in (400, 404, 409, 413, 422) else ReceiverError
+            raise kind(f"the PC refused {method} {url}: {exc.code} {detail}".strip()) from exc
         except (urllib.error.URLError, OSError, ValueError) as exc:
             raise ReceiverError(f"could not reach {url}: {exc}") from exc
 
