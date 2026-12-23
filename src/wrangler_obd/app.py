@@ -250,7 +250,9 @@ class App:
             last = json.loads((self.data_dir / "update.json").read_text(encoding="utf-8"))
         except (OSError, ValueError):
             last = {}
-        return {"installed": updater.installed(APP_DIR), "last_check": last}
+        from . import autoupdate  # here, not at the top: it imports this module
+
+        return {"installed": updater.installed(APP_DIR), "last_check": last, "background": autoupdate.load_state()}
 
     def update_now(self) -> dict:
         if self.busy():
@@ -436,8 +438,11 @@ class App:
         return {k: str(saved[k]) for k in self.PI_FIELDS if k in saved} if isinstance(saved, dict) else {}
 
     def pi_state(self) -> dict:
+        from . import autoupdate  # here, not at the top: it imports this module
+
         running = receiver.is_running(self.data_dir)
         return {
+            "background": autoupdate.load_state(),
             "receiver_running": running,
             #: a receiver is up but doesn't know this car's code (see receiver.port_taken)
             "receiver_other": not running and receiver.port_taken(),
@@ -704,14 +709,16 @@ def _pythonw() -> str:
     return str(quiet if platform.system() == "Windows" and quiet.exists() else exe)
 
 
-def launch_receiver() -> None:
-    env = {**os.environ, "PYTHONPATH": str(SRC_DIR) + os.pathsep + os.environ.get("PYTHONPATH", "")}
+def launch_receiver(name: str = "") -> subprocess.Popen:
+    """Start a receiver of its own, which outlives this program. It gives ``name`` when asked (``/ping``)."""
+    env = {**os.environ, "PYTHONPATH": str(SRC_DIR) + os.pathsep + os.environ.get("PYTHONPATH", ""),
+           receiver.LAUNCH_ENV: name}
     kwargs: dict = {"stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL, "env": env}
     if platform.system() == "Windows":
         kwargs["creationflags"] = 0x00000008 | 0x08000000  # DETACHED_PROCESS | CREATE_NO_WINDOW
     else:
         kwargs["start_new_session"] = True
-    subprocess.Popen([_pythonw(), "-m", "wrangler_obd.receiver"], **kwargs)
+    return subprocess.Popen([_pythonw(), "-m", "wrangler_obd.receiver"], **kwargs)
 
 
 def _startup_folder() -> Path | None:
@@ -757,7 +764,13 @@ def serve(app: App, port: int = 8765) -> ThreadingHTTPServer:
 
 
 def _watchdog(app: App, server: ThreadingHTTPServer) -> None:
+    from . import autoupdate
+
     while True:
+        try:  # tells the receiver not to change the app's files just now
+            (app.data_dir / autoupdate.APP_OPEN_FILE).touch()
+        except OSError:
+            pass
         time.sleep(10)
         if not app.busy() and time.time() - app.last_seen > QUIET_SHUTDOWN_S:
             server.shutdown()
@@ -765,6 +778,8 @@ def _watchdog(app: App, server: ThreadingHTTPServer) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
+    from . import autoupdate
+
     args = list(argv if argv is not None else sys.argv[1:])
     no_browser = "--no-browser" in args
     if "--vehicle" in args:
@@ -790,6 +805,10 @@ def main(argv: list[str] | None = None) -> int:
     finally:
         app.disconnect()
         server.server_close()
+        try:
+            (app.data_dir / autoupdate.APP_OPEN_FILE).unlink(missing_ok=True)
+        except OSError:
+            pass
     return 0
 
 
