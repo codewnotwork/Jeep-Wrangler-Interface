@@ -21,6 +21,10 @@ does not.
 A recording begun at key on also keeps every voltage reading taken until the
 engine runs (``voltage.csv``), and one whose engine never ran is reported as
 "key on, no start" (``battery.no_start``).
+
+Every elapsed time is measured with the monotonic clock. The wall clock only
+stamps the rows: on the Pi it can be corrected by hours when it joins the
+home WiFi in the middle of a recording.
 """
 
 from __future__ import annotations
@@ -49,6 +53,7 @@ MIN_INTERVAL_S = 0.05
 SELF_TEST_S = 600.0         #: Mode 06 and readiness are read again this long after the last time, once stopped...
 SELF_TEST_LATEST_S = 900.0  #: ...and at the latest after this long, moving or not
 SELF_TEST_RETRY_S = 60.0    #: no answer: try again after this long
+ITEM_DROPS_MAX = 3          #: the hidden items are left alone after costing the adapter's answer this often in a row
 
 VOLTAGE_FILE = "voltage.csv"
 SELF_TESTS_FILE = "self-tests.jsonl"
@@ -60,8 +65,9 @@ class Monitor:
     def __init__(self, elm: Elm327, out: Path, notes: str = "", speed_factor: float = 1.0,
                  tires: dict | None = None, sync_every_s: float | None = None,
                  crank_focus: bool = False, items: "itemwatch.ItemWatch | None" = None,
-                 live=None, ride_through_s: float = 0.0,
-                 recover: "Callable[[Elm327], None] | None" = None) -> None:
+                 live=None, ride_through_s: float = 0.0, drive_ride_through_s: float = 0.0,
+                 recover: "Callable[[Elm327], None] | None" = None,
+                 engine_on_rpm: float = battery.RUNNING_RPM) -> None:
         self.elm, self.out, self.notes, self.speed_factor = elm, Path(out), notes, speed_factor
         #: Live questions from the PC (``live.Mailbox``), answered between passes; None on the PC app.
         self.live = live
@@ -75,17 +81,23 @@ class Monitor:
         #: of cranking dip is sampled densely. The in-Jeep logger sets this when it starts a
         #: recording at key on.
         self.crank_focus = crank_focus
-        #: From ready-to-crank until the engine runs, the dip while cranking can make the adapter
+        #: From key on until the engine runs, the dip while cranking can make the adapter
         #: answer with CAN ERROR, reset itself, or drop off USB. For this many seconds such a
         #: failure is a missed reading, not the end of the recording (0: off, as in the app).
         self.ride_through_s = ride_through_s
+        #: The same with the engine running: one garbled or missing answer must not split a drive.
+        self.drive_ride_through_s = drive_ride_through_s
         #: Sets the adapter up again during a ride-through (the logger reopens USB too);
         #: None: ``Elm327.reinit`` on the same connection.
         self.recover = recover
         self._lost_at: float | None = None   #: first missed reading of the current gap
+        self._failed_at = 0.0                #: when that reading failed (a timeout takes seconds itself)
         self._misses = 0
+        self._item_drops = 0
         #: Each gap in contact during the crank: {"from_s", "to_s"} (to_s None if it never came back).
         self.crank_gaps: list[dict] = []
+        #: The same for gaps with the engine running.
+        self.contact_gaps: list[dict] = []
         #: Hidden data items read a few per pass into items.csv, for the PC to decode (``itemwatch.py``).
         #: The in-Jeep logger sets this; the app's own recordings leave it off.
         self.items = items
@@ -108,12 +120,21 @@ class Monitor:
         self._volts_synced = 0.0
         #: The engine was seen running at some point.
         self.engine_ran = False
+        #: At or above this the logger counts the engine as on.
+        self.engine_on_rpm = engine_on_rpm
+        #: On the recording's clock: the newest sample, the newest one with the engine on, and the
+        #: first one after that with it off (None while it is on). See ``engine_off_for_s``.
+        self._last_t = 0.0
+        self.engine_on_at: float | None = None
+        self._off_since: float | None = None
+        self._ready_at: float | None = None
         self.catalog: list[dict] = []
         self.error: str | None = None
         #: The error that cut the recording off when the truck stopped answering (key off,
         #: cable out), for the logger to tell those apart. None otherwise.
         self.lost_contact: BaseException | None = None
-        self.started = time.time()
+        self._t0 = time.monotonic()
+        self._length: float | None = None     #: seconds, once finished
         self.finished: float | None = None
         self.count = 0
         self.saving = False
@@ -138,13 +159,24 @@ class Monitor:
     def running(self) -> bool:
         return self.finished is None
 
+    def clock(self) -> float:
+        """Seconds since the recording began. Not affected by a correction of the Pi's clock."""
+        return time.monotonic() - self._t0
+
+    @property
+    def engine_off_for_s(self) -> float:
+        """How long the samples have shown the engine off. Only samples count: a pause (the start-up
+        read, a Mode 06 read during the drive, a gap in contact) says nothing about the engine."""
+        since = self._off_since
+        return 0.0 if since is None else self._last_t - since
+
     @property
     def ready_to_crank(self) -> bool:
         """Codes and readiness are read and the voltage is being watched: safe to start the engine."""
         return self.phase == "recording" and self.crank.watching and self.count > 0
 
     def add_marker(self, text: str) -> dict:
-        marker = {"t": round(time.time() - self.started, 1), "text": text.strip()[:200] or "Marker"}
+        marker = {"t": round(self.clock(), 1), "text": text.strip()[:200] or "Marker"}
         with self._lock:
             self.markers.append(marker)
         return marker
@@ -152,15 +184,17 @@ class Monitor:
     # -- the loop --------------------------------------------------------------
 
     def _setup(self) -> tuple[list[str], list[str], list[extras.Extra]]:
-        supported = self.elm.supported_pids()
+        supported = self._ask(self.elm.supported_pids)
         keys = [k for k in PIDS if PIDS[k].pid in supported]
         fast = [k for k in keys if k not in report.SLOW_PIDS]
         slow = [k for k in keys if k in report.SLOW_PIDS]
         self.phase = "reading"
-        self._trace_voltage()
-        manufacturer = extras.probe(self.elm)
+        manufacturer = extras.probe(self.elm, ask=self._ask)
         # Save the one-shot data now, so a dropped connection later can't lose it.
-        self.start_info = report.read_vehicle(self.elm, manufacturer, between=self._trace_voltage)
+        self.start_info = report.read_vehicle(self.elm, manufacturer, ask=self._ask)
+        rpm = (self.start_info.get("snapshot") or {}).get("rpm")
+        if rpm is not None and rpm.value > battery.RUNNING_RPM:
+            self.engine_ran = True
         answered = {x["key"] for x in manufacturer}
         found = [e for e in extras.active() if e.key in answered]
         self.catalog = [{"key": k, "name": PIDS[k].name, "unit": PIDS[k].unit} for k in keys]
@@ -168,8 +202,47 @@ class Monitor:
         dtcs, status = self.start_info.get("dtcs"), self.start_info.get("status")
         if dtcs is not None and status is not None:
             self._code_state = (status.get("mil_on"), status.get("dtc_count"), tuple(dtcs.pending))
+        self._ready_at = self.clock()
         self.phase = "recording"
         return fast, slow, found
+
+    def _ask(self, read: Callable):
+        """One item of the start-up read, asked again when starting the engine interrupts it.
+
+        Someone may crank before the codes are read. While the truck does not answer at all, the
+        item waits (up to the ride-through time); an item that fails while the truck does answer
+        gets one more try and is then left out (``ElmError``)."""
+        failed = 0
+        while True:
+            tick = self.clock()
+            try:
+                self._trace_voltage()
+                value = read()
+            except (ElmError, TransportError) as exc:
+                if not self._ride_limit():
+                    raise
+                if isinstance(exc, ElmError) and self._truck_answers():
+                    if self._lost_at is not None:
+                        self._back_in_contact(self.clock())
+                    failed += 1
+                    if failed >= 2:
+                        raise
+                    continue
+                if not self._ride_through(exc, tick):
+                    raise TransportError(str(exc)) from exc  # the truck is gone, not just this item
+                continue
+            if self._lost_at is not None:
+                self._back_in_contact(self.clock())
+            return value
+
+    def _truck_answers(self) -> bool:
+        try:
+            rpm = self.elm.read_pid("rpm")
+        except (ElmError, TransportError):
+            return False
+        if rpm is not None and rpm.value > battery.RUNNING_RPM:
+            self.engine_ran = True
+        return rpm is not None
 
     def _read_extras(self, found: list[extras.Extra]) -> dict[str, float]:
         values: dict[str, float] = {}
@@ -202,16 +275,16 @@ class Monitor:
                 writer = csv.writer(fh)
                 writer.writerow(["timestamp", "elapsed_s"] + [f"{c['key']} ({c['unit']})" for c in self.catalog])
                 last_sync = 0.0
-                last_codes = time.time()
+                last_codes = self.clock()
                 if self.items is not None:
                     try:
                         self.items.start(self.out)
                     except Exception as exc:  # the drive is logged without them
                         self._items_failed(exc)
                 self.elm.fast = True
-                self._self_test_due = time.time() - self.started + SELF_TEST_S
+                self._self_test_due = self.clock() + SELF_TEST_S
                 while not self._stop.is_set():
-                    tick = time.time()
+                    tick, wall = self.clock(), time.time()
                     full_pass = self.count % SLOW_EVERY == 0
                     wanted = fast + (slow if full_pass else [])
                     focus = self.crank_focus and self.crank.watching and self.count > 0
@@ -225,55 +298,44 @@ class Monitor:
                         reading_now = extras.due(found, self.count) if found and not focus else []
                         if reading_now:
                             values.update(self._read_extras(reading_now))
+                        if self._lost_at is not None:
+                            self._back_in_contact(tick)  # before the crank watch sees the engine run
+                        if self.crank.watching:
+                            self._watch_crank(tick, values.get("rpm"))
+                        # Rounded once here, so the time a browser sends back as "since" matches exactly.
+                        t = round(tick, 3)
+                        self._note_engine(t, values.get("rpm"))
+                        with self._lock:
+                            self.samples.append((t, values))
+                        stamp = datetime.fromtimestamp(wall, tz=timezone.utc).isoformat(timespec="milliseconds")
+                        writer.writerow([stamp, f"{t:.3f}"]
+                                        + [f"{values[k]:.3f}" if k in values else "" for k in columns])
+                        self.count += 1
+                        if self.count % 20 == 0:
+                            fh.flush()
+                            if self.items is not None:
+                                self.items.flush()
+                        if self.sync_every_s and tick - last_sync >= self.sync_every_s:
+                            last_sync = tick
+                            fh.flush()
+                            os.fsync(fh.fileno())
+                            if self.items is not None:
+                                self.items.flush(to_disk=True)
+                        # This pass is on the card. What follows is extra: losing the adapter in it
+                        # is a gap like any other.
+                        if not self.crank.watching:
+                            self._read_items(t)
+                            self._answer_live()
+                            if tick - last_codes >= CODE_CHECK_S:
+                                last_codes = tick
+                                self._check_codes(t)
+                            if t >= self._self_test_due:
+                                self._read_self_tests(t, values.get("speed"))
                     except (ElmError, TransportError) as exc:
                         if not self._ride_through(exc, tick):
                             raise
                         continue
-                    if self._lost_at is not None:
-                        self._back_in_contact(tick)  # before the crank watch sees the engine run
-                    if values.get("rpm", 0) > battery.RUNNING_RPM:
-                        self.engine_ran = True
-                    if self.crank.watching:
-                        self._watch_crank(tick, values.get("rpm"))
-                    # Rounded once here, so the time a browser sends back as "since" matches exactly.
-                    t = round(tick - self.started, 3)
-                    if self.items is not None and not self.crank.watching:
-                        # A few hidden items, stamped with this pass's time so the PC can pair them
-                        # with this pass's readings. Not while the battery is watched for the crank.
-                        try:
-                            self.items.read_some(self.elm, t)
-                        except TransportError:
-                            raise  # the adapter is gone: the drive ends as it would anyway
-                        except Exception as exc:  # a fault in the item watch must not end the drive
-                            self._items_failed(exc)
-                    if self.live is not None and not self.crank.watching:
-                        try:  # live questions from the PC, slotted in between passes
-                            self.live.answer_some(self.elm)
-                        except TransportError:
-                            raise
-                        except Exception as exc:  # a fault here must not end the drive
-                            log.warning("live question failed: %r", exc)
-                    with self._lock:
-                        self.samples.append((t, values))
-                    stamp = datetime.fromtimestamp(tick, tz=timezone.utc).isoformat(timespec="milliseconds")
-                    writer.writerow([stamp, f"{t:.3f}"] + [f"{values[k]:.3f}" if k in values else "" for k in columns])
-                    self.count += 1
-                    if self.count % 20 == 0:
-                        fh.flush()
-                        if self.items is not None:
-                            self.items.flush()
-                    if self.sync_every_s and tick - last_sync >= self.sync_every_s:
-                        last_sync = tick
-                        fh.flush()
-                        os.fsync(fh.fileno())
-                        if self.items is not None:
-                            self.items.flush(to_disk=True)
-                    if tick - last_codes >= CODE_CHECK_S and not self.crank.watching:
-                        last_codes = tick
-                        self._check_codes(t)
-                    if t >= self._self_test_due and not self.crank.watching:
-                        self._read_self_tests(t, values.get("speed"))
-                    spare = MIN_INTERVAL_S - (time.time() - tick)
+                    spare = MIN_INTERVAL_S - (self.clock() - tick)
                     if spare > 0:
                         self._stop.wait(spare)
         except (ElmError, TransportError) as exc:
@@ -300,7 +362,45 @@ class Monitor:
             except Exception as exc:
                 self.error = self.error or f"The log was saved but the report could not be written: {exc!r}"
             self.saving = False
+            self._length = self.clock()
             self.finished = time.time()
+
+    def _note_engine(self, t: float, rpm: float | None) -> None:
+        rpm = rpm or 0
+        if rpm > battery.RUNNING_RPM:
+            self.engine_ran = True
+        self._last_t = t
+        if rpm >= self.engine_on_rpm:
+            self.engine_on_at, self._off_since = t, None
+        elif self._off_since is None:
+            self._off_since = t
+
+    def _read_items(self, t: float) -> None:
+        """A few hidden items, stamped with this pass's time so the PC can pair them with this
+        pass's readings. Not while the battery is watched for the crank."""
+        if self.items is None:
+            return
+        try:
+            self.items.read_some(self.elm, t)
+            self._item_drops = 0
+        except TransportError as exc:
+            self._item_drops += 1
+            if self._item_drops >= ITEM_DROPS_MAX:
+                self._items_failed(exc)  # one of them keeps silencing the adapter: the drive matters more
+            raise
+        except Exception as exc:  # a fault in the item watch must not end the drive
+            self._items_failed(exc)
+
+    def _answer_live(self) -> None:
+        """Live questions from the PC, slotted in between passes."""
+        if self.live is None:
+            return
+        try:
+            self.live.answer_some(self.elm)
+        except TransportError:
+            raise
+        except Exception as exc:  # a fault here must not end the drive
+            log.warning("live question failed: %r", exc)
 
     def _check_codes(self, t: float) -> None:
         """Check engine light, code count and pending codes; on any change, every code and the freeze frame."""
@@ -343,12 +443,12 @@ class Monitor:
         late = t >= self._self_test_due + SELF_TEST_LATEST_S - SELF_TEST_S
         if not late and (speed is None or speed > 0):
             return
+        self._self_test_due = t + SELF_TEST_RETRY_S  # also when the adapter is lost part way through
         try:
             reading = report.self_test_reading(self.elm, t)
         except ElmError:
             reading = None
         if reading is None:
-            self._self_test_due = t + SELF_TEST_RETRY_S
             return
         self._self_test_due = t + SELF_TEST_S
         self.self_tests.append(reading)
@@ -366,7 +466,9 @@ class Monitor:
             volts = self.elm.battery_voltage()
         except ElmError:
             return
-        self._trace(time.time() - self.started, None, volts)
+        t = self.clock()
+        self._trace(t, None, volts)
+        self.crank.feed(t, None, volts, asked=False)
 
     def _trace(self, t: float, rpm: float | None, volts: float | None) -> None:
         if not self.crank_focus:
@@ -389,37 +491,52 @@ class Monitor:
         except ElmError:
             volts = None
         except TransportError:
-            if not self.ready_to_crank or not self.ride_through_s:
+            if not self._ride_limit():
                 raise
             volts = None
-        self._trace(tick - self.started, rpm, volts)
-        self.crank.feed(tick - self.started, rpm, volts)
+        self._trace(tick, rpm, volts)
+        self.crank.feed(tick, rpm, volts)
 
-    # -- riding through the crank -----------------------------------------------
+    # -- riding through a gap in contact ------------------------------------------
+
+    def _awaiting_crank(self) -> bool:
+        return self.crank_focus and self.crank.watching
+
+    def _ride_limit(self) -> float:
+        """Seconds without an answer that don't end the recording: at key on, or with the engine running."""
+        return self.ride_through_s if self._awaiting_crank() else self.drive_ride_through_s
 
     def _ride_through(self, exc: BaseException, tick: float) -> bool:
-        """A failed read while ready to crank: count it as missed and carry on, if still in time.
+        """A failed read: count it as missed and carry on, if still in time.
 
-        Returns False when the recording should end as before (not waiting for the crank, or no
-        answer for ``ride_through_s``). The adapter's own voltage reading (ATRV) usually still
-        works when the truck's computers do not, so the dip is still watched; after two misses
-        in a row, or at once if the USB link dropped, the adapter is set up again."""
-        if not (self.ride_through_s and self.crank_focus and self.ready_to_crank):
+        Returns False when the recording should end as before (riding through is off, or no
+        answer for ``_ride_limit``). At key on the adapter's own voltage reading (ATRV) usually
+        still works when the truck's computers do not, so the dip is still watched; after two
+        misses in a row, or at once if the USB link dropped, the adapter is set up again."""
+        limit, cranking = self._ride_limit(), self._awaiting_crank()
+        if not limit:
             return False
         if self._lost_at is None:
-            self._lost_at, self._misses = tick, 0
-            log.info("no answer while cranking (%s): carrying on", exc)
-        if tick - self._lost_at >= self.ride_through_s:
-            self.crank_gaps.append({"from_s": round(self._lost_at - self.started, 1), "to_s": None})
-            self.add_marker("lost contact during the crank")
+            self._lost_at, self._failed_at, self._misses = tick, self.clock(), 0
+            log.info("no answer%s (%s): carrying on", " while waiting for the start" if cranking else "", exc)
+        if self.clock() - self._failed_at >= limit:
+            gap = {"from_s": round(self._lost_at, 1), "to_s": None}
+            (self.crank_gaps if cranking else self.contact_gaps).append(gap)
+            if cranking:
+                self.add_marker("lost contact during the crank")
             return False
         self._misses += 1
         gone = isinstance(exc, TransportError)
-        if not gone:
+        if cranking and not gone:
+            # The dip, from the adapter's own voltage reading (without one when USB is gone).
             try:
-                self._watch_crank(tick, None)  # the dip, from the adapter's own voltage reading
+                volts = self.elm.battery_voltage()
+            except ElmError:
+                volts = None
             except TransportError:
-                gone = True
+                gone, volts = True, None
+            self._trace(tick, None, volts)
+            self.crank.feed(tick, None, volts)
         if gone or self._misses % 2 == 0:
             try:
                 (self.recover or (lambda elm: elm.reinit()))(self.elm)
@@ -429,14 +546,15 @@ class Monitor:
         return not self._stop.is_set()
 
     def _back_in_contact(self, tick: float) -> None:
-        start = self._lost_at
+        start, cranking = self._lost_at, self._awaiting_crank()
         self._lost_at = None
-        gap = {"from_s": round(start - self.started, 1), "to_s": round(tick - self.started, 1)}
-        self.crank_gaps.append(gap)
-        self.crank.lost(start - self.started, tick - start)
-        with self._lock:
-            self.markers.append({"t": gap["from_s"],
-                                 "text": f"lost contact during the crank ({tick - start:.1f} s)"})
+        gap = {"from_s": round(start, 1), "to_s": round(tick, 1)}
+        (self.crank_gaps if cranking else self.contact_gaps).append(gap)
+        if cranking:
+            self.crank.lost(start, tick - start)
+            with self._lock:
+                self.markers.append({"t": gap["from_s"],
+                                     "text": f"lost contact during the crank ({tick - start:.1f} s)"})
         log.info("answering again after %.1f s", tick - start)
 
     # -- reading the buffer ---------------------------------------------------
@@ -460,7 +578,7 @@ class Monitor:
             if "speed" in row:
                 row["speed"] = round(row["speed"] * self.speed_factor, 3)  # corrected for tire size
             out.append([t, row])
-        duration = (self.finished or time.time()) - self.started
+        duration = self.clock() if self._length is None else self._length
         return {
             "running": self.running, "saving": self.saving, "error": self.error, "phase": self.phase,
             "elapsed": round(duration, 1), "count": self.count,
@@ -515,8 +633,13 @@ class Monitor:
         if self.crank.watching:
             self.crank.finish(data[-1][0] if data else 0.0)  # recording ended mid-crank or with the engine off
         doc["cranking"] = self.crank.result
+        if self.crank.result and self.crank.attempts and (
+                self._ready_at is None or self.crank.attempts[-1]["at_s"] < self._ready_at):
+            doc["cranking"] = {**self.crank.result, "before_ready": True}
         if self.crank_gaps:
             doc["crank_contact_gaps"] = list(self.crank_gaps)
+        if self.contact_gaps:
+            doc["contact_gaps"] = list(self.contact_gaps)
         doc["drive"]["cranking_min_v"] = (self.crank.result or {}).get("cranking_min_v")
         checks.add_to_report(doc, data, self.speed_factor)
         if self.self_tests:

@@ -202,24 +202,36 @@ def wake(elm: Elm327) -> None:
         pass
 
 
-def probe(elm: Elm327) -> list[dict]:
-    """Ask for every candidate once. Returns the ones the truck answered sensibly."""
+def _probe_module(elm: Elm327, module: int, reply: int | None, wanted: list[Extra]) -> list[dict]:
+    found = []
+    with elm.ecu(module, reply):
+        wake(elm)
+        for e in wanted:
+            data = elm.read_data(e.service, e.ident)
+            value = e.decode(data) if data is not None else None
+            if value is not None:
+                found.append({
+                    "key": e.key, "name": e.name, "value": round(value, 2), "unit": e.unit,
+                    "request": f"{module:03X} {e.service:02X}{e.ident:0{2 if e.service == 0x21 else 4}X}",
+                    "raw": bytes(data).hex().upper(), "confirmed": e.confirmed,
+                })
+    return found
+
+
+def probe(elm: Elm327, ask=None) -> list[dict]:
+    """Ask for every candidate once. Returns the ones the truck answered sensibly.
+
+    ``ask`` makes each module's reads (default: just call it), see ``report.read_vehicle``."""
     found = []
     candidates = active()
     for module, reply in modules(candidates):
         wanted = [e for e in candidates if (e.module, e.reply) == (module, reply)]
+
+        def read(module=module, reply=reply, wanted=wanted):
+            return _probe_module(elm, module, reply, wanted)
+
         try:
-            with elm.ecu(module, reply):
-                wake(elm)
-                for e in wanted:
-                    data = elm.read_data(e.service, e.ident)
-                    value = e.decode(data) if data is not None else None
-                    if value is not None:
-                        found.append({
-                            "key": e.key, "name": e.name, "value": round(value, 2), "unit": e.unit,
-                            "request": f"{module:03X} {e.service:02X}{e.ident:0{2 if e.service == 0x21 else 4}X}",
-                            "raw": bytes(data).hex().upper(), "confirmed": e.confirmed,
-                        })
+            found += read() if ask is None else ask(read)
         except ElmError:
             continue  # this module does not take direct requests; the standard data is unaffected
     return found

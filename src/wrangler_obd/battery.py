@@ -3,7 +3,7 @@
 When a recording starts with the key on and the engine off, the monitor
 reads the adapter's voltage (ATRV) as fast as it can until the engine
 runs, and records the resting voltage before the start, the lowest voltage
-while cranking and how long the crank took (``CrankWatch``).
+while cranking and how long the crank took, for every attempt (``CrankWatch``).
 
 ``no_start`` reduces the voltage trace of a key on that never became a running
 engine to numbers, including every dip (a starter click, a slow crank, a load
@@ -22,8 +22,10 @@ from typing import Mapping, Sequence
 
 CRANK_RPM = 100.0       #: below this the engine is off
 RUNNING_RPM = 400.0     #: above this it has started
+STOPPED_RPM = 30.0      #: at or below this it is not turning (a weak battery cranks slowly)
+STOPPED_RPM = 30.0      #: at or below this it is no longer turning (a weak battery cranks slowly)
 DIP_V = 0.8             #: a drop this far below rest, engine still off, counts as cranking
-MAX_CRANK_S = 20.0
+MAX_CRANK_S = 20.0   #: a dip this long that can't be told from a load is one
 FALSE_ALARM_S = 3.0  #: a dip with no engine rotation this long after it began is not a crank
 PORT_DEAD_V = 3.0    #: the adapter (on USB power) reads this or less once the OBD port itself has no power
 
@@ -39,78 +41,154 @@ MAX_DIPS = 50
 
 
 class CrankWatch:
-    """Feed it (time, rpm, volts) from key-on until ``done``."""
+    """Feed it (time, rpm, volts) from key-on until ``done``: the engine is seen running.
+
+    Each attempt to start is kept in ``attempts``. One ends when the engine speed is back to zero
+    with the voltage up from its low, not when the voltage is back at rest: a weak battery stays
+    well below its resting voltage after a failed try, and that is the reading that matters."""
 
     def __init__(self) -> None:
-        self.rest: list[float] = []
-        self.crank_start: float | None = None
-        self.min_v: float | None = None
+        self.rest: list[float] = []          #: recent readings outside a crank
+        self.resting_v: float | None = None  #: at rest before the first attempt
+        self.attempts: list[dict] = []
         self.done = False
         self.result: dict | None = None
         #: Seconds the truck or the adapter did not answer during the crank (the dip can do that).
         self.lost_s = 0.0
+        self._clear()
+
+    def _clear(self) -> None:
+        self.crank_start: float | None = None
+        self.min_v: float | None = None
+        self._base: float | None = None   # the voltage just before this attempt
+        self._turned = False              # rpm was seen during it
+        self._dipped = False              # the voltage fell far enough to be a crank
+        self._blind = False               # the truck did not answer part of it
+        self._up_at: float | None = None  # back up since then, while the truck was not answering
+        self._still_at: float | None = None  # answering "not turning" since then
+        self._dipped_before = False       # ... and the voltage had fallen before that
 
     @property
     def watching(self) -> bool:
         return not self.done
 
-    def feed(self, t: float, rpm: float | None, volts: float | None) -> None:
+    def _level(self) -> float | None:
+        return statistics.median(self.rest[-20:]) if self.rest else None
+
+    def _begin(self, t: float) -> None:
+        self.crank_start, self._base = t, self._level()
+
+    def _is_up(self, volts: float) -> bool:
+        """Back above halfway between this attempt's low and the voltage before it: the starter let go."""
+        if self._base is None:
+            return True
+        if self.min_v is None:
+            return volts >= self._base - DIP_V / 2
+        return volts >= min(self._base - DIP_V / 2, (self._base + self.min_v) / 2)
+
+    def feed(self, t: float, rpm: float | None, volts: float | None, asked: bool = True) -> None:
+        """One look. ``asked`` False: the engine speed was not asked for (the codes are being read),
+        so a missing one doesn't mean that the truck went quiet."""
         if self.done:
             return
         if volts is not None and volts <= PORT_DEAD_V:
             volts = None  # the port lost its power (key off, a door opened): not a battery reading
         if rpm is not None and rpm > RUNNING_RPM:
-            if self.crank_start is None and not self.rest:
-                self.done = True  # already running when the recording started
-                return
             self.finish(t, ran=True)
             return
-        if volts is None:
-            # The PCM often goes quiet mid-crank; a missing voltage just isn't a sample.
-            if rpm is not None and rpm >= CRANK_RPM and self.crank_start is None:
-                self.crank_start = t
-            return
-        cranking = (rpm is not None and rpm >= CRANK_RPM) or (
-            self.rest and volts < statistics.median(self.rest[-20:]) - DIP_V)
-        if cranking:
-            if self.crank_start is None:
-                self.crank_start = t
+        if self.crank_start is None:
+            level = self._level()
+            if (rpm is not None and rpm >= CRANK_RPM) or (
+                    volts is not None and level is not None and volts < level - DIP_V):
+                self._begin(t)
+            else:
+                if volts is not None:
+                    self.rest.append(volts)
+                return
+        turning = rpm is not None and rpm > STOPPED_RPM
+        self._turned = self._turned or turning
+        self._blind = self._blind or (rpm is None and asked)
+        up = volts is not None and self._is_up(volts)
+        if turning or rpm is None:
+            self._still_at = None
+        elif self._still_at is None:
+            self._still_at, self._dipped_before = t, self._dipped
+        if turning or (volts is not None and not up):
+            self._up_at = None
+        elif volts is not None and self._up_at is None:
+            self._up_at = t
+        if volts is not None and (turning or not up or self.min_v is None):
             self.min_v = volts if self.min_v is None else min(self.min_v, volts)
-        elif self.crank_start is None:
-            self.rest.append(volts)
-        elif (rpm is not None and rpm < CRANK_RPM and t - self.crank_start > FALSE_ALARM_S
-              and self.rest and volts >= statistics.median(self.rest[-20:]) - DIP_V / 2):
-            # A dip with the engine never turning, and the voltage back near rest: a load switched
-            # on with the key on (headlights, blower), not a crank. Keep watching.
-            self.crank_start = self.min_v = None
-            self.rest.append(volts)
-        if self.crank_start is not None and t - self.crank_start > MAX_CRANK_S:
-            self.finish(t)
+            if self._base is not None and volts < self._base - DIP_V:
+                self._dipped = True
+        if turning or volts is None:
+            return  # still cranking; without a voltage reading there is nothing to tell
+        long = t - self.crank_start
+        if rpm is not None and self._up_at is not None:
+            if self._turned or self._blind:
+                # It stopped turning, or was already still when the truck answered again.
+                self.rest = [volts] if self._end(t, started=False) else [*self.rest, volts]
+            elif long > FALSE_ALARM_S:
+                self._clear()  # a load switched on with the key on (headlights, blower): keep watching
+                self.rest.append(volts)
+        elif self._blind and self._still_at is not None and t - self._still_at > FALSE_ALARM_S:
+            # Still since the truck answered again, at a voltage that stays down: whatever happened
+            # in the gap was over by then. A dip that only began after it is a load.
+            self._up_at, self._dipped = self._still_at, self._dipped_before
+            self._end(t, started=False)
+            self.rest = [volts]
+        elif long > MAX_CRANK_S:
+            if self._turned or self._blind:
+                self._end(t, started=False)
+            else:
+                self._clear()  # never turned: a load left on
+            self.rest = [volts]  # the level to measure from now
 
     def lost(self, t: float, seconds: float) -> None:
         """No answer at ``t`` for ``seconds`` while watching: the crank, if nothing else marked its start."""
         if self.done:
             return
         if self.crank_start is None and self.rest:
-            self.crank_start = t
+            self._begin(t)
+        self._blind = True
         self.lost_s += seconds
+
+    def _end(self, t: float, started: bool) -> bool:
+        """Keep this attempt. A gap in contact without a dip or a turning engine was not one (False)."""
+        kept = self._dipped or self._turned or started
+        if kept:
+            if self.resting_v is None:
+                self.resting_v = self._base
+            end = t if self._up_at is None else self._up_at
+            self.attempts.append({
+                "at_s": round(self.crank_start, 1),
+                "resting_v": None if self._base is None else round(self._base, 2),
+                "cranking_min_v": None if self.min_v is None else round(self.min_v, 2),
+                "crank_s": round(end - self.crank_start, 1), "started": started,
+            })
+        self._clear()
+        return kept
 
     def finish(self, t: float, ran: bool = False) -> None:
         """Stop watching at ``t``. ``ran``: the engine was seen running.
 
         A crank whose every voltage reading was lost still counts once the engine runs (its
-        lowest voltage is then None); without the engine running it needs a voltage dip."""
+        lowest voltage is then None). ``result`` describes the last attempt, with the resting
+        voltage from before the first; ``attempts`` lists them all when there is more to tell."""
         self.done = True
-        if self.crank_start is None or (self.min_v is None and not ran):
+        if self.crank_start is not None:
+            self._end(t, started=ran)
+        if not self.attempts:
             return
-        rest = round(statistics.median(self.rest[-20:]), 2) if self.rest else None
+        last = self.attempts[-1]
         self.result = {
-            "resting_v": rest,
-            "cranking_min_v": None if self.min_v is None else round(self.min_v, 2),
-            "crank_s": round(t - self.crank_start, 1),
+            "resting_v": None if self.resting_v is None else round(self.resting_v, 2),
+            "cranking_min_v": last["cranking_min_v"], "crank_s": last["crank_s"],
         }
         if self.lost_s:
             self.result["lost_contact_s"] = round(self.lost_s, 1)
+        if len(self.attempts) > 1 or (ran and not last["started"]):
+            self.result["attempts"] = list(self.attempts)
 
 
 # -- key on, no start -----------------------------------------------------------
@@ -154,9 +232,10 @@ def dips(trace: Trace) -> list[dict]:
 
 def crank_from_trace(trace: Trace) -> dict | None:
     """``CrankWatch.result`` worked out again from a saved trace (a recording cut off by a power loss)."""
-    watch = CrankWatch()
+    watch, asked = CrankWatch(), False
     for t, rpm, volts in trace:
-        watch.feed(t, rpm, volts)
+        asked = asked or rpm is not None  # until then the codes were being read
+        watch.feed(t, rpm, volts, asked)
     if trace and not watch.done:
         watch.finish(trace[-1][0])
     return watch.result

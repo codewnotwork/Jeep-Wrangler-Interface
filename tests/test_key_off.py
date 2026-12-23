@@ -60,7 +60,8 @@ def make_logger(tmp_path, board=None, **cfg):
     transport = QuietTransport(vehicle)
     config = {**carlogger.DEFAULTS, "data_dir": str(tmp_path / "pi"), "token": "t", "pc_hosts": ["127.0.0.1"],
               "receiver_port": 1, "led": False, "engine_off_s": 30, "min_drive_s": 1, "survey": False,
-              "key_off_power_wait_s": 1, "key_off_probe_s": 1, "key_off_probe_every_s": 0.2, **cfg}
+              "key_off_power_wait_s": 1, "key_off_probe_s": 1, "key_off_probe_every_s": 0.2,
+              "drive_ride_through_s": 1, **cfg}
     lg = carlogger.CarLogger(config, open_elm=lambda: Elm327(transport),
                              power=board or carlogger.NoPowerBoard(), poweroff=lambda: None)
     elm = lg._connect()

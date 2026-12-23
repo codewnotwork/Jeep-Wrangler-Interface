@@ -82,7 +82,12 @@ trims, `coast_mph_s` and `trans_max_f` for the Drive history charts.
 **In-Jeep logger drives** start at key on (engine off), so `cranking` is filled on the Pi too.
 The Pi's green light: solid = reading codes (wait), blink code 13 (1 long, 3 short) = ready to
 crank, heartbeat = recording. A crank that knocked the adapter out shows `lost_contact_s` in
-`cranking` (its `cranking_min_v` may be null) and gaps in `crank_contact_gaps`.
+`cranking` (its `cranking_min_v` may be null) and gaps in `crank_contact_gaps`. After more than
+one try, `cranking.attempts` lists each (`cranking` itself describes the last one, with the resting
+voltage from before the first). `before_ready`: cranked while the codes were still being read, so
+the voltage was read only now and then. `contact_gaps` are gaps of up to 10 s with the engine
+running that the recording carried on through. `clock_corrected_s` in `meta.json`: the Pi's clock
+was corrected by that much during the drive, so log.csv's `timestamp` jumps there; `elapsed_s` is right.
 Folders named `... no start` are key ons whose engine never ran: `key_on_no_start` has the
 voltage numbers and every drop over 0.3 V, `voltage.csv` every reading. The full survey is off; a one-time parked session finishes the mapping: the
 owner presses **Run the survey at the next idle** on the app's In-Jeep logger tab (the Pi

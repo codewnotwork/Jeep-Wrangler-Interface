@@ -104,8 +104,9 @@ That's it. The Pi's green light tells you what the logger is doing:
 | Heartbeat | Recording the drive. |
 
 Starting the engine during blink code 13 records the battery check: resting voltage,
-the lowest voltage while cranking and how long it cranked. Starting it sooner is fine,
-the drive is still recorded, it just may miss the crank.
+the lowest voltage while cranking and how long it cranked, for each attempt if it took more than
+one. Starting it sooner is fine: the drive is still recorded and the codes are read again if the
+crank interrupted them, but the crank is measured with only a few voltage readings.
 
 Key on without the engine ever running is kept as a small "no start" record: every voltage
 reading (`voltage.csv`), the drops in it (a starter click shows, not only a crank), the codes,
@@ -117,7 +118,8 @@ for the engine computer to answer at all, there is nothing to record.
 The dip while cranking can knock the adapter out for a few seconds (CAN ERROR, a reset,
 or USB dropping). The logger carries on through that for up to 15 seconds
 (`crank_ride_through_s`), setting the adapter up again as needed, and marks the gap as
-"lost contact during the crank" in the report. A recording whose voltage dipped like a
+"lost contact during the crank" in the report. With the engine running it does the same for up
+to 10 seconds (`drive_ride_through_s`), so one garbled answer doesn't split a drive in two. A recording whose voltage dipped like a
 crank is kept even if the adapter never came back.
 
 ### A second Pi, in the Trax

@@ -211,6 +211,14 @@ class Mailbox:
         with open(self.log_dir / time.strftime("%Y-%m-%d.jsonl"), "a", encoding="utf-8") as fh:
             fh.write(json.dumps({"t": round(time.time(), 2), "during_drive": True, **entry}) + "\n")
 
+    def _finish(self, p: _Pending) -> None:
+        """Hand the answers over once every question of ``p`` has one."""
+        if len(p.results) >= len(p.cmds):
+            with self.lock:
+                if self.queue and self.queue[0] is p:
+                    self.queue.popleft()
+            p.done.set()
+
     def answer_some(self, elm, budget_s: float = DRIVE_BUDGET_S) -> int:
         """Answer queued questions for up to ``budget_s``, then put the adapter back the way the
         logger left it. A request that doesn't fit carries on at the next pass. Returns how many."""
@@ -242,8 +250,13 @@ class Mailbox:
                         try:
                             reply = elm.command(c, timeout=p.timeout)
                             out = {"cmd": c, "reply": reply, "ms": round((time.monotonic() - t0) * 1000)}
-                        except TransportError:
-                            raise  # the adapter is gone: the drive ends as it would anyway
+                        except TransportError as exc:
+                            # The adapter is gone or stuck. Answered with that, not asked again at
+                            # every pass: it may be this question that silenced it.
+                            p.results.append({"cmd": c, "error": str(exc)})
+                            self._log(p.results[-1])
+                            self._finish(p)
+                            raise
                         except (ElmError, OSError) as exc:
                             out = {"cmd": c, "error": str(exc)}
                         if c.startswith("ATSH"):
@@ -251,11 +264,7 @@ class Mailbox:
                     self._log(out)
                     p.results.append(out)
                     n += 1
-                if len(p.results) >= len(p.cmds):
-                    with self.lock:
-                        if self.queue and self.queue[0] is p:
-                            self.queue.popleft()
-                    p.done.set()
+                self._finish(p)
         finally:
             if touched:
                 elm.command(BROADCAST_HEADER)  # the logger's own requests go out as before
