@@ -46,7 +46,8 @@ Press **Connect**, then use the **Dashboard** tab:
   point.
 - **Drive history** (bottom of the Dashboard): one point per saved recording, so the same commute
   can be compared over weeks: estimated mpg, warm-up time and the share of fuel burned warming
-  up, long-term fuel correction at idle and at cruise, idle steadiness and the cranking voltage.
+  up, long-term fuel correction at idle and at cruise, idle steadiness, resting and cranking
+  voltage, and charging (seconds until charging, running average and lowest, time below 13 V).
   The mpg is an estimate, fine for comparing drives with each other but not exact.
 - **Stop and save** writes a folder under `Documents\jeep-data` holding `report.md` and
   `report.json` (written for an AI model or a mechanic to read: codes, readiness and on-board
@@ -289,7 +290,7 @@ print(elm.read_dtcs())
 - `idle.py`: idle check (RPM dip detection, misfire counter change)
 - `economy.py`: fuel use and mpg estimate from MAP, RPM and intake temperature
 - `drives.py`: one summary line per drive (mpg estimate, warm-up, fuel corrections) and the drive history
-- `battery.py`: resting and cranking voltage check at engine start
+- `battery.py`: resting, cranking and charging voltage numbers, and key ons without a start
 - `vehicles.py`: vehicle profiles (Jeep, Trax): report name, data folder, module addresses
 - `extras.py`: manufacturer readings to try, one list per vehicle (Jeep list from the OBDb signal set)
 - `scan.py`: finds manufacturer data items (services 21 and 22) on one module

@@ -22,7 +22,7 @@ from __future__ import annotations
 import statistics
 from typing import Mapping, Sequence
 
-from . import troubleshoot
+from . import battery, troubleshoot
 
 Sample = tuple[float, Mapping[str, float]]
 
@@ -244,11 +244,14 @@ def trans_markdown(x: dict) -> list[str]:
 
 
 def add_to_report(doc: dict, samples: Sequence[Sample], speed_factor: float = 1.0) -> None:
-    """Put the three checks in a report document and their trend numbers in ``doc['drive']``."""
+    """Put the checks in a report document and their trend numbers in ``doc['drive']``.
+
+    ``doc['cranking']``, if any, must be there first: the charging numbers sit beside it."""
     samples = list(samples)
     doc["fuel_trims"] = fuel_trims(samples)
     doc["coast_down"] = coast_down(samples, speed_factor)
     doc["trans_temp_b010"] = trans_temp(samples)
+    doc["charging"] = battery.charging(samples, doc.get("cranking"))
     drive = doc.setdefault("drive", {})
     drive.update(trend_numbers(doc))
 
@@ -267,11 +270,14 @@ def trend_numbers(doc: dict) -> dict:
                                      if c.get("late_median_mph_s") is not None and c.get("early_median_mph_s") is not None
                                      else None)
     out["trans_max_f"] = x.get("max_f")
+    out.update(battery.charging_trend(doc.get("charging")))
     return out
 
 
 def to_markdown(doc: dict) -> list[str]:
     out: list[str] = []
+    if doc.get("charging"):
+        out += [""] + battery.charging_markdown(doc["charging"])
     if doc.get("fuel_trims"):
         out += [""] + trims_markdown(doc["fuel_trims"])
     if doc.get("coast_down"):

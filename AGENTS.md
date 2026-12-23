@@ -54,7 +54,10 @@ evaluation is yours. The only pass/fail is the PCM's own (Mode 06, readiness, co
 saved at that moment (`code-events.json`). `markers` are the owner's notes of what they changed and
 when, and `segments_between_markers` holds the averages before and after each one.
 Codes, readiness and Mode 06 are read before recording starts and again at the end;
-`vehicle_data_read_at` says which copy is in the report. `not_reported` lists readings the
+`vehicle_data_read_at` says which copy is in the report. Readiness and Mode 06 are also read
+about every 10 minutes during the drive (`self-tests.jsonl`): `self_tests.changed` lists each
+result that moved with its value at every reading, and when nothing could be read at the end
+the newest reading is the one in the report (`self_tests.results_from`). `not_reported` lists readings the
 truck says it supports but answered with "no data" (0xFFFF), so treat them as unavailable.
 `tire_correction` gives the speed factor used for distance and mpg (log.csv speeds are raw).
 The idle segment is warm, settled idle with the foot off the pedal, and the cruise segment
@@ -65,6 +68,10 @@ minutes and fuel share, idle and cruise long-term fuel correction, idle rpm spre
 `cranking` the battery check (null unless the recording began with the engine off). Mode 06
 results carry `checks` (what the test is for), `result` (the PCM's pass/FAIL with the value
 and limits) and `limit_used_pct` (how far toward the limit, 0 to 100).
+`charging` has the resting and cranking voltage (adapter, at the port) next to the PCM's own
+voltage with the engine running: `seconds_to_charging` (from the engine start until 13.0 V held
+for 3 s; null when never or when the start isn't known), average, lowest, highest, and
+`below_13v_s` of `running_s`.
 `fuel_trims` puts long-term and total trim per bank at warm idle next to steady cruise (25 mph+).
 `coast_down` lists foot-off coasts from about 45 to 25 mph with the slow-down rate (mph/s),
 early versus late in the drive (`missing` says why there are none). No brake pedal, wind or
@@ -75,7 +82,9 @@ trims, `coast_mph_s` and `trans_max_f` for the Drive history charts.
 **In-Jeep logger drives** start at key on (engine off), so `cranking` is filled on the Pi too.
 The Pi's green light: solid = reading codes (wait), blink code 13 (1 long, 3 short) = ready to
 crank, heartbeat = recording. A crank that knocked the adapter out shows `lost_contact_s` in
-`cranking` (its `cranking_min_v` may be null) and gaps in `crank_contact_gaps`. The full survey is off; a one-time parked session finishes the mapping: the
+`cranking` (its `cranking_min_v` may be null) and gaps in `crank_contact_gaps`.
+Folders named `... no start` are key ons whose engine never ran: `key_on_no_start` has the
+voltage numbers and every drop over 0.3 V, `voltage.csv` every reading. The full survey is off; a one-time parked session finishes the mapping: the
 owner presses **Run the survey at the next idle** on the app's In-Jeep logger tab (the Pi
 picks it up at its next check-in and the tab says "Ready"), then idles the truck parked; it
 stops when mapping is done or the truck moves. `sudo systemctl start wrangler-survey-once`

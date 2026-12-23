@@ -57,6 +57,11 @@ def drive_label(data_dir: Path | None) -> str:
     return vehicles.current().drive_label
 
 
+def no_start_label(label: str) -> str:
+    """"jeep drive" -> "jeep no start": how a key on whose engine never ran is named."""
+    return label.removesuffix("drive") + "no start"
+
+
 def _write_json(path: Path, data) -> None:
     """Write via a temporary file, so a half-written file is never left behind."""
     tmp = path.with_name(path.name + ".tmp")
@@ -188,7 +193,8 @@ class Receiver:
             start = datetime.fromtimestamp(float(meta["start_epoch"]))
         except (KeyError, TypeError, ValueError, OverflowError, OSError):
             start = datetime.now()
-        return f"{start:%Y-%m-%d %H%M} {self.label}"
+        label = no_start_label(self.label) if meta.get("kind") == sync.NO_START else self.label
+        return f"{start:%Y-%m-%d %H%M} {label}"
 
     def save_status(self, status: dict) -> dict:
         """Keep what the Pi said; return the requests it hasn't carried out yet (the reply to its check-in)."""
@@ -438,7 +444,8 @@ def received_drives(data_dir: Path | None = None, limit: int = 50, label: str | 
     data_dir = Path(data_dir or default_data_dir())
     label = label or drive_label(data_dir)
     out = []
-    for folder in sorted(data_dir.glob(f"* {label}*"), reverse=True)[:limit]:
+    found = [*data_dir.glob(f"* {label}*"), *data_dir.glob(f"* {no_start_label(label)}*")]
+    for folder in sorted(found, reverse=True)[:limit]:
         if not folder.is_dir():
             continue
         meta = _read_json(folder / "pi-drive.json", {})
@@ -447,6 +454,8 @@ def received_drives(data_dir: Path | None = None, limit: int = 50, label: str | 
             "folder": folder.name,
             "duration_s": meta.get("duration_s"),
             "end_reason": meta.get("end_reason"),
+            "no_start": meta.get("kind") == sync.NO_START,
+            "lowest_v": (doc.get("key_on_no_start") or {}).get("lowest_v"),
             "recovered": bool(meta.get("recovered")),
             "mpg": (doc.get("fuel_economy") or {}).get("mpg"),
             "code_changes": len((doc.get("code_checks") or {}).get("changes") or []),

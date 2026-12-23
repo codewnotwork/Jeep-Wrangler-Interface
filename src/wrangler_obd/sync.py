@@ -30,6 +30,8 @@ SHA_HEADER = "X-Sha256"
 DISCOVER = {"wrangler": "discover"}
 #: Drive ids and file names allowed on the wire: no paths, no surprises.
 DRIVE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,80}$")
+#: ``kind`` in a recording's meta.json when the key was on but the engine never ran.
+NO_START = "key on, no start"
 FILE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,60}$")
 MAX_FILE_BYTES = 200 * 1024 * 1024
 

@@ -105,8 +105,14 @@ That's it. The Pi's green light tells you what the logger is doing:
 
 Starting the engine during blink code 13 records the battery check: resting voltage,
 the lowest voltage while cranking and how long it cranked. Starting it sooner is fine,
-the drive is still recorded, it just may miss the crank. Key on without starting the
-engine (10 minutes, or the key turned off again) is not kept.
+the drive is still recorded, it just may miss the crank.
+
+Key on without the engine ever running is kept as a small "no start" record: every voltage
+reading (`voltage.csv`), the drops in it (a starter click shows, not only a crank), the codes,
+and why it ended. It arrives on the PC as `... jeep no start` and stays out of the drive
+history charts. There is one per key on, plus one for each further 10 minutes in which the
+voltage dropped. Key ons under 10 seconds with no drop aren't kept. If the battery is too weak
+for the engine computer to answer at all, there is nothing to record.
 
 The dip while cranking can knock the adapter out for a few seconds (CAN ERROR, a reset,
 or USB dropping). The logger carries on through that for up to 15 seconds
@@ -146,7 +152,10 @@ normal logging carries on after it.
 - Drives reach the PC when you pull in at home, while the Pi is still on its
   battery, or the next time you start the truck at home. The PC can be off or asleep: drives wait on the
   Pi (it keeps hundreds) until both are on at home.
-- Trips shorter than one minute of engine running (moving the truck) aren't kept.
+- Trips shorter than one minute of engine running (moving the truck) are kept only when the
+  crank was recorded.
+- Mode 06 (misfire counts included) and readiness are read again about every 10 minutes, at a
+  stop when there is one and by 15 minutes at the latest. Logging pauses while they are read.
 - The tab shows when the Pi last checked in, and how many drives are waiting.
 - **Updates are automatic.** When the app on the PC has updated, the Pi takes the same
   logger from the PC the next time it is home with every drive sent and no drive
