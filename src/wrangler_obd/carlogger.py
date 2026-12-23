@@ -54,7 +54,7 @@ from typing import Callable
 
 from . import __version__, battery, checks, drives, economy, itemwatch, report, scan as scan_mod, survey as survey_mod, sync, vehicles
 from .elm327 import Elm327, ElmError
-from .monitor import Monitor
+from .monitor import SELF_TEST_S, SELF_TESTS_FILE, VOLTAGE_FILE, Monitor
 from .transport import SerialTransport, TransportError
 
 log = logging.getLogger("wrangler-logger")
@@ -62,6 +62,7 @@ log = logging.getLogger("wrangler-logger")
 KEY_OFF_POWER = "key off (power went off)"
 #: The adapter stopped answering during the crank and did not come back in ``crank_ride_through_s``.
 CRANK_LOST = "lost contact during the crank"
+NOT_STARTED = "key on, but the engine was not started"
 KEY_OFF_QUIET = "key off (truck went quiet)"
 SURVEY_ARMED = "session.armed"
 
@@ -86,10 +87,11 @@ DEFAULTS: dict = {
     "engine_on_rpm": 300,
     #: Start the drive at key on (engine off) to catch the battery dip while cranking.
     "crank_capture": True,
-    "crank_wait_s": 600,         #: key on this long without a start: that recording is not kept
+    "crank_wait_s": 600,         #: key on this long without a start ends the recording
+    "no_start_min_s": 10,        #: key on without a start, shorter than this and without a voltage dip: not kept
     "crank_ride_through_s": 15,  #: no answer from the adapter this long while cranking ends the recording
     "engine_off_s": 20,          #: engine off this long ends the drive
-    "min_drive_s": 60,           #: shorter drives (moving the truck) are not kept
+    "min_drive_s": 60,           #: shorter drives (moving the truck) are kept only with a crank reading
     "sync_every_s": 5,           #: how often the log is forced onto the card
     "upload_every_s": 30,
     #: Outside power gone this long counts as key off. Long enough that a quick stop (fuel,
@@ -313,6 +315,33 @@ def read_log(path: Path) -> list[tuple[float, dict[str, float]]]:
     return samples
 
 
+def _add_end_reason(folder: Path, reason: str) -> None:
+    """Put why a key on without a start ended into its report (known only after the monitor saved it)."""
+    try:
+        doc = json.loads((folder / "report.json").read_text(encoding="utf-8"))
+        doc["key_on_no_start"]["end_reason"] = reason
+        text = report.to_markdown(doc)
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        log.warning("end reason not added to the report: %r", exc)
+        return
+    _write_durable(folder / "report.json", report.to_json(doc))
+    _write_durable(folder / "report.md", text)
+
+
+def read_self_tests(path: Path) -> list[dict]:
+    """``self-tests.jsonl`` back into its readings; a line cut short by a power loss is left out."""
+    out = []
+    try:
+        for line in path.read_text(encoding="utf-8").splitlines():
+            try:
+                out.append(json.loads(line))
+            except ValueError:
+                continue
+    except OSError:
+        pass
+    return out
+
+
 class DriveStore:
     """One folder per drive under ``root``: ``<id>.partial`` while recording, then ``<id>``.
 
@@ -364,10 +393,14 @@ class DriveStore:
         recovered = []
         for partial in sorted(self.root.glob("*.partial")):
             samples = read_log(partial / "log.csv")
-            if len(samples) < 2:
+            trace = battery.read_trace(partial / VOLTAGE_FILE)
+            no_start = None
+            if trace and not any(v.get("rpm", 0) >= battery.RUNNING_RPM for _, v in samples):
+                no_start = battery.no_start(trace)  # power cut with the key on, before any start
+            if len(samples) < 2 and not (no_start and no_start["dips"]):
                 self.discard(partial)
                 continue
-            duration = samples[-1][0] - samples[0][0]
+            duration = samples[-1][0] - samples[0][0] if len(samples) > 1 else no_start["seconds"]
             try:
                 if not (partial / "report.json").exists():
                     summary = report.summarize_log(samples, duration)
@@ -375,7 +408,14 @@ class DriveStore:
                                                 fuel_economy=economy.summarize(samples, speed_factor))
                     doc["recovered_after_power_loss"] = True
                     doc["drive"] = drives.drive_summary(samples, speed_factor)
+                    doc["cranking"] = battery.crank_from_trace(trace)
+                    doc["drive"]["cranking_min_v"] = (doc["cranking"] or {}).get("cranking_min_v")
                     checks.add_to_report(doc, samples, speed_factor)
+                    tests = read_self_tests(partial / SELF_TESTS_FILE)
+                    if tests:
+                        report.add_self_tests(doc, tests, SELF_TEST_S)
+                    if no_start:
+                        doc["key_on_no_start"] = no_start
                     (partial / "report.json").write_text(report.to_json(doc), encoding="utf-8")
                     (partial / "report.md").write_text(report.to_markdown(doc), encoding="utf-8")
             except Exception as exc:  # the log itself is still worth keeping
@@ -386,6 +426,8 @@ class DriveStore:
                     "duration_s": round(duration, 1), "samples": len(samples),
                     "end_reason": "power was cut before the drive was saved", "recovered": True,
                     "logger_version": __version__, "pi": socket.gethostname()}
+            if no_start:
+                meta["kind"] = sync.NO_START
             recovered.append(self.finish(partial, meta))
         return recovered
 
@@ -608,6 +650,7 @@ class CarLogger:
         self.power_lost = threading.Event()
         self.idle = threading.Event()     #: set while no drive is being recorded or saved
         self.idle.set()
+        self._key_on_kept = False         #: this key on already has its record (``_keep_no_start``)
         self.kick = threading.Event()     #: wakes the uploader early
         self.upload_lock = threading.Lock()
         self.monitor: Monitor | None = None
@@ -759,8 +802,11 @@ class CarLogger:
     def _wait_and_record(self, elm: Elm327) -> None:
         self.state = "waiting for the key"
         quiet_since = time.monotonic()
+        self._key_on_kept = False
         while not self.quit.is_set() and not self.power_lost.is_set():
             rpm = self._rpm(elm)
+            if rpm is None:
+                self._key_on_kept = False  # key off: the next key on is a new one
             if rpm is not None and rpm >= float(self.cfg["engine_on_rpm"]):
                 if self._survey_wanted():
                     self.survey(elm)
@@ -785,9 +831,9 @@ class CarLogger:
 
         With ``key_on`` the engine is not running yet: the recording starts now and watches
         the voltage for the crank, then carries on as the drive. If the engine is never
-        started (key turned off again, or left on for ``crank_wait_s``), nothing is kept,
-        unless the voltage dipped like a crank: then the recording is kept even if the
-        adapter never answered again (end reason ``CRANK_LOST``).
+        started (key turned off again, or left on for ``crank_wait_s``), it is kept as a
+        "key on, no start" with its voltage trace and codes (see ``_keep_no_start``), also
+        when the adapter never answered again (end reason ``CRANK_LOST``).
         """
         cfg = self.cfg
         drive_id, folder = self.store.new()
@@ -819,7 +865,7 @@ class CarLogger:
                 if any(v.get("rpm", 0) >= float(cfg["engine_on_rpm"]) for v in recent):
                     last_running = now
                     if not started:
-                        started = True
+                        started = monitor.engine_ran = True
                         log.info("engine started")
                         self.state = "recording a drive"
                         self.led.show("heartbeat")
@@ -844,7 +890,7 @@ class CarLogger:
                 elif self.power_lost.is_set():
                     reason = KEY_OFF_POWER
                 elif not started and now - key_on_at >= float(cfg.get("crank_wait_s") or 600):
-                    reason = "key on, but the engine was not started"
+                    reason = NOT_STARTED
                 elif started and last_running is not None and now - last_running >= float(cfg["engine_off_s"]):
                     reason = "engine off"
             self.state = "saving the drive"
@@ -852,11 +898,18 @@ class CarLogger:
             monitor.join(180)
             samples = monitor.window()
             duration = samples[-1][0] - samples[0][0] if len(samples) > 1 else 0.0
-            if not started and monitor.crank.result is None:
-                log.info("key on without a start (%s), not kept", reason)
-                self.store.discard(folder)
-                return None
-            if started and duration < float(cfg["min_drive_s"]):
+            if started:
+                self._key_on_kept = reason == "engine off"  # the key is still on
+            else:
+                keep = self._keep_no_start(monitor)
+                self._key_on_kept = reason == NOT_STARTED and (keep or self._key_on_kept)
+                if not keep:
+                    log.info("key on without a start (%s), not kept", reason)
+                    self.store.discard(folder)
+                    return None
+                duration = battery.no_start(monitor.voltage_trace)["seconds"]
+                _add_end_reason(folder, reason)
+            if started and duration < float(cfg["min_drive_s"]) and monitor.crank.result is None:
                 log.info("drive %s too short (%.0f s), not kept", drive_id, duration)
                 self.store.discard(folder)
                 return None
@@ -867,6 +920,8 @@ class CarLogger:
                 "clock_synced_at_start": synced, "error": monitor.error, "recovered": False,
                 "logger_version": __version__, "pi": socket.gethostname(),
             }
+            if not started:
+                meta["kind"] = sync.NO_START
             final = self.store.finish(folder, meta)
             log.info("saved %s (%s)", final.name, reason)
             return final
@@ -875,6 +930,17 @@ class CarLogger:
             self.led.recording(False)
             self.idle.set()
             self.kick.set()
+
+    def _keep_no_start(self, monitor: Monitor) -> bool:
+        """Whether a key on whose engine never ran is worth a record.
+
+        Always when the voltage dipped (a crank, a starter click). Otherwise once per key
+        on, and only when the key was on for ``no_start_min_s``: a key left on for an hour,
+        or on after the drive just saved, doesn't fill the card with records of nothing."""
+        n = battery.no_start(monitor.voltage_trace)
+        if monitor.crank.result is not None or n["dips"]:
+            return True
+        return not self._key_on_kept and n["seconds"] >= float(self.cfg.get("no_start_min_s") or 0)
 
     # -- transmission temperature hunt -------------------------------------
 

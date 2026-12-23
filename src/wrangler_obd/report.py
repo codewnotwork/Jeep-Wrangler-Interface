@@ -15,8 +15,9 @@ from __future__ import annotations
 
 import json
 import statistics
+import time
 from datetime import datetime, timezone
-from typing import Iterable, Mapping
+from typing import Callable, Iterable, Mapping
 
 from . import __version__, extras, vehicles
 from . import dtc as dtc_mod
@@ -134,12 +135,13 @@ def _codes(codes: list[str]) -> list[dict]:
     return [{"code": c, "description": dtc_mod.describe(c)} for c in codes]
 
 
-def read_vehicle(elm: Elm327, manufacturer: list | None = None) -> dict:
+def read_vehicle(elm: Elm327, manufacturer: list | None = None, between: "Callable[[], None] | None" = None) -> dict:
     """Ask the truck for everything that is read once: codes, readiness, Mode 06, snapshot.
 
     The most important items are read first, so if the connection drops
     part way through, what was read is kept. A failed item is left as None.
-    A lost connection (``TransportError``) still stops it.
+    A lost connection (``TransportError``) still stops it. ``between`` is called
+    before each item (the logger watches the battery voltage there at key on).
     """
     info: dict = {"read_at": datetime.now(timezone.utc).isoformat(timespec="seconds")}
     steps = (
@@ -148,6 +150,8 @@ def read_vehicle(elm: Elm327, manufacturer: list | None = None) -> dict:
         ("battery", elm.battery_voltage), ("snapshot", lambda: elm.read_pids(list(PIDS))),
     )
     for name, read in steps:
+        if between is not None:
+            between()
         try:
             info[name] = read()
         except ElmError:
@@ -295,6 +299,67 @@ def to_json(report: dict) -> str:
     return json.dumps(report, indent=2, ensure_ascii=False) + "\n"
 
 
+def self_test_reading(elm: Elm327, t: float) -> dict | None:
+    """The PCM's own test results (Mode 06, misfire counts included) and readiness, read during a drive.
+
+    None when it answered neither."""
+    started = time.monotonic()
+    status, tests = elm.monitor_status(), elm.test_results()
+    if status is None and not tests:
+        return None
+    return {"t": round(t, 1), "read_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "took_s": round(time.monotonic() - started, 1),
+            "monitors": (status or {}).get("monitors", []), "onboard_tests": [x.as_dict() for x in tests]}
+
+
+def add_self_tests(doc: dict, readings: list[dict], every_s: float, start: dict | None = None,
+                   end_read: bool = False) -> None:
+    """Put the self-test readings taken during the drive in the report.
+
+    ``start`` is what ``read_vehicle`` returned at the start. ``end_read``: the document already
+    holds results read at the end of the drive; otherwise the newest reading takes their place
+    (the start-of-drive results would hide a misfire counted since)."""
+    points = [{"label": "start", "tests": [x.as_dict() for x in (start or {}).get("tests") or []]}]
+    points += [{"label": f"{r['t'] / 60:.1f} min", "tests": r["onboard_tests"]} for r in readings]
+    if end_read:
+        points.append({"label": "end", "tests": doc["onboard_tests"]})
+    points = [p for p in points if p["tests"]]
+    rows: dict[tuple, dict] = {}
+    for p in points:
+        for x in p["tests"]:
+            row = rows.setdefault((x["mid"], x["tid"]), {"monitor": x["monitor"], "test": x["test"],
+                                                         "mid": x["mid"], "tid": x["tid"], "unit": x["unit"], "values": {}})
+            row["values"][p["label"]] = x["value"]
+    doc["self_tests"] = {
+        "every_s": every_s, "read_at": [p["label"] for p in points],
+        "readings": [{"t": r["t"], "took_s": r["took_s"],
+                      "incomplete": [m["name"] for m in r["monitors"] if not m["complete"]]} for r in readings],
+        "changed": [r for r in rows.values() if len(set(r["values"].values())) > 1],
+    }
+    if readings and not end_read:
+        last = readings[-1]
+        if last["onboard_tests"]:
+            doc["onboard_tests"] = last["onboard_tests"]
+        if last["monitors"]:
+            incomplete = [m["name"] for m in last["monitors"] if not m["complete"]]
+            doc["readiness"] = {"monitors": last["monitors"], "incomplete": incomplete,
+                                "ready_for_emissions_test": not incomplete}
+        doc["self_tests"]["results_from"] = f"{last['read_at']} ({last['t'] / 60:.1f} min into the recording)"
+
+
+def _self_tests_markdown(s: dict) -> list[str]:
+    out = [f"Read again about every {s['every_s'] / 60:.0f} minutes during the recording "
+           f"({len(s['readings'])} times).", ""]
+    if s["changed"]:
+        out += ["Results that changed during the recording:", ""]
+        out += _table(["Test"] + [x.capitalize() for x in s["read_at"]],
+                      [[f"{r['monitor']}: {r['test']} ({r['unit']})"] + [r["values"].get(x, "") for x in s["read_at"]]
+                       for r in s["changed"]])
+    else:
+        out.append("No result changed during the recording.")
+    return out + [""]
+
+
 LLM_PROMPT = (
     "You are helping diagnose this vehicle. Using the data below, list the most likely "
     "problems in order of likelihood, the evidence for each, what to check or test next, "
@@ -348,6 +413,8 @@ def to_markdown(report: dict) -> str:
     ]
     if report.get("vehicle_data_read_at"):
         out.append(f"- Codes, readiness and on-board tests read at: {report['vehicle_data_read_at']}")
+    if (report.get("self_tests") or {}).get("results_from"):
+        out.append(f"- Readiness and on-board tests below were read later: {report['self_tests']['results_from']}")
     tires = report.get("tire_correction")
     if tires:
         out.append(f"- Tire size correction: speed and distance multiplied by {tires['speed_factor']} "
@@ -359,6 +426,11 @@ def to_markdown(report: dict) -> str:
         out.append(f"- Fuel system: {report['fuel_system_status']}")
     if report["owner_notes"]:
         out += ["", "## Owner's notes", "", report["owner_notes"]]
+
+    if report.get("key_on_no_start"):
+        from . import battery
+
+        out += [""] + battery.no_start_markdown(report["key_on_no_start"])
 
     if report.get("segments_between_markers"):
         segs = report["segments_between_markers"]
@@ -429,6 +501,8 @@ def to_markdown(report: dict) -> str:
 
     out += ["", "## On-board test results (Mode 06)", ""]
     tests = report["onboard_tests"]
+    if report.get("self_tests"):
+        out += _self_tests_markdown(report["self_tests"])
     if tests:
         out += ["The PCM's own tests, with its own pass/fail. \"Limit used\" is how far the value has gone "
                 "toward the limit that applies (0% far from it, 100% at it). Chrysler does not publish what its "

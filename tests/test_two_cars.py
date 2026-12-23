@@ -66,6 +66,20 @@ def test_each_drive_lands_in_its_own_cars_folder(home, port, tmp_path):
     assert [d["folder"] for d in receiver.received_drives(home / "trax-data")] == ["2026-12-22 0815 trax drive"]
 
 
+def test_a_key_on_without_a_start_is_named_so_and_listed(home, port, tmp_path):
+    folder = tmp_path / "pi-20261222-081459"
+    folder.mkdir()
+    (folder / "report.json").write_text(json.dumps({"key_on_no_start": {"lowest_v": 8.4}}))
+    up = sync.Uploader(JEEP, ["127.0.0.1"], port=port)
+    assert up.find()
+    name = up.upload_drive(folder, folder.name, {"start_epoch": START, "kind": sync.NO_START})
+    assert name == "2026-12-22 0815 jeep no start"
+    assert send(port, JEEP, tmp_path / "a", "a drive the same minute") == "2026-12-22 0815 jeep drive"
+    listed = {d["folder"]: d for d in receiver.received_drives(home / "jeep-data")}
+    assert listed[name]["no_start"] and listed[name]["lowest_v"] == 8.4
+    assert not listed["2026-12-22 0815 jeep drive"]["no_start"]
+
+
 def test_check_ins_and_requests_stay_with_their_car(home, port):
     pair_trax(home)
     receiver.request_survey(home / "trax-data", arm=True)

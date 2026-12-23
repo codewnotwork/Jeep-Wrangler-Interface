@@ -2,7 +2,7 @@ import json
 import threading
 import time
 
-from wrangler_obd import battery, carlogger, checks, drives, extras, survey
+from wrangler_obd import battery, carlogger, checks, drives, extras, monitor as monitor_mod, survey, sync
 from wrangler_obd.elm327 import Elm327
 from wrangler_obd.simulator import SimulatedTransport, SimulatedVehicle
 
@@ -159,12 +159,151 @@ def test_logger_starts_at_key_on_catches_the_crank_and_carries_on_as_one_drive(t
     assert "while cranking" in md and "Fuel correction: idle versus cruise" in md and "Cold-soak start" in md
 
 
-def test_key_on_without_a_start_is_not_kept(tmp_path):
+def test_a_brief_key_on_without_a_start_is_not_kept(tmp_path):
     vehicle = KeyOnVehicle(start_at=999)
     lg = _key_on_logger(tmp_path, vehicle, crank_wait_s=2)
     elm = lg._connect()
     assert lg.record(elm, key_on=True) is None
     assert list(lg.store.root.iterdir()) == []
+
+
+def test_key_on_without_a_start_is_kept_once_per_key_on(tmp_path):
+    vehicle = KeyOnVehicle(start_at=999)
+    lg = _key_on_logger(tmp_path, vehicle, crank_wait_s=2, no_start_min_s=1)
+    elm = lg._connect()
+    folder = lg.record(elm, key_on=True)
+    doc, meta = _crank_doc(folder)
+    assert meta["kind"] == sync.NO_START and not meta["engine_started"] and meta["duration_s"] >= 1
+    n = doc["key_on_no_start"]
+    assert n["end_reason"] == carlogger.NOT_STARTED and n["lowest_v"] in (12.5, 12.6)
+    assert n["dips"] == [] and n["highest_rpm"] == 0 and doc["cranking"] is None and doc["charging"] is None
+    assert doc["trouble_codes"]["stored"][0]["code"] == "P0456"
+    assert "## Key on, no start" in (folder / "report.md").read_text(encoding="utf-8")
+    trace = battery.read_trace(folder / "voltage.csv")
+    assert len(trace) > 10 and trace[0][1] is None and trace[-1][1] == 0  # from the code reading on
+    # The key is still on: no second record of nothing, until the voltage does something.
+    assert lg.record(elm, key_on=True) is None
+    vehicle.port_voltage = lambda: 11.9 if 1.0 < (vehicle.elapsed() - t0) < 1.3 else 12.6
+    t0 = vehicle.elapsed()
+    again = lg.record(elm, key_on=True)
+    doc, _ = _crank_doc(again)
+    (dip,) = doc["key_on_no_start"]["dips"]
+    assert dip["from_v"] == 12.6 and dip["low_v"] == 11.9 and dip["seconds"] < 1
+
+
+def test_a_short_move_is_kept_with_its_crank_reading(tmp_path):
+    vehicle = KeyOnVehicle(start_at=2.5)
+    lg = _key_on_logger(tmp_path, vehicle, min_drive_s=600)
+    elm = lg._connect()
+    threading.Timer(6, lambda: setattr(vehicle, "engine_off", True)).start()
+    folder = lg.record(elm, key_on=True)
+    doc, meta = _crank_doc(folder)
+    assert meta["duration_s"] < 60 and "kind" not in meta and doc["cranking"]["cranking_min_v"] < 10.8
+    assert doc["charging"]["start_known"] and doc["charging"]["resting_v"] == doc["cranking"]["resting_v"]
+    assert "key_on_no_start" not in doc
+
+
+def test_power_cut_at_key_on_keeps_the_trace(tmp_path):
+    store = carlogger.DriveStore(tmp_path / "drives")
+    _, partial = store.new()
+    (partial / "log.csv").write_text("timestamp,elapsed_s,rpm (rpm)\n")
+    rows = [f"{i / 10:.3f},0,{9.1 if 30 <= i < 36 else 12.1}" for i in range(80)]
+    (partial / "voltage.csv").write_text("elapsed_s,rpm,volts_at_port\n" + "\n".join(rows) + "\n8.0,0")
+    (done,) = store.recover()
+    doc, meta = _crank_doc(done)
+    assert meta["kind"] == sync.NO_START and meta["recovered"] and meta["duration_s"] == 7.9
+    assert doc["key_on_no_start"]["lowest_v"] == 9.1 and len(doc["key_on_no_start"]["dips"]) == 1
+
+
+def test_dips_list_a_click_a_crank_and_a_load_left_on():
+    volts = [12.4] * 20 + [11.9] + [12.4] * 20 + [8.0] * 15 + [12.2, 12.3] + [12.4] * 20 + [11.8] * 260
+    found = battery.dips([(i / 10, 0.0, v) for i, v in enumerate(volts)])
+    assert [(d["low_v"], d.get("still_down", False)) for d in found] == [(11.9, False), (8.0, False), (11.8, True)]
+    assert found[1]["seconds"] == 1.6  # until it is back within 0.15 V
+    # The port losing its power (key off, door opened) is not a dip, and not a crank.
+    off = [(i / 10, None, 12.4 if i < 20 else 0.1) for i in range(60)]
+    assert battery.dips(off) == [] and battery.crank_from_trace(off) is None
+
+
+def _charge(t, volts, rpm=700, **kw):
+    return t, {"rpm": rpm, "module_voltage": volts, **kw}
+
+
+def test_charging_numbers():
+    samples = [_charge(t, 12.4, rpm=0) for t in range(5)] + [_charge(t, 12.2) for t in range(5, 40)]
+    samples += [_charge(40, 13.4), _charge(41, 12.3)]  # a flicker is not charging
+    samples += [_charge(t, 14.4) for t in range(42, 100)]
+    c = battery.charging(samples, {"resting_v": 12.5, "cranking_min_v": 9.8})
+    assert c["seconds_to_charging"] == 37 and c["charging_seen"] and c["start_known"]
+    assert c["below_13v_s"] == 36 and c["running_min_v"] == 12.2 and c["running_max_v"] == 14.4
+    assert "37 s after the engine started" in "\n".join(battery.charging_markdown(c))
+    # The recording began 10 s after the start: the PCM's run time says so (the 12/15 drive).
+    late = [_charge(t, 12.2 if t < 38 else 14.6, run_time=t + 10.0) for t in range(80)]
+    assert battery.charging(late)["seconds_to_charging"] == 48
+    fine = battery.charging([_charge(t, 14.2, run_time=t + 10.0) for t in range(80)])
+    assert fine["seconds_to_charging"] == 10 and battery.charging_trend(fine)["charging_after_s"] is None
+    never = battery.charging([_charge(t, 12.1, run_time=float(t)) for t in range(80)])
+    assert never["seconds_to_charging"] is None and never["below_13v_s"] == 79 and not never["charging_seen"]
+    mid_drive = battery.charging([_charge(t, 14.2, run_time=t + 900.0) for t in range(80)])
+    assert mid_drive["seconds_to_charging"] is None and mid_drive["charging_seen"]
+    assert battery.charging([(0, {"rpm": 0.0, "module_voltage": 12.4})]) is None
+
+
+def test_history_works_out_charging_for_older_drives(tmp_path):
+    folder = tmp_path / "2026-12-15 1513 jeep drive 2"
+    folder.mkdir()
+    rows = [f"x,{t},700,{12.2 if t < 38 else 14.6},{t + 10}" for t in range(200)]
+    (folder / "log.csv").write_text("timestamp,elapsed_s,rpm (rpm),module_voltage (V),run_time (s)\n" + "\n".join(rows))
+    (folder / "report.json").write_text(json.dumps({"drive": {"duration_min": 3.3}, "cranking": None}))
+    (tmp_path / "2026-12-15 1600 jeep no start").mkdir()
+    (tmp_path / "2026-12-15 1600 jeep no start" / "log.csv").write_text("timestamp,elapsed_s\n")
+    for _ in range(2):  # worked out, then from the cache
+        (row,) = drives.history(tmp_path)
+        assert row["charging_after_s"] == 48 and row["below_13v_s"] == 38 and row["running_min_v"] == 12.2
+
+
+def test_self_tests_are_read_again_at_a_stop_and_replace_the_start_ones(tmp_path, monkeypatch):
+    monkeypatch.setattr(monitor_mod, "SELF_TEST_S", 1.0)
+    monkeypatch.setattr(monitor_mod, "SELF_TEST_LATEST_S", 3.0)
+    vehicle = SimulatedVehicle(seed=3)
+    elm = Elm327(SimulatedTransport(vehicle))
+    elm.connect()
+    quiet = threading.Event()
+    real = elm.transport._handle
+    elm.transport._handle = lambda cmd: "CAN ERROR" if quiet.is_set() and not cmd.startswith("AT") else real(cmd)
+    m = monitor_mod.Monitor(elm, tmp_path / "d")
+    m.start()
+    time.sleep(1.5)
+    vehicle.test_results = [(mid, tid, u, 41 if mid == 0xA3 else v, lo, hi)
+                            for mid, tid, u, v, lo, hi in vehicle.test_results]
+    deadline = time.time() + 15
+    while len(m.self_tests) < 2 and time.time() < deadline:
+        time.sleep(0.05)
+    quiet.set()  # key off: the bus goes quiet before anything can be read at the end
+    m.join(30)
+    doc = json.loads((tmp_path / "d" / "report.json").read_text(encoding="utf-8"))
+    (cyl2,) = [t for t in doc["onboard_tests"] if t["mid"] == "A3"]
+    assert cyl2["value"] == 41 and "start of recording" in doc["vehicle_data_read_at"]
+    changed = {r["mid"]: r["values"] for r in doc["self_tests"]["changed"]}
+    assert changed["A3"]["start"] == 3 and 41 in changed["A3"].values()
+    lines = (tmp_path / "d" / "self-tests.jsonl").read_text(encoding="utf-8").splitlines()
+    assert len(lines) == len(m.self_tests) >= 2
+    md = (tmp_path / "d" / "report.md").read_text(encoding="utf-8")
+    assert "Results that changed during the recording" in md and "were read later" in md
+
+
+def test_self_tests_wait_for_a_stop_but_not_forever(tmp_path):
+    asked = []
+    m = monitor_mod.Monitor(object(), tmp_path)
+    m._self_test_due = 600.0
+    m.elm = type("Elm", (), {"monitor_status": lambda s: asked.append(1), "test_results": lambda s: []})()
+    m._read_self_tests(700.0, 55.0)
+    assert asked == []
+    m._read_self_tests(700.0, 0.0)
+    assert len(asked) == 1 and m._self_test_due == 760.0  # nothing came back: again in a minute
+    m._self_test_due = 600.0
+    m._read_self_tests(900.0, 55.0)
+    assert len(asked) == 2
 
 
 class CrankFaultTransport(SimulatedTransport):

@@ -13,11 +13,12 @@ from __future__ import annotations
 
 import csv
 import json
+import re
 import statistics
 from pathlib import Path
 from typing import Mapping, Sequence
 
-from . import checks, economy, troubleshoot
+from . import battery, checks, economy, troubleshoot
 
 Sample = tuple[float, Mapping[str, float]]
 
@@ -26,6 +27,9 @@ STARTED_WARM_C = 70.0  #: a recording that starts above this missed the warm-up
 L_PER_GALLON = 3.785411784
 KM_PER_MILE = 1.609344
 MIN_DRIVE_S = 120.0
+#: A recording made in the app, or a drive from a Pi (" 2" when two began in the same minute). A key
+#: on without a start is named "... no start" and stays out.
+_RECORDING = re.compile(r" (monitor|drive)( \d+)?$")
 
 
 def _litres(samples: Sequence[Sample], fuel_factor: float = 1.0) -> float:
@@ -83,7 +87,7 @@ def drive_summary(samples: Sequence[Sample], speed_factor: float = 1.0, fuel_fac
     if len(rpm) >= 10:
         out["idle_rpm_stdev"] = round(statistics.pstdev(rpm), 1)
     doc = {"fuel_trims": checks.fuel_trims(samples), "coast_down": checks.coast_down(samples, speed_factor),
-           "trans_temp_b010": checks.trans_temp(samples)}
+           "trans_temp_b010": checks.trans_temp(samples), "charging": battery.charging(samples)}
     out.update(checks.trend_numbers(doc))
     return out
 
@@ -129,9 +133,9 @@ def history(data_dir: Path) -> list[dict]:
     out = []
     for folder in sorted(p for p in data_dir.iterdir() if p.is_dir()) if data_dir.exists() else []:
         log = folder / "log.csv"
-        if not log.exists() or not (folder.name.endswith(" monitor") or folder.name.endswith(" drive")):
+        if not log.exists() or not _RECORDING.search(folder.name):
             continue
-        summary = None
+        summary, doc = None, {}
         try:
             doc = json.loads((folder / "report.json").read_text(encoding="utf-8"))
             summary = doc.get("drive")
@@ -144,6 +148,13 @@ def history(data_dir: Path) -> list[dict]:
                 cache[key] = drive_summary(read_log(log))
                 changed = True
             summary = cache[key]
+        elif "running_avg_v" not in summary:
+            # Saved before reports had the charging numbers: work them out from the log, once.
+            key = f"charging|{folder.name}|{log.stat().st_mtime_ns}"
+            if key not in cache:
+                cache[key] = battery.charging_trend(battery.charging(read_log(log), doc.get("cranking")))
+                changed = True
+            summary = {**summary, **cache[key]}
         if summary.get("duration_min") is None or summary["duration_min"] * 60 < MIN_DRIVE_S:
             continue
         out.append({"folder": folder.name, "when": folder.name[:15], "notes": notes[:120], **summary})

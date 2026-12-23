@@ -12,8 +12,15 @@ it does not judge (see ``report.py``).
 
 Codes, readiness monitors, Mode 06 results and the protocol are read
 first, before recording starts, so a connection that drops later (key
-off, cable pulled) cannot lose them. They are read again at the end when
-the truck still answers, since Mode 06 results update during a drive.
+off, cable pulled) cannot lose them. Readiness and Mode 06 (misfire counts
+included) are read again about every 10 minutes during the recording, at a
+stop when there is one (``self-tests.jsonl``), and everything once more at the
+end when the truck still answers: a JK goes quiet at key off, so usually it
+does not.
+
+A recording begun at key on also keeps every voltage reading taken until the
+engine runs (``voltage.csv``), and one whose engine never ran is reported as
+"key on, no start" (``battery.no_start``).
 """
 
 from __future__ import annotations
@@ -39,6 +46,12 @@ EXTRAS_EVERY = 20    #: manufacturer extras: the usual pass interval (each one s
 BUFFER = 40000       #: samples kept in memory for the dashboard
 CODE_CHECK_S = 30.0  #: how often the check engine light, code count and pending codes are read
 MIN_INTERVAL_S = 0.05
+SELF_TEST_S = 600.0         #: Mode 06 and readiness are read again this long after the last time, once stopped...
+SELF_TEST_LATEST_S = 900.0  #: ...and at the latest after this long, moving or not
+SELF_TEST_RETRY_S = 60.0    #: no answer: try again after this long
+
+VOLTAGE_FILE = "voltage.csv"
+SELF_TESTS_FILE = "self-tests.jsonl"
 
 log = logging.getLogger(__name__)
 
@@ -86,6 +99,15 @@ class Monitor:
         self.code_events: list[dict] = []
         self._code_state: tuple | None = None
         self._codes_csv = None
+        #: Mode 06 and readiness as read again during the recording (``report.self_test_reading``).
+        self.self_tests: list[dict] = []
+        self._self_test_due = SELF_TEST_S     #: on the recording's clock
+        #: (seconds, rpm, volts at the port) from key on until the engine runs, also in voltage.csv.
+        self.voltage_trace: list[tuple[float, float | None, float | None]] = []
+        self._volts_csv = None
+        self._volts_synced = 0.0
+        #: The engine was seen running at some point.
+        self.engine_ran = False
         self.catalog: list[dict] = []
         self.error: str | None = None
         #: The error that cut the recording off when the truck stopped answering (key off,
@@ -135,9 +157,10 @@ class Monitor:
         fast = [k for k in keys if k not in report.SLOW_PIDS]
         slow = [k for k in keys if k in report.SLOW_PIDS]
         self.phase = "reading"
+        self._trace_voltage()
         manufacturer = extras.probe(self.elm)
         # Save the one-shot data now, so a dropped connection later can't lose it.
-        self.start_info = report.read_vehicle(self.elm, manufacturer)
+        self.start_info = report.read_vehicle(self.elm, manufacturer, between=self._trace_voltage)
         answered = {x["key"] for x in manufacturer}
         found = [e for e in extras.active() if e.key in answered]
         self.catalog = [{"key": k, "name": PIDS[k].name, "unit": PIDS[k].unit} for k in keys]
@@ -186,6 +209,7 @@ class Monitor:
                     except Exception as exc:  # the drive is logged without them
                         self._items_failed(exc)
                 self.elm.fast = True
+                self._self_test_due = time.time() - self.started + SELF_TEST_S
                 while not self._stop.is_set():
                     tick = time.time()
                     full_pass = self.count % SLOW_EVERY == 0
@@ -207,6 +231,8 @@ class Monitor:
                         continue
                     if self._lost_at is not None:
                         self._back_in_contact(tick)  # before the crank watch sees the engine run
+                    if values.get("rpm", 0) > battery.RUNNING_RPM:
+                        self.engine_ran = True
                     if self.crank.watching:
                         self._watch_crank(tick, values.get("rpm"))
                     # Rounded once here, so the time a browser sends back as "since" matches exactly.
@@ -245,6 +271,8 @@ class Monitor:
                     if tick - last_codes >= CODE_CHECK_S and not self.crank.watching:
                         last_codes = tick
                         self._check_codes(t)
+                    if t >= self._self_test_due and not self.crank.watching:
+                        self._read_self_tests(t, values.get("speed"))
                     spare = MIN_INTERVAL_S - (time.time() - tick)
                     if spare > 0:
                         self._stop.wait(spare)
@@ -259,6 +287,9 @@ class Monitor:
             if self._codes_csv is not None:
                 self._codes_csv.close()
                 self._codes_csv = None
+            if self._volts_csv is not None:
+                self._volts_csv.close()
+                self._volts_csv = None
             if self.items is not None:
                 try:
                     self.item_summary = self.items.finish()
@@ -307,6 +338,51 @@ class Monitor:
             os.replace(tmp, self.out / "code-events.json")
         self._code_state = state
 
+    def _read_self_tests(self, t: float, speed: float | None) -> None:
+        """Mode 06 and readiness again, if the truck is stopped or it has waited long enough."""
+        late = t >= self._self_test_due + SELF_TEST_LATEST_S - SELF_TEST_S
+        if not late and (speed is None or speed > 0):
+            return
+        try:
+            reading = report.self_test_reading(self.elm, t)
+        except ElmError:
+            reading = None
+        if reading is None:
+            self._self_test_due = t + SELF_TEST_RETRY_S
+            return
+        self._self_test_due = t + SELF_TEST_S
+        self.self_tests.append(reading)
+        # Onto the card at once: at key off the truck goes quiet, and power can vanish.
+        with open(self.out / SELF_TESTS_FILE, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(reading) + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+
+    def _trace_voltage(self) -> None:
+        """One voltage reading while the codes are read at key on, before the crank watch begins."""
+        if not self.crank_focus:
+            return
+        try:
+            volts = self.elm.battery_voltage()
+        except ElmError:
+            return
+        self._trace(time.time() - self.started, None, volts)
+
+    def _trace(self, t: float, rpm: float | None, volts: float | None) -> None:
+        if not self.crank_focus:
+            return
+        self.voltage_trace.append((t, rpm, volts))
+        if self._volts_csv is None:
+            self._volts_csv = open(self.out / VOLTAGE_FILE, "w", newline="", encoding="utf-8")
+            csv.writer(self._volts_csv).writerow(["elapsed_s", "rpm", "volts_at_port"])
+        csv.writer(self._volts_csv).writerow([f"{t:.3f}", "" if rpm is None else f"{rpm:.0f}",
+                                              "" if volts is None else f"{volts:.2f}"])
+        if len(self.voltage_trace) % 10 == 0:
+            self._volts_csv.flush()
+            if self.sync_every_s and t - self._volts_synced >= self.sync_every_s:
+                self._volts_synced = t
+                os.fsync(self._volts_csv.fileno())
+
     def _watch_crank(self, tick: float, rpm: float | None) -> None:
         try:
             volts = self.elm.battery_voltage()
@@ -316,6 +392,7 @@ class Monitor:
             if not self.ready_to_crank or not self.ride_through_s:
                 raise
             volts = None
+        self._trace(tick - self.started, rpm, volts)
         self.crank.feed(tick - self.started, rpm, volts)
 
     # -- riding through the crank -----------------------------------------------
@@ -397,12 +474,12 @@ class Monitor:
 
     def _save(self) -> None:
         data = self.window()
-        if not data:
+        if not data and not self.voltage_trace:
             return
-        duration = data[-1][0] - data[0][0]
+        duration = data[-1][0] - data[0][0] if data else 0.0
         summary = report.summarize_log(data, duration)
         mpg = economy.summarize(data, self.speed_factor)
-        info, when = None, "end of recording"
+        info, when, end_read = None, "end of recording", False
         try:
             info = report.read_vehicle(self.elm, (self.start_info or {}).get("manufacturer"))
         except Exception:
@@ -411,6 +488,7 @@ class Monitor:
             # The truck is gone or not answering (key off, cable out): use what was read at the start.
             info, when = self.start_info, "start of recording (the truck stopped answering before the end)"
         elif self.start_info:
+            end_read = bool(info.get("tests"))
             # Fill anything the end read missed from the start read.
             info = {k: (v if v not in (None, {}, []) else self.start_info.get(k)) for k, v in info.items()}
         if info is None:
@@ -435,12 +513,16 @@ class Monitor:
         doc["code_checks"] = {"every_s": CODE_CHECK_S, "checks": self.code_checks, "changes": self.code_events}
         doc["drive"] = drives.drive_summary(data, self.speed_factor)
         if self.crank.watching:
-            self.crank.finish(data[-1][0])  # recording ended mid-crank or with the engine off
+            self.crank.finish(data[-1][0] if data else 0.0)  # recording ended mid-crank or with the engine off
         doc["cranking"] = self.crank.result
         if self.crank_gaps:
             doc["crank_contact_gaps"] = list(self.crank_gaps)
         doc["drive"]["cranking_min_v"] = (self.crank.result or {}).get("cranking_min_v")
         checks.add_to_report(doc, data, self.speed_factor)
+        if self.self_tests:
+            report.add_self_tests(doc, self.self_tests, SELF_TEST_S, self.start_info, end_read)
+        if self.crank_focus and not self.engine_ran:
+            doc["key_on_no_start"] = battery.no_start(self.voltage_trace)
         if self.item_summary is not None:
             doc["item_watch"] = self.item_summary
         doc["markers"] = list(self.markers)

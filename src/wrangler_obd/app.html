@@ -558,8 +558,14 @@ const HIST = [
     help: "22 B010, scale provisional (raw ÷ 64 = °F)." },
   { name: "Idle steadiness", unit: "rpm", lines: [["idle_rpm_stdev", "rpm variation at idle"]], d: 1,
     help: "Standard deviation of rpm at warm idle." },
-  { name: "Battery while cranking", unit: "V", lines: [["cranking_min_v", "Lowest volts while starting"]], d: 1,
-    help: "Lowest battery voltage while the starter turned. Only drives recorded from key on." },
+  { name: "Battery at the start", unit: "V", lines: [["cranking_min_v", "Lowest while cranking"], ["resting_v", "Resting before"]], d: 1,
+    help: "Voltage at the OBD port before the start, and the lowest while the starter turned. Only drives recorded from key on." },
+  { name: "Time until charging", unit: "s", lines: [["charging_after_s", "Seconds after the start"]], d: 0,
+    help: "From the engine start until the voltage held 13 V or more for 3 seconds. No point when it never did, or when the start wasn't recorded." },
+  { name: "Voltage with the engine running", unit: "V", lines: [["running_avg_v", "Average"], ["running_min_v", "Lowest"]], d: 1,
+    help: "As the engine computer reads it." },
+  { name: "Time below 13 V", unit: "s", lines: [["below_13v_s", "Seconds, engine running"]], d: 0,
+    help: "Total over the drive with the engine running." },
 ];
 const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
 function driveLabel(r) {
@@ -609,7 +615,7 @@ async function loadHistory() {
     const legend = spec.lines.length > 1
       ? `<div class="legend">${spec.lines.map(([, label], si) => `<span><i style="background:${color(si)}"></i>${label}</span>`).join("")}</div>` : "";
     el.innerHTML = `<div class="name">${spec.name}${spec.unit ? " (" + spec.unit + ")" : ""}</div>
-      <div class="value">${latest === null ? "–" : latest.toFixed(spec.d)}<small>latest${spec.lines.length > 1 ? " idle" : ""}</small></div>
+      <div class="value">${latest === null ? "–" : latest.toFixed(spec.d)}<small>latest${spec.lines.length > 1 ? " " + spec.lines[0][1].toLowerCase() : ""}</small></div>
       <div class="axis"><span>low ${Math.min(...all).toFixed(spec.d)} · high ${Math.max(...all).toFixed(spec.d)}</span></div>${legend}
       <svg role="img" aria-label="${spec.name} by drive">${svg}</svg>
       <div class="axis"><span>${esc(driveLabel(rows[0]))}</span><span>${n > 1 ? esc(driveLabel(rows[n - 1])) : ""}</span></div>
@@ -631,7 +637,9 @@ async function loadHistory() {
     ["Warm-up fuel %", r => r.warmup_fuel_pct], ["Idle LTFT %", r => r.idle_ltft], ["Cruise LTFT %", r => r.cruise_ltft],
     ["Idle total B1/B2 %", r => pair(r.idle_total_b1, r.idle_total_b2)], ["Cruise total B1/B2 %", r => pair(r.cruise_total_b1, r.cruise_total_b2)],
     ["Coast mph/s", r => r.coast_mph_s], ["Trans max °F", r => r.trans_max_f],
-    ["Idle rpm var.", r => r.idle_rpm_stdev], ["Crank V", r => r.cranking_min_v]];
+    ["Idle rpm var.", r => r.idle_rpm_stdev], ["Rest V", r => r.resting_v], ["Crank V", r => r.cranking_min_v],
+    ["Charging after s", r => r.charging_after_s], ["Run avg/low V", r => pair(r.running_avg_v, r.running_min_v)],
+    ["Below 13 V s", r => r.below_13v_s]];
   $("hist-table").innerHTML = `<tr>${cols.map(c => `<th>${c[0]}</th>`).join("")}<th>Notes</th></tr>` +
     rows.slice().reverse().map(r => `<tr>${cols.map(c => `<td>${c[1](r) ?? "–"}</td>`).join("")}<td class="note">${esc(r.notes)}</td></tr>`).join("");
 }
@@ -935,8 +943,8 @@ async function pollPi() {
   }
   renderSurvey(s, r.requests || {});
   if (r.drives.length) {
-    const rows = r.drives.map(d => `<tr><td>${esc(d.folder.replace(/ \w+ drive.*$/, ""))}</td>
-      <td>${d.duration_s ? fmt(d.duration_s) : ""}</td><td>${d.mpg ? `about ${d.mpg} mpg` : ""}</td>
+    const rows = r.drives.map(d => `<tr><td>${esc(d.folder.replace(/ \w+ (drive|no start).*$/, ""))}</td>
+      <td>${d.duration_s ? fmt(d.duration_s) : ""}</td><td>${d.no_start ? `no start${d.lowest_v != null ? `, lowest ${d.lowest_v} V` : ""}` : d.mpg ? `about ${d.mpg} mpg` : ""}</td>
       <td>${d.check_engine_light_on ? "light ON" : d.check_engine_light_on === false ? "light off" : ""}${d.code_changes ? ` · ${d.code_changes} code change${d.code_changes === 1 ? "" : "s"}` : ""}${d.recovered ? " · <span class='muted'>saved after a power cut</span>" : ""}</td>
       <td>${d.has_report ? `<button class="link" data-view="${esc(d.folder)}">View report</button> · ` : ""}<button class="link" data-open="${esc(d.folder)}">Open folder</button></td></tr>`);
     $("pi-drives").innerHTML = `<table><tr><th>Started</th><th>Length</th><th>Fuel</th><th>Check engine</th><th></th></tr>${rows.join("")}</table>`;
