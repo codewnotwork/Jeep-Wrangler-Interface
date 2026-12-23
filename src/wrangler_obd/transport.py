@@ -8,13 +8,35 @@ from __future__ import annotations
 
 import socket
 import time
-from typing import Protocol
+from contextlib import contextmanager
+from typing import Iterator, Protocol
+
+try:
+    from termios import error as _TermiosError
+except ImportError:  # Windows
+    class _TermiosError(Exception):  # type: ignore[no-redef]
+        """Stands in for ``termios.error``, which only exists on Linux and macOS."""
 
 PROMPT = b">"
 
 
 class TransportError(IOError):
     """Raised when the adapter cannot be reached or stops answering."""
+
+
+@contextmanager
+def _link(what: str) -> Iterator[None]:
+    """Turn whatever the port raises when it goes away into ``TransportError``.
+
+    A USB adapter that drops off shows up as pyserial's ``SerialException`` (an ``OSError``), as a
+    plain ``OSError`` from the driver, or as ``termios.error``, which is neither. A read on a port
+    whose other end vanished part way through can also raise ``TypeError`` inside pyserial."""
+    try:
+        yield
+    except TransportError:
+        raise
+    except (OSError, _TermiosError, TypeError) as exc:
+        raise TransportError(f"{what}: {exc}") from exc
 
 
 class Transport(Protocol):
@@ -63,7 +85,12 @@ class SerialTransport:
         except serial.SerialException as exc:
             raise TransportError(f"cannot open {port}: {exc}") from exc
         if baudrate is None:
-            found = detect_baud(self._ser)
+            try:
+                with _link(f"lost {port} while finding its speed"):
+                    found = detect_baud(self._ser)
+            except TransportError:
+                self.close()
+                raise
             if found is None:
                 self._ser.close()
                 raise TransportError(
@@ -73,15 +100,17 @@ class SerialTransport:
         self.baudrate = self._ser.baudrate
 
     def write(self, data: bytes) -> None:
-        self._ser.reset_input_buffer()
-        self._ser.write(data)
-        self._ser.flush()
+        with _link("lost the adapter"):
+            self._ser.reset_input_buffer()
+            self._ser.write(data)
+            self._ser.flush()
 
     def read_until_prompt(self, timeout: float) -> bytes:
         buf = bytearray()
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
-            chunk = self._ser.read(self._ser.in_waiting or 1)
+            with _link("lost the adapter"):
+                chunk = self._ser.read(self._ser.in_waiting or 1)
             if chunk:
                 buf.extend(chunk)
                 if PROMPT in chunk:
@@ -93,11 +122,15 @@ class SerialTransport:
         buf = bytearray()
         deadline = time.monotonic() + seconds
         while time.monotonic() < deadline:
-            buf.extend(self._ser.read(self._ser.in_waiting or 1))
+            with _link("lost the adapter"):
+                buf.extend(self._ser.read(self._ser.in_waiting or 1))
         return bytes(buf)
 
     def close(self) -> None:
-        self._ser.close()
+        try:
+            self._ser.close()
+        except (OSError, _TermiosError):
+            pass  # already gone
 
 
 class TcpTransport:
@@ -110,7 +143,8 @@ class TcpTransport:
             raise TransportError(f"cannot connect to {host}:{port}: {exc}") from exc
 
     def write(self, data: bytes) -> None:
-        self._sock.sendall(data)
+        with _link("lost the adapter"):
+            self._sock.sendall(data)
 
     def read_until_prompt(self, timeout: float) -> bytes:
         buf = bytearray()
@@ -124,6 +158,8 @@ class TcpTransport:
                 chunk = self._sock.recv(1024)
             except socket.timeout:
                 continue
+            except OSError as exc:
+                raise TransportError(f"lost the adapter: {exc}") from exc
             if not chunk:
                 raise TransportError("adapter closed the connection")
             buf.extend(chunk)
@@ -140,6 +176,8 @@ class TcpTransport:
                 chunk = self._sock.recv(4096)
             except socket.timeout:
                 break
+            except OSError as exc:
+                raise TransportError(f"lost the adapter: {exc}") from exc
             if not chunk:
                 break
             buf.extend(chunk)

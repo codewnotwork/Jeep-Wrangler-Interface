@@ -135,13 +135,14 @@ def _codes(codes: list[str]) -> list[dict]:
     return [{"code": c, "description": dtc_mod.describe(c)} for c in codes]
 
 
-def read_vehicle(elm: Elm327, manufacturer: list | None = None, between: "Callable[[], None] | None" = None) -> dict:
+def read_vehicle(elm: Elm327, manufacturer: list | None = None, ask: "Callable[[Callable], object] | None" = None) -> dict:
     """Ask the truck for everything that is read once: codes, readiness, Mode 06, snapshot.
 
     The most important items are read first, so if the connection drops
     part way through, what was read is kept. A failed item is left as None.
-    A lost connection (``TransportError``) still stops it. ``between`` is called
-    before each item (the logger watches the battery voltage there at key on).
+    A lost connection (``TransportError``) still stops it. ``ask`` makes each
+    read (default: just call it); the logger watches the battery voltage there
+    at key on, and asks again when the start of the engine interrupts a read.
     """
     info: dict = {"read_at": datetime.now(timezone.utc).isoformat(timespec="seconds")}
     steps = (
@@ -150,10 +151,8 @@ def read_vehicle(elm: Elm327, manufacturer: list | None = None, between: "Callab
         ("battery", elm.battery_voltage), ("snapshot", lambda: elm.read_pids(list(PIDS))),
     )
     for name, read in steps:
-        if between is not None:
-            between()
         try:
-            info[name] = read()
+            info[name] = read() if ask is None else ask(read)
         except ElmError:
             info[name] = None
     info["protocol"], info["adapter"] = elm.protocol, elm.version
@@ -390,7 +389,14 @@ def _drive_markdown(d: dict, crank: dict | None) -> list[str]:
                else f"lowest {crank['cranking_min_v']} V")
         lost = (f" Lost contact during the crank for {crank['lost_contact_s']} s."
                 if crank.get("lost_contact_s") else "")
-        out.append(f"- Battery at engine start: {rest}{low} while cranking for {crank['crank_s']} s.{lost}")
+        early = (" The engine was cranked while the codes were still being read, so the voltage was read only "
+                 "now and then." if crank.get("before_ready") else "")
+        out.append(f"- Battery at engine start: {rest}{low} while cranking for {crank['crank_s']} s.{lost}{early}")
+        if crank.get("attempts"):
+            out += ["", "Every attempt to start:", ""] + _table(
+                ["Seconds in", "Voltage before", "Lowest V", "Seconds long", "Started"],
+                [[a["at_s"], *("not read" if a[k] is None else a[k] for k in ("resting_v", "cranking_min_v")),
+                  a["crank_s"], "yes" if a["started"] else "no"] for a in crank["attempts"]])
     else:
         out.append("- Battery cranking check: not measured (start the recording with the key on and the engine "
                    "off, then start the engine, to record it).")
@@ -465,6 +471,11 @@ def to_markdown(report: dict) -> str:
         codes = report["trouble_codes"][label]
         out.append(f"- {label.capitalize()}: " + ("none" if not codes else ""))
         out += [f"  - {c['code']}: {c['description']}" for c in codes]
+
+    if report.get("contact_gaps"):
+        out += ["", "## Gaps in contact", "", "The truck or the adapter did not answer; the recording carried on after.", ""]
+        out += _table(["From (s)", "To (s)"], [[g["from_s"], "not answering again" if g["to_s"] is None else g["to_s"]]
+                                              for g in report["contact_gaps"]])
 
     code_checks = report.get("code_checks")
     if code_checks:

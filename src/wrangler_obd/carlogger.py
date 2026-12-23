@@ -12,7 +12,8 @@ the drive. The green light says when it is safe to crank: solid while the
 logger reads codes and readiness, blink code 13 once it is watching the
 voltage, the usual heartbeat once the engine runs. If the dip while cranking
 makes the adapter stop answering, the recording carries on through it (up to
-``crank_ride_through_s``). Key on without a start (no voltage dip, engine never
+``crank_ride_through_s``), and so does a drive when an answer is garbled or
+missing (up to ``drive_ride_through_s``). Key on without a start (no voltage dip, engine never
 running) is not kept.
 
 Whenever home WiFi is in range, finished drives are sent to the drive
@@ -90,6 +91,7 @@ DEFAULTS: dict = {
     "crank_wait_s": 600,         #: key on this long without a start ends the recording
     "no_start_min_s": 10,        #: key on without a start, shorter than this and without a voltage dip: not kept
     "crank_ride_through_s": 15,  #: no answer from the adapter this long while cranking ends the recording
+    "drive_ride_through_s": 10,  #: the same with the engine running: a shorter gap is not the end of the drive
     "engine_off_s": 20,          #: engine off this long ends the drive
     "min_drive_s": 60,           #: shorter drives (moving the truck) are kept only with a crank reading
     "sync_every_s": 5,           #: how often the log is forced onto the card
@@ -328,6 +330,38 @@ def _add_end_reason(folder: Path, reason: str) -> None:
     _write_durable(folder / "report.md", text)
 
 
+def _engine_did_start(folder: Path) -> None:
+    """The engine turned out to be running: take the "key on, no start" part out of a saved report."""
+    try:
+        doc = json.loads((folder / "report.json").read_text(encoding="utf-8"))
+        if doc.pop("key_on_no_start", None) is None:
+            return
+        text = report.to_markdown(doc)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+        log.warning("report not corrected: %r", exc)
+        return
+    _write_durable(folder / "report.json", report.to_json(doc))
+    _write_durable(folder / "report.md", text)
+
+
+class _Stopwatch:
+    """When a recording began and ended, right even when the Pi's clock is corrected during it.
+
+    The length comes from the monotonic clock. The start is counted back from the end, because
+    after a correction the later time is the one to trust."""
+
+    def __init__(self) -> None:
+        self.wall, self.t0 = time.time(), time.monotonic()
+
+    def epochs(self) -> dict:
+        end, length = time.time(), time.monotonic() - self.t0
+        out = {"start_epoch": end - length, "end_epoch": end}
+        stepped = end - length - self.wall
+        if abs(stepped) >= 2:
+            out["clock_corrected_s"] = round(stepped, 1)  # log.csv's timestamps jump by this much
+        return out
+
+
 def read_self_tests(path: Path) -> list[dict]:
     """``self-tests.jsonl`` back into its readings; a line cut short by a power loss is left out."""
     out = []
@@ -445,15 +479,21 @@ def _free_mb(path: Path) -> float:
 
 
 def _start_epoch(path: Path) -> float | None:
-    """The wall clock time of the first sample in a log.csv."""
+    """The wall clock time of the first sample in a log.csv, counted back from the last one: if the
+    clock was corrected in between, the later timestamps are the right ones."""
+    first = last = None
     try:
         with open(path, newline="", encoding="utf-8", errors="replace") as fh:
-            reader = csv.reader(fh)
-            next(reader, None)
-            first = next(reader, None)
-        return datetime.fromisoformat(first[0]).timestamp() if first else None
-    except (OSError, ValueError, IndexError, StopIteration):
+            for line in fh:
+                try:
+                    stamp, elapsed = line.split(",", 2)[:2]
+                    last = (datetime.fromisoformat(stamp).timestamp(), float(elapsed))
+                except ValueError:
+                    continue  # the header, or a line cut short by a power loss
+                first = first or last
+    except OSError:
         return None
+    return last[0] - (last[1] - first[1]) if last else None
 
 
 def _rolled_back(state_dir: Path) -> dict:
@@ -837,7 +877,7 @@ class CarLogger:
         """
         cfg = self.cfg
         drive_id, folder = self.store.new()
-        start_epoch, synced = time.time(), clock_synced()
+        clock, synced = _Stopwatch(), clock_synced()
         try:
             items = itemwatch.ItemWatch.for_logger(cfg)
         except Exception as exc:  # a damaged item list must not cost the drive
@@ -847,7 +887,8 @@ class CarLogger:
                           tires=cfg.get("tires"), sync_every_s=float(cfg["sync_every_s"]),
                           crank_focus=key_on, items=items, live=self.mailbox,
                           ride_through_s=float(cfg.get("crank_ride_through_s") or 0) if key_on else 0.0,
-                          recover=self._recover_adapter)
+                          drive_ride_through_s=float(cfg.get("drive_ride_through_s") or 0),
+                          recover=self._recover_adapter, engine_on_rpm=float(cfg["engine_on_rpm"]))
         self.idle.clear()
         self.monitor = monitor
         self.state = "key on: reading codes before the start (wait for blink code 13)" if key_on else "recording a drive"
@@ -855,20 +896,15 @@ class CarLogger:
         log.info("recording %s%s", drive_id, " from key on" if key_on else "")
         monitor.start()
         started = not key_on
-        last_running: float | None = time.time() if started else None
-        key_on_at, reason = time.time(), None
+        key_on_at, reason = time.monotonic(), None
         try:
             while reason is None:
                 self.quit.wait(0.25 if not started else 1)
-                now = time.time()
-                recent = [v for t, v in monitor.window(5) if monitor.started + t >= now - 3]
-                if any(v.get("rpm", 0) >= float(cfg["engine_on_rpm"]) for v in recent):
-                    last_running = now
-                    if not started:
-                        started = monitor.engine_ran = True
-                        log.info("engine started")
-                        self.state = "recording a drive"
-                        self.led.show("heartbeat")
+                if not started and monitor.engine_on_at is not None:
+                    started = monitor.engine_ran = True
+                    log.info("engine started")
+                    self.state = "recording a drive"
+                    self.led.show("heartbeat")
                 if not started:
                     if monitor.ready_to_crank:
                         self.state = "ready to crank (key on, watching the battery voltage)"
@@ -876,22 +912,30 @@ class CarLogger:
                     elif monitor.crank.done:
                         self.led.show("heartbeat")  # cranked; waiting for the rpm to climb
                 if not monitor.running:
-                    reason = monitor.error or "recording stopped"
-                    if (not started and monitor.crank_gaps and monitor.crank_gaps[-1]["to_s"] is None
+                    reason, probed = monitor.error or "recording stopped", None
+                    if not started and monitor.engine_ran:
+                        started = True  # seen while the codes were read, and lost before the first sample
+                    elif not started and monitor.lost_contact is not None:
+                        probed = self._probe_engine(elm)
+                        if probed == "running":
+                            started = True  # it did start: this is not a "no start"
+                            _engine_did_start(folder)
+                    if (not monitor.engine_ran and monitor.crank_gaps and monitor.crank_gaps[-1]["to_s"] is None
+                            and (monitor.crank.result or battery.dips(monitor.voltage_trace))
                             and not self.power_lost.is_set()):
                         reason = CRANK_LOST
                     elif monitor.lost_contact is not None:
                         last: dict[str, float] = {}
                         for _, values in monitor.window(10):
                             last.update(values)
-                        reason = self.end_reason(elm, monitor.lost_contact, last, lost=reason)
+                        reason = self.end_reason(elm, monitor.lost_contact, last, lost=reason, probed=probed)
                 elif self.quit.is_set():
                     reason = "logger stopped"
                 elif self.power_lost.is_set():
                     reason = KEY_OFF_POWER
-                elif not started and now - key_on_at >= float(cfg.get("crank_wait_s") or 600):
+                elif not started and time.monotonic() - key_on_at >= float(cfg.get("crank_wait_s") or 600):
                     reason = NOT_STARTED
-                elif started and last_running is not None and now - last_running >= float(cfg["engine_off_s"]):
+                elif started and monitor.engine_off_for_s >= float(cfg["engine_off_s"]):
                     reason = "engine off"
             self.state = "saving the drive"
             monitor.stop()
@@ -914,7 +958,7 @@ class CarLogger:
                 self.store.discard(folder)
                 return None
             meta = {
-                "drive_id": drive_id, "start_epoch": start_epoch, "end_epoch": time.time(),
+                "drive_id": drive_id, **clock.epochs(),
                 "duration_s": round(duration, 1), "samples": len(samples), "end_reason": reason,
                 "started_at_key_on": key_on, "engine_started": started,
                 "clock_synced_at_start": synced, "error": monitor.error, "recovered": False,
@@ -962,7 +1006,7 @@ class CarLogger:
         for module, service, start, end in self.cfg.get("trans_hunt_ranges") or DEFAULTS["trans_hunt_ranges"]:
             ranges.append((module, int(service, 16), int(start, 16), int(end, 16)))
         drive_id, folder = self.store.new()
-        start_epoch, synced, t0 = time.time(), clock_synced(), time.monotonic()
+        clock, synced, t0 = _Stopwatch(), clock_synced(), time.monotonic()
         self.idle.clear()
         self.state = "transmission temperature hunt (no normal log this drive)"
         self.led.recording(True)
@@ -1004,7 +1048,7 @@ class CarLogger:
             _write_durable(folder / "report.md", hunt_markdown(summary, reason))
             duration = time.monotonic() - t0
             meta = {
-                "drive_id": drive_id, "start_epoch": start_epoch, "end_epoch": time.time(),
+                "drive_id": drive_id, **clock.epochs(),
                 "duration_s": round(duration, 1), "samples": 0, "end_reason": reason,
                 "kind": "transmission temperature hunt", "passes": len(passes),
                 "clock_synced_at_start": synced, "error": None, "recovered": False,
@@ -1089,7 +1133,7 @@ class CarLogger:
         session = self._survey_session()
         self._survey_state().parent.mkdir(parents=True, exist_ok=True)
         drive_id, folder = self.store.new()
-        start_epoch, synced, t0 = time.time(), clock_synced(), time.monotonic()
+        clock, synced, t0 = _Stopwatch(), clock_synced(), time.monotonic()
         self.idle.clear()
         self.state = "full data survey (no normal log this drive)"
         self.led.recording(True)
@@ -1108,7 +1152,7 @@ class CarLogger:
                 reason = KEY_OFF_POWER
                 job.set_ended(reason)  # keep report.md and survey-drive.json in step with meta.json
             meta = {
-                "drive_id": drive_id, "start_epoch": start_epoch, "end_epoch": time.time(),
+                "drive_id": drive_id, **clock.epochs(),
                 "duration_s": round(time.monotonic() - t0, 1), "samples": 0, "end_reason": reason,
                 "kind": "full data survey session" if session else "full data survey",
                 "survey_stage": job.state["stage"],
@@ -1125,7 +1169,8 @@ class CarLogger:
 
     # -- how a drive ended ------------------------------------------------------
 
-    def end_reason(self, elm: Elm327, exc: BaseException, last: dict | None, lost: str | None = None) -> str:
+    def end_reason(self, elm: Elm327, exc: BaseException, last: dict | None, lost: str | None = None,
+                   probed: str | None = None) -> str:
         """Why the truck stopped answering: the key went off, or a real loss of contact.
 
         On a JK the OBD port keeps its 12 V after key off (until a door opens), so at key
@@ -1134,7 +1179,8 @@ class CarLogger:
         is a key off. Otherwise, if the truck was stopped and idling, ask for rpm and speed
         (read-only, service 01) for a few seconds: no answer, or the engine not turning,
         is a key off too. A truck that was moving, or still answers with the engine
-        running, really lost contact. ``last`` is the last reading (metric keys).
+        running, really lost contact. ``last`` is the last reading (metric keys); ``probed`` is
+        what ``_probe_engine`` said, when that was asked already.
         """
         cfg = self.cfg
         lost = lost or f"lost contact with the truck: {exc}"
@@ -1145,6 +1191,19 @@ class CarLogger:
         last = last or {}
         if last.get("speed", 0) > 0 or last.get("rpm", 0) > float(cfg.get("idle_max_rpm") or 1200):
             return lost  # moving, or revving: not the way a key off looks
+        found = probed or self._probe_engine(elm)
+        if found == "running":
+            log.info("the truck answers again with the engine running: a real loss of contact")
+            return lost
+        if self.power_lost.is_set():
+            return KEY_OFF_POWER
+        return lost if found == "gone" else KEY_OFF_QUIET
+
+    def _probe_engine(self, elm: Elm327) -> str:
+        """Ask for rpm and speed for a few seconds after the truck stopped answering.
+
+        "running" (or rolling), "gone" (the adapter itself went away) or "quiet"."""
+        cfg = self.cfg
         on_rpm = float(cfg["engine_on_rpm"])
         deadline = time.monotonic() + float(cfg.get("key_off_probe_s") or 0)
         adapter_gone = False
@@ -1159,16 +1218,11 @@ class CarLogger:
             except (TransportError, OSError):
                 adapter_gone = True
             if (rpm is not None and rpm.value >= on_rpm) or (speed is not None and speed.value > 0):
-                log.info("the truck answers again with the engine running: a real loss of contact")
-                return lost
-            if self.power_lost.is_set():
-                return KEY_OFF_POWER
-            if time.monotonic() >= deadline:
+                return "running"
+            if self.power_lost.is_set() or time.monotonic() >= deadline:
                 break
             self.quit.wait(float(cfg.get("key_off_probe_every_s") or 1))
-        if adapter_gone:
-            return lost  # the adapter itself went away with the outside power still on
-        return KEY_OFF_QUIET
+        return "gone" if adapter_gone else "quiet"
 
     # -- uploading ----------------------------------------------------------
 
