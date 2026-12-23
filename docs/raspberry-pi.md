@@ -49,7 +49,9 @@ The original **Zero W** works too, with three differences:
   each drive has its own folder, and settings files are replaced in one step,
   never half-written. If power were ever cut abruptly, at most a few seconds are
   lost. At the next start, the drive is finished from what reached the card, and
-  its report is marked "saved after a power cut".
+  its report is marked "saved after a power cut". A recording too damaged to finish is set
+  aside, a file that can't be read holds back only its own drive, and a damaged settings
+  file is replaced by a copy of the last good one. The Pi reports each of these to the PC.
 - **Fewer writes.** The installer moves the system's own logs into memory, turns
   off the swap file and background updates, and turns on automatic file system
   repair at start-up.

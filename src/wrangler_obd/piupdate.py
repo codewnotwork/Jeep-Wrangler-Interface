@@ -8,15 +8,17 @@ key goes off). When the PC's build differs from the one installed here:
 
 1. Every file is downloaded into a staging folder and checked against its
    SHA-256, and the staged copy must import cleanly in a separate Python.
-2. The installed folder moves to ``/opt/wrangler/prev`` and the staged one
-   takes its place, with a new ``build.json``. A trial marker is left behind.
+2. The installed folder is copied to ``/opt/wrangler/prev``, a trial marker is
+   written, and the staged folder takes its place in one step, so a power cut
+   never leaves the Pi without a logger.
 3. The new version runs at the next start: straight away when the Pi is on
    outside power, otherwise at the next boot (never a restart on the board's
    battery during the key-off shutdown).
-4. After a minute of running, the new version clears the trial marker. If it
-   never gets that far, ``pi/wrangler-update-check.sh`` (run by systemd before
-   every start of the logger) puts the previous version back after 3 starts,
-   and that build is not tried again.
+4. Once the new version has recorded something, it clears the trial marker.
+   Until then ``pi/wrangler-update-check.sh`` (run by systemd before every start
+   of the logger) counts the starts that did not last a minute, puts the
+   previous version back after 3 in a row, and that build is not tried again.
+   A newer build on the PC can replace one that is still on trial.
 
 A change to the setup files (``pi/``: the install script and services) is not
 applied here: the Pi reports that Install on Pi is needed. The settings file
@@ -25,6 +27,7 @@ applied here: the Pi reports that Install on Pi is needed. The settings file
 
 from __future__ import annotations
 
+import ctypes
 import json
 import logging
 import os
@@ -33,12 +36,14 @@ import subprocess
 import sys
 from pathlib import Path
 
+from . import durable
+
 log = logging.getLogger(__name__)
 
 SRC = Path(__file__).resolve().parent          #: /opt/wrangler/src/wrangler_obd on the Pi
 BUILD_FILE = "build.json"
 TRIAL = "update-trial.json"                     #: present while a new version proves itself
-TRIAL_COUNT = "update-trial.count"              #: starts so far (kept by wrangler-update-check.sh)
+TRIAL_COUNT = "update-trial.count"              #: starts in a row that didn't last a minute (kept by wrangler-update-check.sh)
 ROLLED_BACK = "update-rolled-back.json"         #: written by wrangler-update-check.sh after a rollback
 GOOD_AFTER_S = 60.0
 
@@ -85,8 +90,8 @@ def check(uploader, state_dir: Path, src: Path | None = None, check_import=None)
         return {"state": "up to date", "build": build}
     if build in _bad_builds(state_dir):
         return {"state": "skipped", "build": build, "why": "this build was rolled back before"}
-    if (state_dir / TRIAL).exists():
-        return {"state": "skipped", "build": build, "why": "the last update is still on trial"}
+    if (state_dir / TRIAL).exists() and (state_dir / TRIAL_COUNT).exists():
+        return {"state": "skipped", "build": build, "why": "the last update has only just started"}
     if want.get("pi_files") != have.get("pi_files"):
         return {"state": "needs Install on Pi", "build": build,
                 "why": "the setup files changed, so the update has to go through Install on Pi"}
@@ -109,29 +114,68 @@ def check(uploader, state_dir: Path, src: Path | None = None, check_import=None)
         shutil.rmtree(stage.parent, ignore_errors=True)
         return {"state": "failed", "build": build, "error": str(exc)}
 
+    # From here on a power cut at any moment leaves a whole logger in place: the old one is copied to
+    # ``prev`` first, the trial marker is there before the new one is, and the two folders trade
+    # places in one step. (With no such step on this file system there is an instant without one.)
     prev = root / "prev"
-    shutil.rmtree(prev, ignore_errors=True)
-    prev.mkdir(parents=True)
-    os.replace(src, prev / src.name)
-    os.replace(stage, src)
-    shutil.rmtree(stage.parent, ignore_errors=True)
+    trial = _read_json(state_dir / TRIAL)
+    before = have.get("build")
+    if trial and (prev / src.name).is_dir():
+        before = trial.get("from")  # the version running now never proved itself: keep the one before it
+    else:
+        shutil.rmtree(prev, ignore_errors=True)
+        shutil.copytree(src, prev / src.name, ignore=shutil.ignore_patterns("__pycache__"))
     state_dir.mkdir(parents=True, exist_ok=True)
     (state_dir / TRIAL_COUNT).unlink(missing_ok=True)
-    (state_dir / TRIAL).write_text(json.dumps({"build": build, "from": have.get("build")}), encoding="utf-8")
+    durable.write_text(state_dir / TRIAL, json.dumps({"build": build, "from": before}))
     _sync_disk()
+    if not _exchange(stage, src):
+        old = stage.parent / "old"
+        os.replace(src, old)
+        os.replace(stage, src)
+    _sync_disk()
+    shutil.rmtree(stage.parent, ignore_errors=True)
     log.info("updated the logger from %s to %s (runs at the next start)", have.get("build"), build)
     return {"state": "updated", "build": build, "from": have.get("build")}
 
 
+def _exchange(a: Path, b: Path) -> bool:
+    """Swap two folders in one step (Linux ``renameat2``). False when this system can't."""
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        at_cwd, exchange = -100, 2
+        return libc.renameat2(at_cwd, os.fsencode(a), at_cwd, os.fsencode(b), exchange) == 0
+    except (AttributeError, OSError, TypeError):
+        return False
+
+
+def survived(state_dir: Path) -> None:
+    """Called by the running logger after a minute. A version on trial that got this far has not
+    failed this start, so it isn't counted; it is kept only once it has recorded (``mark_good``)."""
+    if (state_dir / TRIAL).exists():
+        (state_dir / TRIAL_COUNT).unlink(missing_ok=True)
+
+
 def mark_good(state_dir: Path) -> bool:
-    """Called by the running logger after a minute: this version works. True if it was on trial."""
+    """Called by the logger once this version has recorded something: it works. True if it was on trial.
+
+    Running alone proves little: at home the logger only waits. A version that fails when a drive
+    begins would otherwise be kept, and every drive lost."""
     trial = state_dir / TRIAL
     if not trial.exists():
         return False
     trial.unlink(missing_ok=True)
     (state_dir / TRIAL_COUNT).unlink(missing_ok=True)
-    log.info("the updated logger has run for a minute: keeping it")
+    log.info("the updated logger has recorded: keeping it")
     return True
+
+
+def _read_json(path: Path) -> dict:
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return doc if isinstance(doc, dict) else {}
 
 
 def last_rollback(state_dir: Path) -> dict:
