@@ -144,7 +144,19 @@ class TcpTransport:
 
     def write(self, data: bytes) -> None:
         with _link("lost the adapter"):
+            self._drop_leftovers()
             self._sock.sendall(data)
+
+    def _drop_leftovers(self) -> None:
+        """Throw away what an earlier command left behind, as the serial transport does."""
+        self._sock.setblocking(False)
+        try:
+            while self._sock.recv(4096):
+                pass
+        except (BlockingIOError, InterruptedError):
+            pass
+        finally:
+            self._sock.setblocking(True)
 
     def read_until_prompt(self, timeout: float) -> bytes:
         buf = bytearray()

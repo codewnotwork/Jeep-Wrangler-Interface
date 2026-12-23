@@ -121,7 +121,10 @@ The dip while cranking can knock the adapter out for a few seconds (CAN ERROR, a
 or USB dropping). The logger carries on through that for up to 15 seconds
 (`crank_ride_through_s`), setting the adapter up again as needed, and marks the gap as
 "lost contact during the crank" in the report. With the engine running it does the same for up
-to 10 seconds (`drive_ride_through_s`), so one garbled answer doesn't split a drive in two. A recording whose voltage dipped like a
+to 10 seconds (`drive_ride_through_s`), so one garbled answer doesn't split a drive in two.
+When the truck stays quiet after that, the drive ends as "key off (power went off)" if the
+power board sees the outside power gone too, unless the last speed was over about 9 mph: then
+the plug more likely came loose, and it ends as "lost contact". A recording whose voltage dipped like a
 crank is kept even if the adapter never came back.
 
 ### A second Pi, in the Trax
@@ -254,7 +257,12 @@ after 2 minutes. Everything asked and answered is saved in `/var/lib/wrangler/li
 - Only read-only requests reach the truck: services 01-03, 05-07, 09, 0A, 18,
   19, 1A, 21, 22, 3E, and 10 01 / 10 81 (stay in the normal session). Anything
   that writes, clears codes, resets, changes session or asks for security
-  access is refused before it is sent, and so are adapter commands that change
-  the adapter's stored settings or send raw frames (`STPX`). `monitor N`
+  access is refused before it is sent, and so is anything longer than one
+  request (7 bytes). Of the adapter's own commands only a short list is allowed:
+  which module to ask and listen to (`ATSH`, `ATCP`, `ATCRA`, `ATCF`, `ATCM`, `ATAR`),
+  flow control (`ATFCSH`, `ATFCSM`, `ATFCSD` starting with 30, 31 or 32), the
+  standard protocols (`ATSP`/`ATTP` 0-9, `STP` 33-36, 53, 54, 63, 64, `STPBR`),
+  waiting time (`ATST`, `ATAT`), how replies look (`ATE`, `ATL`, `ATS`, `ATH`,
+  `ATAL`, `ATNL`, `ATCAF1`), and `ATI`, `AT@1`, `ATRV`, `ATDP`, `ATDPN`, `ATD`, `ATZ`. `monitor N`
   listens to the bus for N seconds (60 at most).
 - Every request and answer is logged in `/var/lib/wrangler/live/`.

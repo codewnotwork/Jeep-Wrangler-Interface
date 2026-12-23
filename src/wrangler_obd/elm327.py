@@ -12,8 +12,13 @@ from .pids import PIDS, PIDS_BY_NUMBER, Pid, decode_fuel_system, decode_monitor_
 from .transport import Transport, TransportError
 
 _HEX_LINE = re.compile(r"^[0-9A-F]+$")
-_FRAME_INDEX = re.compile(r"^([0-9A-F]):([0-9A-F]+)$")
+_FRAME_INDEX = re.compile(r"^([0-9A-F]):([0-9A-F]*)$")
 _BYTE_COUNT = re.compile(r"^[0-9A-F]{3}$")
+#: The adapter's answer to ATRV, such as "12.5V". Nothing else it prints looks like this.
+_VOLTS = re.compile(r"(\d{1,2}\.\d{1,2})V?")
+#: A reply with headers on: who sent it (11 or 29-bit CAN id), then the frame.
+_WITH_HEADER = {11: re.compile(r"([0-9A-F]{3})((?:[0-9A-F]{2})+)"), 29: re.compile(r"([0-9A-F]{8})((?:[0-9A-F]{2})+)")}
+_ID_BITS = {"6": 11, "7": 29, "8": 11, "9": 29}  #: by protocol number
 
 # Lines the ELM327 prints instead of data.
 _NO_DATA = {"NODATA", "SEARCHING...", "STOPPED", "?"}
@@ -43,6 +48,12 @@ PROTOCOLS = {
 BROADCAST = 0x7DF
 ENGINE = 0x7E0
 TRANSMISSION = 0x7E1
+
+
+#: After a prompt with nothing before it, the real answer gets this long to arrive.
+STRAY_WAIT_S = 2.0
+#: Times to ask for one part of the list of supported readings before giving up on it.
+LIST_TRIES = 3
 
 
 class ElmError(RuntimeError):
@@ -79,13 +90,36 @@ class DtcReport:
     mil_on: bool | None = None
 
 
-def parse_response(raw: str) -> list[list[int]]:
-    """Split raw ELM327 output into one byte list per ECU message.
+class _Multi:
+    """One multi-frame message being put together."""
 
-    Handles single-frame replies (one line per ECU) and ISO-TP multi-frame
-    replies (a 3-digit byte count, then ``0:``, ``1:`` ... lines).
-    Assumes headers off. Spaces are ignored.
-    """
+    def __init__(self, length: int) -> None:
+        self.length, self.data, self.next = length, [], 0
+
+    def add(self, frame: list[int]) -> None:
+        self.data.extend(frame)
+        self.next += 1
+
+    @property
+    def whole(self) -> bool:
+        return len(self.data) >= self.length
+
+
+@dataclass
+class _Parsed:
+    messages: list[list[int]] = field(default_factory=list)
+    cut: bool = False    #: part of a multi-frame message is missing
+    mixed: bool = False  #: the frames of two modules' multi-frame messages came in between each other
+
+
+def _bytes(text: str) -> tuple[list[int], bool]:
+    """The whole bytes in ``text``, and whether it stops half way through one."""
+    even = len(text) - len(text) % 2
+    return list(bytes.fromhex(text[:even])), even != len(text)
+
+
+def _clean_lines(raw: str) -> list[str]:
+    """The adapter's lines without spaces and prompts. Raises ``ElmError`` for its error messages."""
     lines = []
     for line in raw.replace("\r", "\n").split("\n"):
         line = line.replace(" ", "").replace(">", "").strip().upper()
@@ -98,27 +132,82 @@ def parse_response(raw: str) -> list[list[int]]:
         if any(line.startswith(r) for r in _RESETS):
             # The adapter restarted mid-request (a voltage dip): it has lost its settings.
             raise ElmError(f"the adapter reset itself ({line})")
+    return lines
 
-    messages: list[list[int]] = []
-    multi: list[int] | None = None
-    multi_len = 0
-    for line in lines:
+
+def _parse(raw: str) -> _Parsed:
+    out = _Parsed()
+    multis: list[_Multi] = []
+    order: list[list[int] | _Multi] = []  # as they came in
+    for line in _clean_lines(raw):
         if line in _NO_DATA:
             continue
         if _BYTE_COUNT.match(line):
-            if multi:
-                messages.append(multi[:multi_len])
-            multi, multi_len = [], int(line, 16)
+            out.mixed = out.mixed or any(not m.whole for m in multis)
+            multis.append(_Multi(int(line, 16)))
+            order.append(multis[-1])
             continue
         m = _FRAME_INDEX.match(line)
-        if m and multi is not None:
-            multi.extend(bytes.fromhex(m.group(2)))
+        if m and multis:
+            index = int(m.group(1), 16)
+            # The first message still waiting for this frame. With two modules answering at once
+            # that is a guess (they normally keep their order); ``Elm327`` then asks who sent what.
+            waiting = [x for x in multis if not x.whole and x.next % 16 == index]
+            if not waiting:
+                out.cut = True  # a frame before this one never came
+                continue
+            data, half = _bytes(m.group(2))
+            waiting[0].add(data)
+            out.cut = out.cut or half
             continue
         if _HEX_LINE.match(line) and len(line) % 2 == 0:
-            messages.append(list(bytes.fromhex(line)))
-    if multi:
-        messages.append(multi[:multi_len])
-    return messages
+            order.append(list(bytes.fromhex(line)))
+    for x in order:
+        if isinstance(x, _Multi):
+            out.cut = out.cut or not x.whole
+            if x.data:
+                out.messages.append(x.data[:x.length])
+        else:
+            out.messages.append(x)
+    return out
+
+
+def parse_response(raw: str) -> list[list[int]]:
+    """Split raw ELM327 output into one byte list per ECU message.
+
+    Handles single-frame replies (one line per ECU) and ISO-TP multi-frame
+    replies (a 3-digit byte count, then ``0:``, ``1:`` ... lines), also when two
+    modules' frames alternate. A reply that was cut off gives the bytes that came.
+    Assumes headers off. Spaces are ignored.
+    """
+    return _parse(raw).messages
+
+
+def parse_with_headers(raw: str, id_bits: int = 11) -> dict[str, list[list[int]]]:
+    """The messages in a CAN reply made with headers on (ATH1), by the id of the module that sent them.
+
+    Raises ``ElmError`` when part of a message is missing."""
+    out: dict[str, list[list[int]]] = {}
+    open_: dict[str, _Multi] = {}
+    for line in _clean_lines(raw):
+        m = _WITH_HEADER[id_bits].fullmatch(line)
+        if not m:
+            continue
+        sender, frame = m.group(1), list(bytes.fromhex(m.group(2)))
+        kind, low = frame[0] >> 4, frame[0] & 0x0F
+        if kind == 0:
+            out.setdefault(sender, []).append(frame[1 : 1 + low])
+        elif kind == 1 and len(frame) >= 2:
+            open_[sender] = _Multi(low * 256 + frame[1])
+            open_[sender].add(frame[2:])
+        elif kind == 2 and sender in open_ and open_[sender].next % 16 == low:
+            open_[sender].add(frame[1:])
+        if sender in open_ and open_[sender].whole:
+            whole = open_.pop(sender)
+            out.setdefault(sender, []).append(whole.data[: whole.length])
+    if open_:
+        raise ElmError(f"the answer from {', '.join(sorted(open_))} was cut off")
+    return out
 
 
 class Elm327:
@@ -131,6 +220,7 @@ class Elm327:
         self.protocol = ""
         self.protocol_code = ""  #: the ATDPN number ``connect`` found (6 on the JK)
         self._supported: set[int] | None = None
+        self._status_from = 0  #: how many modules have answered 0101 at once
         self._stop_requested = False
         #: When True, PID reads tell the adapter to stop waiting after one
         #: reply instead of waiting out its timeout, which is much faster.
@@ -148,26 +238,70 @@ class Elm327:
             self._stop_requested = False
             raise Cancelled()
         self.transport.write((cmd + "\r").encode("ascii"))
-        raw = self.transport.read_until_prompt(timeout or self.timeout)
-        text = raw.decode("ascii", errors="replace")
+        reply = self._reply_text(self.transport.read_until_prompt(timeout or self.timeout), cmd)
+        if not reply:
+            # A prompt with nothing before it is left over from something earlier (a cable
+            # glitch, a cancelled command): the answer to this command is still on its way.
+            try:
+                reply = self._reply_text(self.transport.read_until_prompt(min(timeout or self.timeout, STRAY_WAIT_S)), cmd)
+            except TransportError:
+                pass
+        return reply
+
+    @staticmethod
+    def _reply_text(raw: bytes, cmd: str) -> str:
+        text = raw.decode("ascii", errors="replace").replace(">", "")
         # Drop an echoed copy of the command if echo is still on.
         lines = [ln for ln in text.replace("\r", "\n").split("\n") if ln.strip() and ln.strip() != cmd]
-        return "\n".join(lines).replace(">", "").strip()
+        return "\n".join(lines).strip()
 
     def query(self, cmd: str, timeout: float | None = None) -> list[list[int]]:
         """Send an OBD request (hex string like ``010C``) and return parsed messages."""
-        return parse_response(self.command(cmd, timeout))
+        return self._query(cmd, timeout).messages
+
+    def _query(self, cmd: str, timeout: float | None = None) -> _Parsed:
+        got = _parse(self.command(cmd, timeout))
+        if got.mixed and self.protocol_code in _ID_BITS and not cmd.startswith("04"):
+            # Two modules answered at once and nothing says whose line is whose: ask again with
+            # the sender in front of every line.
+            try:
+                by_sender = self._ask_with_headers(cmd, timeout)
+            except ElmError:
+                return got
+            if by_sender:
+                return _Parsed([m for sender in sorted(by_sender) for m in by_sender[sender]])
+        return got
+
+    def _ask_with_headers(self, cmd: str, timeout: float | None = None) -> dict[str, list[list[int]]]:
+        try:
+            self.command("ATH1")
+            return parse_with_headers(self.command(cmd, timeout), _ID_BITS[self.protocol_code])
+        finally:
+            if "OK" not in self.command("ATH0") and "OK" not in self.command("ATH0"):
+                # With headers left on nothing could be read any more: have the adapter set up again.
+                raise TransportError("the adapter did not turn its headers off again")
 
     def _service_response(self, cmd: str, timeout: float | None = None) -> list[list[int]]:
-        """Return messages whose first byte is the positive reply to ``cmd``'s mode."""
+        """Return messages whose first byte is the positive reply to ``cmd``'s mode.
+
+        An answer with a part missing is asked for once more; if that one is cut off too,
+        ``ElmError``: half a list of codes must not pass for the whole list."""
         mode = int(cmd[:2], 16)
-        return [m for m in self.query(cmd, timeout) if m and m[0] == mode + 0x40]
+        got = self._query(cmd, timeout)
+        if got.cut and mode != 0x04:
+            got = self._query(cmd, timeout)
+            if got.cut:
+                raise ElmError(f"the answer to {cmd} was cut off")
+        return [m for m in got.messages if m and m[0] == mode + 0x40]
 
     # -- setup -----------------------------------------------------------
 
     def connect(self) -> None:
         """Reset the adapter and configure it for parsing, then find the protocol."""
-        self.version = self.command("ATZ", timeout=max(self.timeout, 5.0)).splitlines()[-1].strip()
+        banner = self.command("ATZ", timeout=max(self.timeout, 5.0)).splitlines()
+        if not banner:
+            raise ElmError("the adapter did not answer the reset")
+        self.version = banner[-1].strip()
         # ATD undoes settings another OBD program may have left behind (not stored).
         for cmd in ("ATD", "ATE0", "ATL0", "ATS0", "ATH0"):
             reply = self.command(cmd)
@@ -197,7 +331,10 @@ class Elm327:
             raw = self.command("0100", timeout=max(self.timeout, 10.0))
             self.command("ATSH7DF")
             tried.append("6 to 7E0: " + (" ".join(raw.split())[:40] or "nothing"))
-            volts = self.battery_voltage()
+            try:
+                volts = self.battery_voltage()
+            except ElmError:
+                volts = None
             power = f" The adapter reads {volts:.1f} V at the plug." if volts else ""
             raise ElmError(
                 f"the adapter works but the engine computer did not answer. "
@@ -224,28 +361,41 @@ class Elm327:
         self.transport.close()
 
     def battery_voltage(self) -> float | None:
-        """Voltage at the OBD port as measured by the adapter (ATRV)."""
-        m = re.search(r"(\d+(?:\.\d+)?)", self.command("ATRV"))
-        return float(m.group(1)) if m else None
+        """Voltage at the OBD port as measured by the adapter (ATRV).
+
+        None when the reply is anything but a voltage, such as a late answer to an earlier
+        request; ``ElmError`` when the adapter restarted instead of answering."""
+        for line in _clean_lines(self.command("ATRV")):
+            m = _VOLTS.fullmatch(line)
+            if m:
+                return float(m.group(1))
+        return None
 
     # -- Mode 01 ---------------------------------------------------------
 
     def supported_pids(self) -> set[int]:
-        if self._supported is None:
-            supported: set[int] = set()
-            base = 0x00
-            while base <= 0xC0:
-                msgs = self._service_response(f"01{base:02X}")
-                if not msgs:
+        """The mode 01 readings the vehicle says it has.
+
+        Remembered only when every part of the list was read: one missed answer must not
+        leave readings (or all of them) out for the rest of the drive."""
+        if self._supported is not None:
+            return self._supported
+        supported: set[int] = set()
+        base = 0x00
+        while base <= 0xC0:
+            for _ in range(LIST_TRIES):
+                found = [m for m in self._service_response(f"01{base:02X}") if len(m) >= 6 and m[1] == base]
+                if found:
                     break
-                for m in msgs:
-                    if len(m) >= 6 and m[1] == base:
-                        supported |= decode_supported(base, m[2:6])
-                if base + 0x20 not in supported:
-                    break
-                base += 0x20
-            self._supported = supported
-        return self._supported
+            else:
+                return supported  # the vehicle didn't say: ask again next time
+            for m in found:
+                supported |= decode_supported(base, m[2:6])
+            if base + 0x20 not in supported:
+                break
+            base += 0x20
+        self._supported = supported
+        return supported
 
     def read_pid(self, key: str) -> Reading | None:
         """Read one PID by key (see ``pids.PIDS``). Returns None if unsupported."""
@@ -269,10 +419,24 @@ class Elm327:
         return out
 
     def monitor_status(self) -> dict | None:
-        for m in self._service_response("0101"):
-            if len(m) >= 6 and m[1] == 0x01:
-                return decode_monitor_status(m[2:6])
-        return None
+        """Check engine light, stored code count and readiness (PID 01).
+
+        On a car where two computers answer (the Trax's engine and transmission), in either
+        order: the light is on when any of them says so, the counts are added up, and the
+        readiness monitors are those of the one that has the most (the engine computer)."""
+        found = self._status_replies()
+        if len(found) < self._status_from:
+            again = self._status_replies()  # one of them was missed this time
+            found = again if len(again) > len(found) else found
+        self._status_from = max(self._status_from, len(found))
+        if not found:
+            return None
+        each = [decode_monitor_status(m[2:6]) for m in sorted(found)]
+        engine = max(each, key=lambda s: len(s["monitors"]))
+        return {**engine, "mil_on": any(s["mil_on"] for s in each), "dtc_count": sum(s["dtc_count"] for s in each)}
+
+    def _status_replies(self) -> list[list[int]]:
+        return [m for m in self._service_response("0101") if len(m) >= 6 and m[1] == 0x01]
 
     def fuel_system_status(self) -> str | None:
         """Whether the PCM is in open or closed loop fuel control (PID 03)."""
@@ -306,7 +470,7 @@ class Elm327:
         dtc = None
         for m in self._service_response("020200"):
             if len(m) >= 5 and m[1] == 0x02:
-                dtc = dtc_mod.decode_dtc(m[3], m[4])
+                dtc = dtc or dtc_mod.decode_dtc(m[3], m[4])  # a second computer without one says 0000
         if dtc is None:
             return None
         frame = FreezeFrame(dtc)

@@ -125,6 +125,7 @@ class Monitor:
         #: On the recording's clock: the newest sample, the newest one with the engine on, and the
         #: first one after that with it off (None while it is on). See ``engine_off_for_s``.
         self._last_t = 0.0
+        self._first_t: float | None = None
         self.engine_on_at: float | None = None
         self._off_since: float | None = None
         self._ready_at: float | None = None
@@ -164,6 +165,11 @@ class Monitor:
         return time.monotonic() - self._t0
 
     @property
+    def recorded_s(self) -> float:
+        """From the first sample to the last, however many of them are still in memory."""
+        return 0.0 if self._first_t is None else self._last_t - self._first_t
+
+    @property
     def engine_off_for_s(self) -> float:
         """How long the samples have shown the engine off. Only samples count: a pause (the start-up
         read, a Mode 06 read during the drive, a gap in contact) says nothing about the engine."""
@@ -184,7 +190,7 @@ class Monitor:
     # -- the loop --------------------------------------------------------------
 
     def _setup(self) -> tuple[list[str], list[str], list[extras.Extra]]:
-        supported = self._ask(self.elm.supported_pids)
+        supported = self._ask(self._supported)
         keys = [k for k in PIDS if PIDS[k].pid in supported]
         fast = [k for k in keys if k not in report.SLOW_PIDS]
         slow = [k for k in keys if k in report.SLOW_PIDS]
@@ -205,6 +211,12 @@ class Monitor:
         self._ready_at = self.clock()
         self.phase = "recording"
         return fast, slow, found
+
+    def _supported(self) -> set[int]:
+        supported = self.elm.supported_pids()
+        if not supported:
+            raise ElmError("the truck did not say which readings it has")
+        return supported
 
     def _ask(self, read: Callable):
         """One item of the start-up read, asked again when starting the engine interrupts it.
@@ -305,6 +317,8 @@ class Monitor:
                         # Rounded once here, so the time a browser sends back as "since" matches exactly.
                         t = round(tick, 3)
                         self._note_engine(t, values.get("rpm"))
+                        if self._first_t is None:
+                            self._first_t = t
                         with self._lock:
                             self.samples.append((t, values))
                         stamp = datetime.fromtimestamp(wall, tz=timezone.utc).isoformat(timespec="milliseconds")
@@ -588,8 +602,20 @@ class Monitor:
 
     # -- saving ----------------------------------------------------------------
 
-    def _save(self) -> None:
+    def _whole_log(self) -> list[tuple[float, dict[str, float]]]:
+        """Every sample of the recording: a long one no longer fits in the buffer, so from log.csv."""
         data = self.window()
+        if self.count > len(data):
+            try:
+                whole = drives.read_log(self.out / "log.csv")
+            except (OSError, ValueError, csv.Error) as exc:
+                log.warning("log.csv could not be read back, the report covers its last part only: %r", exc)
+            else:
+                data = whole if len(whole) > len(data) else data
+        return data
+
+    def _save(self) -> None:
+        data = self._whole_log()
         if not data and not self.voltage_trace:
             return
         duration = data[-1][0] - data[0][0] if data else 0.0
@@ -632,7 +658,7 @@ class Monitor:
             self.crank.finish(data[-1][0] if data else 0.0)  # recording ended mid-crank or with the engine off
         doc["cranking"] = self.crank.result
         if self.crank.result and self.crank.attempts and (
-                self._ready_at is None or self.crank.attempts[-1]["at_s"] < self._ready_at):
+                self._ready_at is None or self.crank.attempts[-1]["at_s"] < self._ready_at + 0.05):  # at_s is rounded to 0.1
             doc["cranking"] = {**self.crank.result, "before_ready": True}
         if self.crank_gaps:
             doc["crank_contact_gaps"] = list(self.crank_gaps)
