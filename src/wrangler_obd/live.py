@@ -26,8 +26,9 @@ Read-only, enforced here and not left to whoever is asking: only services that
 read (01-03, 05-07, 09, 0A, 18, 19, 1A, 21, 22, 3E and the request to stay in
 the normal "default" session, 10 01 / 10 81) reach the truck. Anything that
 writes, clears codes, resets a module, opens a session or asks for security
-access is refused before it is sent, as are adapter commands that change the
-adapter's stored settings or send raw frames.
+access is refused before it is sent. Of the adapter's own commands only a short
+list is allowed (``_AT_ALLOWED``): the ones that cannot change its stored
+settings or the way a request goes out on the bus.
 """
 
 from __future__ import annotations
@@ -60,30 +61,44 @@ READ_SERVICES = {0x01, 0x02, 0x03, 0x05, 0x06, 0x07, 0x09, 0x0A, 0x18, 0x19, 0x1
 #: Session control only to stay in (or return to) the normal default session.
 DEFAULT_SESSION = {"1001", "1081"}
 
-_HEX = re.compile(r"^[0-9A-F]+$")
-#: Adapter commands that change what the adapter keeps after power-off, its
-#: serial speed, or send whatever frame they are given.
-_AT_BLOCKED = ("ATPP", "ATSD", "ATBRD", "ATBRT", "ATMA", "ATMR", "ATMT", "ATWS", "ATWM")
-#: OBDLink (STN) commands allowed: pick a protocol or its speed, identify, report.
-_ST_ALLOWED = re.compile(r"^ST(P\d{1,3}|PBR\d+|PRS|PR|I|DI|VR)$")
+_HEX = re.compile(r"[0-9A-F]+")
+#: The adapter commands allowed, and no others. Everything here only chooses who is asked, what is
+#: listened to, how replies are shown or how long to wait. Left out on purpose, because with them a
+#: harmless looking request turns into something else on the bus: ATCAF0 and the user protocols
+#: ATSPA-C (the bytes go out raw, so 0104 is a 1-byte 04: clear codes), ATCEA (puts a byte in front),
+#: ATRTR, ATWM and ATFCSD with anything but a flow control frame.
+_AT_ALLOWED = re.compile(
+    r"AT(?:I|@1|RV|DPN?|Z|D"                             # identify, voltage, protocol in use, reset, defaults
+    r"|[ELSH][01]|CAF1|AL|NL"                            # echo, line feeds, spaces, headers, formatting on
+    r"|SH(?:[0-9A-F]{3}|[0-9A-F]{6}|[0-9A-F]{8})|CP[0-9A-F]{2}"           # which module to ask
+    r"|CRA(?:[0-9A-FXW]{3}|[0-9A-FXW]{8})?|AR|C[FM](?:[0-9A-F]{3}|[0-9A-F]{8})"  # whose replies to show
+    r"|FCSH(?:[0-9A-F]{3}|[0-9A-F]{8})|FCSM[012]|FCSD3[012](?:[0-9A-F]{2}){0,4}"  # flow control
+    r"|[ST]PA?[0-9]|ST[0-9A-F]{2}|AT[012])")             # protocol (standard ones), waiting time
+#: The same for the OBDLink's own (STN) commands: the CAN protocols that frame a request
+#: properly (33-36, 53, 54, 63, 64; other numbers can send raw bytes), speed, identify, report.
+_ST_ALLOWED = re.compile(r"ST(?:P(?:3[3-6]|5[34]|6[34])|PBR\d{1,7}|PRS|PR|I|DI|VR)")
+#: Bytes that fit in one request frame. A longer "request" would be somebody's raw frame.
+_MAX_REQUEST = 7
 
 
 def check(cmd: str) -> str:
     """The command, tidied, if the console may send it. Raises ``Refused`` otherwise."""
-    c = cmd.replace(" ", "").upper()
+    c = cmd.strip().replace(" ", "").upper()
     if not c:
         raise Refused("empty")
     if c.startswith("AT"):
-        if c.startswith(_AT_BLOCKED):
-            raise Refused(f"{c}: adapter command not allowed here" + (" (use: monitor N)" if c == "ATMA" else ""))
-        return c
-    if c.startswith("ST"):
-        if _ST_ALLOWED.match(c):
+        if _AT_ALLOWED.fullmatch(c):
             return c
-        raise Refused(f"{c}: only STP/STPBR/STPR/STPRS/STI/STDI/STVR are allowed")
-    if not _HEX.match(c) or len(c) < 2:
-        raise Refused(f"{c}: not a hex request")
+        raise Refused(f"{c!r}: adapter command not allowed here" + (" (use: monitor N)" if c == "ATMA" else ""))
+    if c.startswith("ST"):
+        if _ST_ALLOWED.fullmatch(c):
+            return c
+        raise Refused(f"{c!r}: only STP33-36/53/54/63/64, STPBR, STPR, STPRS, STI, STDI and STVR are allowed")
+    if not _HEX.fullmatch(c) or len(c) < 2:  # fullmatch: a line end inside would start a second command
+        raise Refused(f"{c!r}: not a hex request")
     body = c if len(c) % 2 == 0 else c[:-1]  # an odd length ends in the "how many replies" digit
+    if len(body) > 2 * _MAX_REQUEST:
+        raise Refused(f"{c}: longer than one request ({_MAX_REQUEST} bytes)")
     service = int(body[:2], 16)
     if service == 0x10:
         if body in DEFAULT_SESSION:
@@ -101,13 +116,13 @@ DRIVE_BUDGET_S = 1.0    #: the most time one pass of the logger gives to live qu
 DRIVE_TIMEOUT_S = 2.0   #: the longest one question may wait for its answer during a drive
 DRIVE_WAIT_S = 120.0    #: an asker waits this long for a drive to answer before it is told why not
 BROADCAST_HEADER = "ATSH7DF"
-_ATSH = re.compile(r"^ATSH[0-9A-F]{3}$")
+_ATSH = re.compile(r"ATSH[0-9A-F]{3}")
 
 
 def check_in_drive(cmd: str) -> str:
     """``check``, and during a drive no adapter commands apart from choosing the module (ATSH)."""
     c = check(cmd)
-    if c.startswith(("AT", "ST")) and not _ATSH.match(c):
+    if c.startswith(("AT", "ST")) and not _ATSH.fullmatch(c):
         raise Refused("during a drive only ATSH (which module) and read requests are sent; adapter "
                       "settings wait for a parked live session")
     return c

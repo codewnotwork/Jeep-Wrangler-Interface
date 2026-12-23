@@ -67,6 +67,8 @@ KEY_OFF_POWER = "key off (power went off)"
 CRANK_LOST = "lost contact during the crank"
 NOT_STARTED = "key on, but the engine was not started"
 KEY_OFF_QUIET = "key off (truck went quiet)"
+#: Up to this last speed (a second or two old) a truck can have been rolling to a stop: about 9 mph.
+KEY_OFF_MAX_KMH = 15.0
 SURVEY_ARMED = "session.armed"
 
 DEFAULTS: dict = {
@@ -1059,8 +1061,7 @@ class CarLogger:
             monitor.join(180)
             if monitor.count and (monitor.error is None or monitor.lost_contact is not None):
                 self._update_works()
-            samples = monitor.window()
-            duration = samples[-1][0] - samples[0][0] if len(samples) > 1 else 0.0
+            duration = monitor.recorded_s
             if started:
                 self._key_on_kept = reason == "engine off"  # the key is still on
             else:
@@ -1078,7 +1079,7 @@ class CarLogger:
                 return None
             meta = {
                 "drive_id": drive_id, **clock.epochs(),
-                "duration_s": round(duration, 1), "samples": len(samples), "end_reason": reason,
+                "duration_s": round(duration, 1), "samples": monitor.count, "end_reason": reason,
                 "started_at_key_on": key_on, "engine_started": started,
                 "clock_synced_at_start": synced, "error": monitor.error, "recovered": False,
                 "logger_version": __version__, "pi": socket.gethostname(),
@@ -1298,25 +1299,43 @@ class CarLogger:
         is a key off. Otherwise, if the truck was stopped and idling, ask for rpm and speed
         (read-only, service 01) for a few seconds: no answer, or the engine not turning,
         is a key off too. A truck that was moving, or still answers with the engine
-        running, really lost contact. ``last`` is the last reading (metric keys); ``probed`` is
+        running, really lost contact. The last speed can be a second or two old, so a truck that
+        was only rolling to a stop still counts as a key off when the power goes; at speed the
+        power going at the same moment means the plug came out. ``last`` is the last reading (metric keys); ``probed`` is
         what ``_probe_engine`` said, when that was asked already.
         """
         cfg = self.cfg
         lost = lost or f"lost contact with the truck: {exc}"
+        last = last or {}
         if self.power_lost.is_set():
             return KEY_OFF_POWER
-        if self.power.name != "none" and self.power_lost.wait(float(cfg.get("key_off_power_wait_s") or 0)):
+        fast = last.get("speed", 0) > KEY_OFF_MAX_KMH
+        if self.power.name != "none" and not fast and self._power_goes(float(cfg.get("key_off_power_wait_s") or 0)):
             return KEY_OFF_POWER
-        last = last or {}
         if last.get("speed", 0) > 0 or last.get("rpm", 0) > float(cfg.get("idle_max_rpm") or 1200):
             return lost  # moving, or revving: not the way a key off looks
         found = probed or self._probe_engine(elm)
         if found == "running":
             log.info("the truck answers again with the engine running: a real loss of contact")
             return lost
-        if self.power_lost.is_set():
+        if self._power_is_off():
             return KEY_OFF_POWER
         return lost if found == "gone" else KEY_OFF_QUIET
+
+    def _power_is_off(self) -> bool:
+        """The board sees no outside power right now, whether or not that was confirmed yet
+        (the confirmation, ``power_off_confirm_s``, is for shutting down and takes minutes)."""
+        return self.power_lost.is_set() or self._off_since is not None
+
+    def _power_goes(self, wait_s: float) -> bool:
+        """Whether the outside power is off, or goes off within ``wait_s``."""
+        deadline = time.monotonic() + wait_s
+        while not self._power_is_off():
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return False
+            self.power_lost.wait(min(left, 0.2))
+        return True
 
     def _probe_engine(self, elm: Elm327) -> str:
         """Ask for rpm and speed for a few seconds after the truck stopped answering.
