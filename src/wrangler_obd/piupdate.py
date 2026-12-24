@@ -14,7 +14,8 @@ key goes off). When the PC's build differs from the one installed here:
 3. The new version runs at the next start: straight away when the Pi is on
    outside power, otherwise at the next boot (never a restart on the board's
    battery during the key-off shutdown).
-4. Once the new version has recorded something, it clears the trial marker.
+4. Once the new version has recorded and saved something, it clears the trial marker.
+   Two recordings in a row that its own code breaks off put the previous version back.
    Until then ``pi/wrangler-update-check.sh`` (run by systemd before every start
    of the logger) counts the starts that did not last a minute, puts the
    previous version back after 3 in a row, and that build is not tried again.
@@ -45,6 +46,9 @@ BUILD_FILE = "build.json"
 TRIAL = "update-trial.json"                     #: present while a new version proves itself
 TRIAL_COUNT = "update-trial.count"              #: starts in a row that didn't last a minute (kept by wrangler-update-check.sh)
 ROLLED_BACK = "update-rolled-back.json"         #: written by wrangler-update-check.sh after a rollback
+TRIAL_FAILED = "update-trial.failed"            #: recordings in a row that the new version's own code broke off
+FAILED_RECORDINGS = 2                           #: after this many the previous version comes back
+STARTS_ALLOWED = 3                              #: the same number as in wrangler-update-check.sh
 GOOD_AFTER_S = 60.0
 
 
@@ -127,6 +131,7 @@ def check(uploader, state_dir: Path, src: Path | None = None, check_import=None)
         shutil.copytree(src, prev / src.name, ignore=shutil.ignore_patterns("__pycache__"))
     state_dir.mkdir(parents=True, exist_ok=True)
     (state_dir / TRIAL_COUNT).unlink(missing_ok=True)
+    (state_dir / TRIAL_FAILED).unlink(missing_ok=True)
     durable.write_text(state_dir / TRIAL, json.dumps({"build": build, "from": before}))
     _sync_disk()
     if not _exchange(stage, src):
@@ -157,7 +162,8 @@ def survived(state_dir: Path) -> None:
 
 
 def mark_good(state_dir: Path) -> bool:
-    """Called by the logger once this version has recorded something: it works. True if it was on trial.
+    """Called by the logger once this version has recorded and saved something: it works. True if it
+    was on trial.
 
     Running alone proves little: at home the logger only waits. A version that fails when a drive
     begins would otherwise be kept, and every drive lost."""
@@ -166,7 +172,29 @@ def mark_good(state_dir: Path) -> bool:
         return False
     trial.unlink(missing_ok=True)
     (state_dir / TRIAL_COUNT).unlink(missing_ok=True)
+    (state_dir / TRIAL_FAILED).unlink(missing_ok=True)
     log.info("the updated logger has recorded: keeping it")
+    return True
+
+
+def recording_failed(state_dir: Path, src: Path | None = None) -> bool:
+    """Called by the logger when its own code (not the truck) broke off a recording.
+
+    True when a version on trial has now done that twice in a row and the one before it is still
+    here: the logger should quit, and ``wrangler-update-check.sh`` puts that one back at the start."""
+    if not (state_dir / TRIAL).exists() or not ((src or SRC).parent.parent / "prev" / SRC.name).is_dir():
+        return False
+    count = state_dir / TRIAL_FAILED
+    try:
+        failed = int(count.read_text(encoding="utf-8")) + 1
+    except (OSError, ValueError):
+        failed = 1
+    if failed < FAILED_RECORDINGS:
+        durable.write_text(count, str(failed))
+        return False
+    count.unlink(missing_ok=True)
+    durable.write_text(state_dir / TRIAL_COUNT, str(STARTS_ALLOWED))  # the next start is one too many
+    log.warning("the updated logger can't record: going back to the version before it")
     return True
 
 

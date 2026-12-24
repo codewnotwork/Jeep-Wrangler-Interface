@@ -131,22 +131,25 @@ def frame_dict(frame) -> dict | None:
     }
 
 
-def _codes(codes: list[str]) -> list[dict]:
-    return [{"code": c, "description": dtc_mod.describe(c)} for c in codes]
+def _codes(codes: list[str] | None) -> list[dict] | None:
+    """None stays None: that list was not read, which is not the same as no codes."""
+    return None if codes is None else [{"code": c, "description": dtc_mod.describe(c)} for c in codes]
 
 
 def read_vehicle(elm: Elm327, manufacturer: list | None = None, ask: "Callable[[Callable], object] | None" = None) -> dict:
     """Ask the truck for everything that is read once: codes, readiness, Mode 06, snapshot.
 
     The most important items are read first, so if the connection drops
-    part way through, what was read is kept. A failed item is left as None.
+    part way through, what was read is kept. A failed item is left as None and named
+    in ``not_read``.
     A lost connection (``TransportError``) still stops it. ``ask`` makes each
     read (default: just call it); the logger watches the battery voltage there
     at key on, and asks again when the start of the engine interrupts a read.
     """
-    info: dict = {"read_at": datetime.now(timezone.utc).isoformat(timespec="seconds")}
+    info: dict = {"read_at": datetime.now(timezone.utc).isoformat(timespec="seconds"), "not_read": []}
     steps = (
-        ("status", elm.monitor_status), ("dtcs", elm.read_dtcs), ("tests", elm.test_results),
+        ("status", elm.monitor_status), ("stored", elm.stored_dtcs), ("pending", elm.pending_dtcs),
+        ("permanent", elm.permanent_dtcs), ("tests", elm.test_results),
         ("frame", elm.freeze_frame), ("vin", elm.vin), ("fuel_system", elm.fuel_system_status),
         ("battery", elm.battery_voltage), ("snapshot", lambda: elm.read_pids(list(PIDS))),
     )
@@ -155,6 +158,9 @@ def read_vehicle(elm: Elm327, manufacturer: list | None = None, ask: "Callable[[
             info[name] = read() if ask is None else ask(read)
         except ElmError:
             info[name] = None
+            info["not_read"].append(name)
+    info["dtcs"] = DtcReport(info.pop("stored"), info.pop("pending"), info.pop("permanent"),
+                             mil_on=(info["status"] or {}).get("mil_on"))
     info["protocol"], info["adapter"] = elm.protocol, elm.version
     info["manufacturer"] = manufacturer if manufacturer is not None else extras.probe(elm)
     return info
@@ -210,6 +216,7 @@ def assemble_report(
             "permanent": _codes(dtcs.permanent),
         },
         "freeze_frame": frame_dict(frame),
+        "freeze_frame_read": "frame" not in info.get("not_read", ()),
         "readiness": {
             "monitors": status.get("monitors", []),
             "incomplete": incomplete,
@@ -240,8 +247,9 @@ def offline_report(log_summary: dict, log_file: str, notes: str = "", fuel_econo
                     "adapter": None, "battery_voltage_at_port": None},
         "owner_notes": notes,
         "check_engine_light_on": None,
-        "trouble_codes": {"stored": [], "pending": [], "permanent": []},
+        "trouble_codes": {"stored": None, "pending": None, "permanent": None},
         "freeze_frame": None,
+        "freeze_frame_read": False,
         "readiness": {"monitors": [], "incomplete": [], "ready_for_emissions_test": None},
         "fuel_system_status": None,
         "snapshot": {},
@@ -366,6 +374,14 @@ LLM_PROMPT = (
 )
 
 
+def _crank_length(attempt: dict) -> str:
+    if attempt["crank_s"] is not None:
+        return f"{attempt['crank_s']} s"
+    if attempt.get("crank_s_at_most") is not None:
+        return f"at most {attempt['crank_s_at_most']} s"
+    return "an unknown time"
+
+
 def _drive_markdown(d: dict, crank: dict | None) -> list[str]:
     out = ["## Warm-up and battery", ""]
     if d.get("start_coolant_f") is not None:
@@ -391,12 +407,15 @@ def _drive_markdown(d: dict, crank: dict | None) -> list[str]:
                 if crank.get("lost_contact_s") else "")
         early = (" The engine was cranked while the codes were still being read, so the voltage was read only "
                  "now and then." if crank.get("before_ready") else "")
-        out.append(f"- Battery at engine start: {rest}{low} while cranking for {crank['crank_s']} s.{lost}{early}")
+        out.append(f"- Battery at engine start: {rest}{low} while cranking for {_crank_length(crank)}.{lost}{early}")
         if crank.get("attempts"):
-            out += ["", "Every attempt to start:", ""] + _table(
+            again = any(a.get("after_running") for a in crank["attempts"])
+            out += ["", "Every attempt to start" + (" (\"again\": after the engine had run and stopped)" if again else "")
+                    + ":", ""] + _table(
                 ["Seconds in", "Voltage before", "Lowest V", "Seconds long", "Started"],
-                [[a["at_s"], *("not read" if a[k] is None else a[k] for k in ("resting_v", "cranking_min_v")),
-                  a["crank_s"], "yes" if a["started"] else "no"] for a in crank["attempts"]])
+                [[f"{a['at_s']}{' (again)' if a.get('after_running') else ''}",
+                  *("not read" if a[k] is None else a[k] for k in ("resting_v", "cranking_min_v")),
+                  _crank_length(a).removesuffix(" s"), "yes" if a["started"] else "no"] for a in crank["attempts"]])
     else:
         out.append("- Battery cranking check: not measured (start the recording with the key on and the engine "
                    "off, then start the engine, to record it).")
@@ -469,13 +488,8 @@ def to_markdown(report: dict) -> str:
     out += ["", "## Trouble codes", "", f"Check engine light: {'unknown' if mil is None else 'ON' if mil else 'off'}", ""]
     for label in ("stored", "pending", "permanent"):
         codes = report["trouble_codes"][label]
-        out.append(f"- {label.capitalize()}: " + ("none" if not codes else ""))
-        out += [f"  - {c['code']}: {c['description']}" for c in codes]
-
-    if report.get("contact_gaps"):
-        out += ["", "## Gaps in contact", "", "The truck or the adapter did not answer; the recording carried on after.", ""]
-        out += _table(["From (s)", "To (s)"], [[g["from_s"], "not answering again" if g["to_s"] is None else g["to_s"]]
-                                              for g in report["contact_gaps"]])
+        out.append(f"- {label.capitalize()}: " + codes_text(codes))
+        out += [f"  - {c['code']}: {c['description']}" for c in codes or []]
 
     code_checks = report.get("code_checks")
     if code_checks:
@@ -484,10 +498,13 @@ def to_markdown(report: dict) -> str:
             b = e["before"]
             line = (f"- At {e['t']} s: check engine light {'ON' if e['mil_on'] else 'off'} (was "
                     f"{'ON' if b['mil_on'] else 'off'}), stored code count {e['dtc_count']} (was {b['dtc_count']}), "
-                    f"pending before {', '.join(b['pending']) or 'none'}.")
+                    f"pending before {_code_list(b['pending'])}.")
             codes = e.get("codes")
             if codes:
-                line += " Now: " + "; ".join(f"{k} {', '.join(v) or 'none'}" for k, v in codes.items()) + "."
+                when = f" (read at {e['codes_read_at_s']} s)" if e.get("codes_read_at_s") else ""
+                line += f" Now{when}: " + "; ".join(f"{k} {_code_list(v)}" for k, v in codes.items()) + "."
+            if e.get("read_error"):
+                line += f" The codes could not all be read then ({e['read_error']})."
             if e.get("freeze_frame"):
                 line += f" Freeze frame for {e['freeze_frame']['code']}: " + ", ".join(
                     f"{x['name']} {x['value']} {x['unit']}" for x in e["freeze_frame"]["values"].values()) + "."
@@ -495,13 +512,16 @@ def to_markdown(report: dict) -> str:
         if not code_checks.get("changes"):
             out.append("No change in the check engine light, code count or pending codes.")
 
+    if report.get("contact_gaps") or report.get("contact_lost_at_s") is not None or report.get("readings_failed"):
+        out += _contact_markdown(report)
+
     out += ["", "## Freeze frame", ""]
     frame = report["freeze_frame"]
     if frame:
         out += [f"Conditions when {frame['code']} ({frame['description']}) set:", ""]
         out += _table(["Reading", "Value"], [[x["name"], f"{x['value']} {x['unit']}"] for x in frame["values"].values()])
     else:
-        out.append("No freeze frame stored.")
+        out.append("Not read (no answer)." if report.get("freeze_frame_read") is False else "No freeze frame stored.")
 
     out += ["", "## Readiness monitors", ""]
     monitors = report["readiness"]["monitors"]
@@ -568,6 +588,31 @@ def to_markdown(report: dict) -> str:
         out += ["", "### Whole log", ""]
         out += _stat_table(log.get("overall", {}))
     return "\n".join(out) + "\n"
+
+
+def codes_text(codes: list | None) -> str:
+    return "not read (no answer)" if codes is None else "" if codes else "none"
+
+
+def _code_list(codes: list[str] | None) -> str:
+    return "not read" if codes is None else ", ".join(codes) or "none"
+
+
+def _contact_markdown(report: dict) -> list[str]:
+    out = ["", "## Gaps in contact", ""]
+    if report.get("contact_gaps"):
+        out += ["The truck or the adapter did not answer; the recording carried on after.", ""]
+        out += _table(["From (s)", "To (s)"], [[g["from_s"], g["to_s"]] for g in report["contact_gaps"]])
+        out.append("")
+    if report.get("contact_lost_at_s") is not None:
+        out += [f"No more answers from {report['contact_lost_at_s']} s on: the recording ends there "
+                "(a key off looks like this too).", ""]
+    if report.get("readings_failed"):
+        out += ["Requests that failed while the truck still answered others. After a few failures in a row one is "
+                "left alone for a while and then tried again:", ""]
+        out += _table(["Request", "Failures", "First at (s)", "Last at (s)", "Last error"], [
+            [r["name"], r["failures"], r["first_s"], r["last_s"], r["error"]] for r in report["readings_failed"]])
+    return out
 
 
 def _stat_table(stats: Mapping[str, Mapping[str, float]]) -> list[str]:

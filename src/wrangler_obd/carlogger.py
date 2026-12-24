@@ -597,6 +597,8 @@ def _start_epoch(path: Path) -> float | None:
     try:
         with open(path, newline="", encoding="utf-8", errors="replace") as fh:
             for line in fh:
+                if not line.endswith(("\n", "\r")):
+                    break  # cut short by a power loss: even its time can be half a number
                 try:
                     stamp, elapsed = line.split(",", 2)[:2]
                     last = (datetime.fromisoformat(stamp).timestamp(), float(elapsed))
@@ -1028,8 +1030,6 @@ class CarLogger:
                         self.led.show("ready")
                     elif monitor.crank.done:
                         self.led.show("heartbeat")  # cranked; waiting for the rpm to climb
-                if monitor.count and monitor.clock() >= GOOD_AFTER_S:
-                    self._update_works()
                 if not monitor.running:
                     reason, probed = monitor.error or "recording stopped", None
                     if not started and monitor.engine_ran:
@@ -1059,7 +1059,9 @@ class CarLogger:
             self.state = "saving the drive"
             monitor.stop()
             monitor.join(180)
-            if monitor.count and (monitor.error is None or monitor.lost_contact is not None):
+            if monitor.fault is not None and not isinstance(monitor.fault, OSError):  # not a full or bad card
+                self._update_broke()
+            elif monitor.count and not monitor.running and (monitor.error is None or monitor.lost_contact is not None):
                 self._update_works()
             duration = monitor.recorded_s
             if started:
@@ -1439,6 +1441,19 @@ class CarLogger:
             piupdate.mark_good(self._state_dir())
         except OSError as exc:
             log.warning("could not mark the update good: %r", exc)
+
+    def _update_broke(self) -> None:
+        """This version's own code broke off the recording: twice in a row and an update on trial is undone."""
+        from . import piupdate
+
+        try:
+            undo = piupdate.recording_failed(self._state_dir())
+        except OSError as exc:
+            log.warning("could not count the failed recording against the update: %r", exc)
+            return
+        if undo and not self.power_lost.is_set():
+            self.restart_requested = True
+            self.quit.set()  # systemd starts it again, and the previous version is put back first
 
     def status(self) -> dict:
         return {

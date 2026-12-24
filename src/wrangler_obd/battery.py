@@ -4,6 +4,7 @@ When a recording starts with the key on and the engine off, the monitor
 reads the adapter's voltage (ATRV) as fast as it can until the engine
 runs, and records the resting voltage before the start, the lowest voltage
 while cranking and how long the crank took, for every attempt (``CrankWatch``).
+It watches again whenever the engine stops during the recording (a stall).
 
 ``no_start`` reduces the voltage trace of a key on that never became a running
 engine to numbers, including every dip (a starter click, a slow crank, a load
@@ -23,10 +24,12 @@ from typing import Iterator, Mapping, Sequence
 CRANK_RPM = 100.0       #: below this the engine is off
 RUNNING_RPM = 400.0     #: above this it has started
 STOPPED_RPM = 30.0      #: at or below this it is not turning (a weak battery cranks slowly)
-STOPPED_RPM = 30.0      #: at or below this it is no longer turning (a weak battery cranks slowly)
 DIP_V = 0.8             #: a drop this far below rest, engine still off, counts as cranking
 MAX_CRANK_S = 20.0   #: a dip this long that can't be told from a load is one
 FALSE_ALARM_S = 3.0  #: a dip with no engine rotation this long after it began is not a crank
+LOAD_MAX_V = 2.0     #: a load switched on pulls the voltage down by less than this; a crank usually by more
+UNSEEN_S = 1.5       #: no voltage reading for this long during a crank: its length was not measured
+SETTLE_S = 2.0       #: after the engine stops, the voltage falls from charging to resting this long
 PORT_DEAD_V = 3.0    #: the adapter (on USB power) reads this or less once the OBD port itself has no power
 
 CHARGING_V = 13.0        #: "charging": the voltage held at or above this...
@@ -42,6 +45,7 @@ MAX_DIPS = 50
 
 class CrankWatch:
     """Feed it (time, rpm, volts) from key-on until ``done``: the engine is seen running.
+    ``again`` starts it over when the engine stops during the recording.
 
     Each attempt to start is kept in ``attempts``. One ends when the engine speed is back to zero
     with the voltage up from its low, not when the voltage is back at rest: a weak battery stays
@@ -55,6 +59,16 @@ class CrankWatch:
         self.result: dict | None = None
         #: Seconds the truck or the adapter did not answer during the crank (the dip can do that).
         self.lost_s = 0.0
+        self._ran = False                    # the engine was seen running after the first start
+        self._after_running = False          # watching again after the engine had run
+        self._settled_at = 0.0               # until then the voltage is still coming down from charging
+        self._volts_at: float | None = None  # when the voltage was last read
+        self._clear()
+
+    def again(self, t: float) -> None:
+        """The engine had been running and stopped: watch for it being started again."""
+        self.done, self._after_running, self._settled_at = False, True, t + SETTLE_S
+        self.rest, self._volts_at = [], None
         self._clear()
 
     def _clear(self) -> None:
@@ -67,6 +81,8 @@ class CrankWatch:
         self._up_at: float | None = None  # back up since then, while the truck was not answering
         self._still_at: float | None = None  # answering "not turning" since then
         self._dipped_before = False       # ... and the voltage had fallen before that
+        self._down: list[tuple[float, float]] = []  # the readings since it fell, engine not turning
+        self._unseen = 0.0                # the longest time without a voltage reading
 
     @property
     def watching(self) -> bool:
@@ -77,6 +93,28 @@ class CrankWatch:
 
     def _begin(self, t: float) -> None:
         self.crank_start, self._base = t, self._level()
+
+    def _not_a_load(self, t: float, turning: bool, volts: float | None) -> None:
+        """The voltage was down because of a load (blower, headlights) and only now comes the crank:
+        begin the attempt here, not where the load was switched on."""
+        if self._turned or self._blind or t - self.crank_start <= FALSE_ALARM_S or not self._down:
+            return
+        level = statistics.median(v for _, v in self._down)
+        if self._base is None or self._base - level >= LOAD_MAX_V:
+            return
+        if not turning and (volts is None or volts >= level - DIP_V):
+            return
+        start, lows = t, []
+        while self._down and self._down[-1][1] < level - LISTED_DIP_V:
+            start, low = self._down.pop()
+            lows.append(low)
+        if self.resting_v is None:
+            self.resting_v = self._base  # at rest means without the load
+        rest = [v for _, v in self._down]
+        self._clear()
+        self.rest = rest or [level]
+        self._begin(start)
+        self.min_v = min(lows, default=None)
 
     def _is_up(self, volts: float) -> bool:
         """Back above halfway between this attempt's low and the voltage before it: the starter let go."""
@@ -93,8 +131,14 @@ class CrankWatch:
             return
         if volts is not None and volts <= PORT_DEAD_V:
             volts = None  # the port lost its power (key off, a door opened): not a battery reading
+        if volts is not None:
+            if self.crank_start is not None:
+                self._unseen = max(self._unseen, t - max(self._volts_at or 0.0, self.crank_start))
+            self._volts_at = t
         if rpm is not None and rpm > RUNNING_RPM:
             self.finish(t, ran=True)
+            return
+        if self.crank_start is None and t < self._settled_at and (rpm is None or rpm < CRANK_RPM):
             return
         if self.crank_start is None:
             level = self._level()
@@ -106,6 +150,9 @@ class CrankWatch:
                     self.rest.append(volts)
                 return
         turning = rpm is not None and rpm > STOPPED_RPM
+        self._not_a_load(t, turning, volts)
+        if volts is not None and not turning:
+            self._down.append((t, volts))
         self._turned = self._turned or turning
         self._blind = self._blind or (rpm is None and asked)
         up = volts is not None and self._is_up(volts)
@@ -151,7 +198,8 @@ class CrankWatch:
         if self.crank_start is None and self.rest:
             self._begin(t)
         self._blind = True
-        self.lost_s += seconds
+        if not self._after_running:
+            self.lost_s += seconds
 
     def _end(self, t: float, started: bool) -> bool:
         """Keep this attempt. A gap in contact without a dip or a turning engine was not one (False)."""
@@ -160,11 +208,18 @@ class CrankWatch:
             if self.resting_v is None:
                 self.resting_v = self._base
             end = t if self._up_at is None else self._up_at
+            if self._up_at is None:
+                self._unseen = max(self._unseen, t - max(self._volts_at or 0.0, self.crank_start))
+            seen = self._unseen <= UNSEEN_S
+            length = round(end - self.crank_start, 1)
             self.attempts.append({
                 "at_s": round(self.crank_start, 1),
                 "resting_v": None if self._base is None else round(self._base, 2),
                 "cranking_min_v": None if self.min_v is None else round(self.min_v, 2),
-                "crank_s": round(end - self.crank_start, 1), "started": started,
+                "crank_s": length if seen else None, "started": started,
+                # Nobody looked for part of it: it may have been much shorter.
+                **({} if seen else {"crank_s_at_most": length}),
+                **({"after_running": True} if self._after_running else {}),
             })
         self._clear()
         return kept
@@ -173,22 +228,30 @@ class CrankWatch:
         """Stop watching at ``t``. ``ran``: the engine was seen running.
 
         A crank whose every voltage reading was lost still counts once the engine runs (its
-        lowest voltage is then None). ``result`` describes the last attempt, with the resting
-        voltage from before the first; ``attempts`` lists them all when there is more to tell."""
+        lowest voltage is then None). ``result`` describes the last attempt of the first start, with
+        the resting voltage from before the first; ``attempts`` lists them all, those after a stall
+        too, when there is more to tell."""
         self.done = True
+        self._ran = self._ran or (ran and not self._after_running)
         if self.crank_start is not None:
             self._end(t, started=ran)
         if not self.attempts:
             return
-        last = self.attempts[-1]
+        last = self.first_start()[-1]
         self.result = {
             "resting_v": None if self.resting_v is None else round(self.resting_v, 2),
             "cranking_min_v": last["cranking_min_v"], "crank_s": last["crank_s"],
         }
+        if "crank_s_at_most" in last:
+            self.result["crank_s_at_most"] = last["crank_s_at_most"]
         if self.lost_s:
             self.result["lost_contact_s"] = round(self.lost_s, 1)
-        if len(self.attempts) > 1 or (ran and not last["started"]):
+        if len(self.attempts) > 1 or last.get("after_running") or (self._ran and not last["started"]):
             self.result["attempts"] = list(self.attempts)
+
+    def first_start(self) -> list[dict]:
+        """The attempts before the engine first ran, or all of them when it ran from the beginning."""
+        return [a for a in self.attempts if not a.get("after_running")] or self.attempts
 
 
 # -- key on, no start -----------------------------------------------------------
@@ -235,6 +298,8 @@ def crank_from_trace(trace: Trace) -> dict | None:
     watch, asked = CrankWatch(), False
     for t, rpm, volts in trace:
         asked = asked or rpm is not None  # until then the codes were being read
+        if watch.done and rpm is not None and rpm <= STOPPED_RPM:
+            watch.again(t)
         watch.feed(t, rpm, volts, asked)
     if trace and not watch.done:
         watch.finish(trace[-1][0])
@@ -242,8 +307,10 @@ def crank_from_trace(trace: Trace) -> dict | None:
 
 
 def csv_rows(fh) -> Iterator[list[str]]:
-    """Rows of a CSV file that a power cut may have damaged: a line the reader can't take is left out."""
-    reader = csv.reader(line for line in fh if "\0" not in line)
+    """Rows of a CSV file (opened with ``newline=""``) that a power cut may have damaged: a line the
+    reader can't take is left out, and so is a last line without its end. Its last number may be cut
+    short and still look like one (12.6 V as "12" or "1")."""
+    reader = csv.reader(line for line in fh if "\0" not in line and line[-1:] in ("\n", "\r"))
     while True:
         try:
             yield next(reader)

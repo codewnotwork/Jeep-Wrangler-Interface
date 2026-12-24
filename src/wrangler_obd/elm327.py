@@ -21,7 +21,9 @@ _WITH_HEADER = {11: re.compile(r"([0-9A-F]{3})((?:[0-9A-F]{2})+)"), 29: re.compi
 _ID_BITS = {"6": 11, "7": 29, "8": 11, "9": 29}  #: by protocol number
 
 # Lines the ELM327 prints instead of data.
-_NO_DATA = {"NODATA", "SEARCHING...", "STOPPED", "?"}
+_NO_DATA = {"NODATA", "SEARCHING...", "OK"}
+#: "STOPPED" (interrupted), "?" (a garbled request): the answer is missing, which is not "no data".
+_NOT_ANSWERED = {"STOPPED", "?"}
 #: What an adapter prints when it restarts on its own (low voltage), instead of an answer.
 _RESETS = ("LVRESET", "ELM327V")
 _ERRORS = ("UNABLETOCONNECT", "BUSERROR", "CANERROR", "BUSINIT:...ERROR", "FBERROR", "DATAERROR", "BUFFERFULL")
@@ -54,6 +56,10 @@ TRANSMISSION = 0x7E1
 STRAY_WAIT_S = 2.0
 #: Times to ask for one part of the list of supported readings before giving up on it.
 LIST_TRIES = 3
+#: Times to ask for codes or the light when a computer that should answer doesn't.
+ASK_TRIES = 3
+#: A computer that has gone missing this often in a row is no longer waited for.
+GONE_AFTER = 3
 
 
 class ElmError(RuntimeError):
@@ -84,9 +90,11 @@ class FreezeFrame:
 
 @dataclass
 class DtcReport:
-    stored: list[str] = field(default_factory=list)
-    pending: list[str] = field(default_factory=list)
-    permanent: list[str] = field(default_factory=list)
+    """Trouble codes. None means the list was not read (no answer): never the same as an empty one."""
+
+    stored: list[str] | None = None
+    pending: list[str] | None = None
+    permanent: list[str] | None = None
     mil_on: bool | None = None
 
 
@@ -95,6 +103,7 @@ class _Multi:
 
     def __init__(self, length: int) -> None:
         self.length, self.data, self.next = length, [], 0
+        self.damaged = False
 
     def add(self, frame: list[int]) -> None:
         self.data.extend(frame)
@@ -102,13 +111,14 @@ class _Multi:
 
     @property
     def whole(self) -> bool:
-        return len(self.data) >= self.length
+        return len(self.data) >= self.length and not self.damaged
 
 
 @dataclass
 class _Parsed:
     messages: list[list[int]] = field(default_factory=list)
-    cut: bool = False    #: part of a multi-frame message is missing
+    whole: list[list[int]] = field(default_factory=list)  #: only the ones with nothing missing
+    cut: bool = False    #: something of the answer is missing or damaged
     mixed: bool = False  #: the frames of two modules' multi-frame messages came in between each other
 
 
@@ -140,7 +150,10 @@ def _parse(raw: str) -> _Parsed:
     multis: list[_Multi] = []
     order: list[list[int] | _Multi] = []  # as they came in
     for line in _clean_lines(raw):
-        if line in _NO_DATA:
+        if line in _NO_DATA or line.startswith("BUSINIT"):
+            continue
+        if line in _NOT_ANSWERED:
+            out.cut = True
             continue
         if _BYTE_COUNT.match(line):
             out.mixed = out.mixed or any(not m.whole for m in multis)
@@ -158,17 +171,24 @@ def _parse(raw: str) -> _Parsed:
                 continue
             data, half = _bytes(m.group(2))
             waiting[0].add(data)
-            out.cut = out.cut or half
+            waiting[0].damaged = waiting[0].damaged or half
             continue
         if _HEX_LINE.match(line) and len(line) % 2 == 0:
             order.append(list(bytes.fromhex(line)))
+        else:
+            # Half a byte missing, "<DATA ERROR" or "<RX ERROR" behind the data, a frame whose
+            # first line is missing, or a late answer to something else.
+            out.cut = True
     for x in order:
         if isinstance(x, _Multi):
             out.cut = out.cut or not x.whole
             if x.data:
                 out.messages.append(x.data[:x.length])
+            if x.whole:
+                out.whole.append(x.data[:x.length])
         else:
             out.messages.append(x)
+            out.whole.append(x)
     return out
 
 
@@ -220,7 +240,9 @@ class Elm327:
         self.protocol = ""
         self.protocol_code = ""  #: the ATDPN number ``connect`` found (6 on the JK)
         self._supported: set[int] | None = None
-        self._status_from = 0  #: how many modules have answered 0101 at once
+        self._modules = 0  #: how many computers answered the first list request (two on the Trax)
+        self._from: dict[str, int] = {}     #: by request: how many computers have answered it at once
+        self._missing: dict[str, int] = {}  #: by request: times in a row that one of them didn't
         self._stop_requested = False
         #: When True, PID reads tell the adapter to stop waiting after one
         #: reply instead of waiting out its timeout, which is much faster.
@@ -256,20 +278,32 @@ class Elm327:
         return "\n".join(lines).strip()
 
     def query(self, cmd: str, timeout: float | None = None) -> list[list[int]]:
-        """Send an OBD request (hex string like ``010C``) and return parsed messages."""
-        return self._query(cmd, timeout).messages
+        """Send an OBD request (hex string like ``010C``) and return parsed messages.
+
+        An answer with something missing is asked for once more, and what is still damaged then
+        is left out: a value cut short must not pass for the value."""
+        got = self._query(cmd, timeout)
+        if got.cut and not cmd.startswith("04"):
+            got = self._query(cmd, timeout)
+        return got.whole
 
     def _query(self, cmd: str, timeout: float | None = None) -> _Parsed:
         got = _parse(self.command(cmd, timeout))
         if got.mixed and self.protocol_code in _ID_BITS and not cmd.startswith("04"):
             # Two modules answered at once and nothing says whose line is whose: ask again with
             # the sender in front of every line.
+            by_sender: dict[str, list[list[int]]] = {}
             try:
-                by_sender = self._ask_with_headers(cmd, timeout)
+                for _ in range(ASK_TRIES):
+                    by_sender.update(self._ask_with_headers(cmd, timeout))
+                    if sum(map(len, by_sender.values())) >= len(got.messages):
+                        break
             except ElmError:
-                return got
+                if not by_sender:
+                    return got
             if by_sender:
-                return _Parsed([m for sender in sorted(by_sender) for m in by_sender[sender]])
+                found = [m for sender in sorted(by_sender) for m in by_sender[sender]]
+                return _Parsed(found, found, cut=len(found) < len(got.messages))
         return got
 
     def _ask_with_headers(self, cmd: str, timeout: float | None = None) -> dict[str, list[list[int]]]:
@@ -341,9 +375,16 @@ class Elm327:
                 f"Adapter replies: {'; '.join(tried)}.{power} "
                 "Turn the key to ON or start the engine, push the plug firmly into the port"
             )
-        code = self.command("ATDPN").lstrip("A")
-        self.protocol_code = code
-        self.protocol = PROTOCOLS.get(code, f"unknown ({code})")
+        self.protocol_code = self._protocol_number() or ("" if proto == "0" else proto)
+        self.protocol = PROTOCOLS.get(self.protocol_code, "unknown")
+
+    def _protocol_number(self) -> str:
+        """The number of the protocol in use (ATDPN: "6", or "A6" when it was found by the search)."""
+        for _ in range(2):  # a late answer to something else is not a protocol
+            m = re.fullmatch(r"A?([1-9A-C])", self.command("ATDPN").replace(" ", "").upper())
+            if m:
+                return m.group(1)
+        return ""
 
     def reinit(self) -> None:
         """Reset the adapter and set it up again on the protocol ``connect`` found, without the search.
@@ -376,26 +417,83 @@ class Elm327:
     def supported_pids(self) -> set[int]:
         """The mode 01 readings the vehicle says it has.
 
-        Remembered only when every part of the list was read: one missed answer must not
-        leave readings (or all of them) out for the rest of the drive."""
+        Every part of the list is asked for at least twice and the answers are put together: on a
+        car with two computers one of them can miss a request, and its readings must not be left
+        out for the whole drive. When a part that was announced never comes, the readings in it
+        are tried one by one. Remembered once the vehicle has answered; empty when it didn't."""
         if self._supported is not None:
             return self._supported
         supported: set[int] = set()
         base = 0x00
         while base <= 0xC0:
-            for _ in range(LIST_TRIES):
-                found = [m for m in self._service_response(f"01{base:02X}") if len(m) >= 6 and m[1] == base]
-                if found:
+            answers, part = 0, set()
+            for n in range(LIST_TRIES):
+                try:
+                    found = [m for m in self._service_response(f"01{base:02X}") if len(m) >= 6 and m[1] == base]
+                except ElmError:
+                    if base == 0x00:
+                        raise
+                    found = []  # tried one by one below; that raises if the vehicle is gone
+                except TransportError:
+                    if base == 0x00:
+                        raise
+                    break  # this request silences the adapter
+                for m in found:
+                    part |= decode_supported(base, m[2:6])
+                if base == 0x00:
+                    self._modules = max(self._modules, sum(1 in decode_supported(0, m[2:6]) for m in found))
+                answers += bool(found)
+                # Without engine speed the engine computer's own list is still missing.
+                if answers >= 2 and (base != 0x00 or PIDS["rpm"].pid in part):
                     break
-            else:
-                return supported  # the vehicle didn't say: ask again next time
-            for m in found:
-                supported |= decode_supported(base, m[2:6])
+            if not answers:
+                if base == 0x00:
+                    return supported  # the vehicle didn't say: ask again next time
+                part = self._try_readings(base)
+            supported |= part
             if base + 0x20 not in supported:
                 break
             base += 0x20
-        self._supported = supported
+        if PIDS["rpm"].pid in supported:
+            self._supported = supported
         return supported
+
+    def _try_readings(self, base: int) -> set[int]:
+        """The known readings of one part of the list that answer when asked for directly."""
+        found: set[int] = set()
+        for number in sorted(n for n in PIDS_BY_NUMBER if base < n <= base + 0x20):
+            try:
+                if any(len(m) > 2 and m[1] == number for m in self._service_response(f"01{number:02X}")):
+                    found.add(number)
+            except ElmError:
+                continue
+        if not self._service_response(f"01{PIDS['rpm'].pid:02X}"):
+            raise ElmError("the vehicle stopped answering while its list of readings was read")
+        if any(number > base + 0x20 for number in PIDS_BY_NUMBER):
+            found.add(base + 0x20)  # the next part may well be there
+        return found
+
+    def _from_all(self, cmd: str, wanted) -> list[list[int]]:
+        """The replies ``wanted`` accepts to a request that every computer in the car should answer.
+
+        Asked again while one of them is missing. Empty when none answers, or when one that has
+        answered this before stays silent: half an answer would read as "light off" or "no codes".
+        One that stays away is given up on after a while, and so is a service nobody ever answers."""
+        known = self._from.get(cmd)
+        expect = self._modules if known is None else known
+        best: list[list[int]] = []
+        for _ in range(ASK_TRIES if expect or known is None else 1):
+            got = [m for m in self._service_response(cmd) if wanted(m)]
+            best = max(best, got, key=len)
+            if best and len(best) >= expect:
+                break
+        if len(best) < (known or 0):
+            self._missing[cmd] = self._missing.get(cmd, 0) + 1
+            if self._missing[cmd] < GONE_AFTER:
+                return []
+        self._missing[cmd] = 0
+        self._from[cmd] = len(best)
+        return best
 
     def read_pid(self, key: str) -> Reading | None:
         """Read one PID by key (see ``pids.PIDS``). Returns None if unsupported."""
@@ -424,19 +522,12 @@ class Elm327:
         On a car where two computers answer (the Trax's engine and transmission), in either
         order: the light is on when any of them says so, the counts are added up, and the
         readiness monitors are those of the one that has the most (the engine computer)."""
-        found = self._status_replies()
-        if len(found) < self._status_from:
-            again = self._status_replies()  # one of them was missed this time
-            found = again if len(again) > len(found) else found
-        self._status_from = max(self._status_from, len(found))
+        found = self._from_all("0101", lambda m: len(m) >= 6 and m[1] == 0x01)
         if not found:
             return None
         each = [decode_monitor_status(m[2:6]) for m in sorted(found)]
         engine = max(each, key=lambda s: len(s["monitors"]))
         return {**engine, "mil_on": any(s["mil_on"] for s in each), "dtc_count": sum(s["dtc_count"] for s in each)}
-
-    def _status_replies(self) -> list[list[int]]:
-        return [m for m in self._service_response("0101") if len(m) >= 6 and m[1] == 0x01]
 
     def fuel_system_status(self) -> str | None:
         """Whether the PCM is in open or closed loop fuel control (PID 03)."""
@@ -497,24 +588,51 @@ class Elm327:
 
     # -- DTCs ------------------------------------------------------------
 
-    def _read_dtcs(self, mode: str) -> list[str]:
+    def _read_dtcs(self, mode: str) -> list[str] | None:
+        """The codes of one list (03 stored, 07 pending, 0A permanent), or None when nobody answered:
+        that is not the same as "no codes"."""
+        found = self._from_all(mode, lambda m: True)
+        if self._codes_missing(found):
+            found = self._from_all(mode, lambda m: True)
+            if self._codes_missing(found):
+                raise ElmError(f"the answer to {mode} was cut off")
+        if not found:
+            return None
         codes: list[str] = []
-        for m in self._service_response(mode):
-            for code in dtc_mod.decode_dtc_payload(m[1:]):
+        for m in found:
+            payload = m[1 : 2 + 2 * m[1]] if self._counts_codes and len(m) > 1 else m[1:]
+            for code in dtc_mod.decode_dtc_payload(payload):
                 if code not in codes:
                     codes.append(code)
         return codes
 
-    def pending_dtcs(self) -> list[str]:
-        """Mode 07 alone: codes the PCM has seen once but not yet confirmed."""
+    @property
+    def _counts_codes(self) -> bool:
+        """On CAN the number of codes comes before them."""
+        return self.protocol_code in _ID_BITS
+
+    def _codes_missing(self, replies: list[list[int]]) -> bool:
+        return self._counts_codes and any(len(m) < 2 or len(m) < 2 + 2 * m[1] for m in replies)
+
+    def stored_dtcs(self) -> list[str] | None:
+        """Mode 03: the codes that turned the light on. None when nobody answered."""
+        return self._read_dtcs("03")
+
+    def pending_dtcs(self) -> list[str] | None:
+        """Mode 07: codes the PCM has seen once but not yet confirmed. None when nobody answered."""
         return self._read_dtcs("07")
+
+    def permanent_dtcs(self) -> list[str] | None:
+        """Mode 0A: codes that stay until the PCM itself clears them. None when nobody answered
+        (cars from before about 2010 don't have the list)."""
+        return self._read_dtcs("0A")
 
     def read_dtcs(self) -> DtcReport:
         status = self.monitor_status()
         return DtcReport(
-            stored=self._read_dtcs("03"),
-            pending=self._read_dtcs("07"),
-            permanent=self._read_dtcs("0A"),
+            stored=self.stored_dtcs(),
+            pending=self.pending_dtcs(),
+            permanent=self.permanent_dtcs(),
             mil_on=status["mil_on"] if status else None,
         )
 
@@ -550,7 +668,10 @@ class Elm327:
         finally:
             if reply is not None:
                 self.command("ATCRA")
-            self.command(f"ATSH{BROADCAST:03X}")
+            back = f"ATSH{BROADCAST:03X}"
+            if "OK" not in self.command(back) and "OK" not in self.command(back):
+                # Every later request would go to this one module: have the adapter set up again.
+                raise TransportError("the adapter did not go back to the usual address")
 
     def read_data(self, service: int, ident: int) -> list[int] | None:
         """Read one manufacturer data item from the module selected with ``ecu``.

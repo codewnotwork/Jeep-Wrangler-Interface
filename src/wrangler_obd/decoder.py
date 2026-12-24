@@ -47,6 +47,7 @@ from operator import itemgetter, mul
 from pathlib import Path
 from typing import Iterable, Sequence
 
+from . import battery
 from .pids import PIDS, to_imperial
 
 SCHEMA = "wrangler-decoder/1"
@@ -119,8 +120,8 @@ class Drive:
         self._read_log()
 
     def _read_log(self) -> None:
-        with open(self.folder / "log.csv", newline="", encoding="utf-8") as fh:
-            reader = csv.reader(fh)
+        with open(self.folder / "log.csv", newline="", encoding="utf-8", errors="replace") as fh:
+            reader = battery.csv_rows(fh)
             header = next(reader, None)
             if not header or header[:2] != ["timestamp", "elapsed_s"]:
                 return
@@ -166,8 +167,8 @@ def _fill(col: list[float]) -> None:
 
 def read_items(folder: Path) -> Iterable[tuple[str, str, str]]:
     """(elapsed_s as written, "module item", raw hex) for each answer in items.csv."""
-    with open(Path(folder) / ITEMS_FILE, newline="", encoding="utf-8") as fh:
-        reader = csv.reader(fh)
+    with open(Path(folder) / ITEMS_FILE, newline="", encoding="utf-8", errors="replace") as fh:
+        reader = battery.csv_rows(fh)
         header = next(reader, None)
         if not header or header[:4] != ["elapsed_s", "module", "item", "raw"]:
             return
