@@ -80,10 +80,10 @@
   .tab { border: 0; background: none; border-radius: 8px 8px 0 0; padding: 10px 18px; color: var(--muted); font-weight: 600;
          border-bottom: 3px solid transparent; }
   .tab.on { color: var(--ink); border-bottom-color: var(--accent); }
-  .dash { max-width: 1400px; margin: 0 auto; padding: 20px; display: grid; gap: 16px; }
+  .dash { max-width: 1400px; margin: 0 auto; padding: 20px; display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; }
   .controls { display: grid; gap: 12px; }
   .dashgrid { display: grid; gap: 16px; grid-template-columns: minmax(0, 1fr) minmax(0, 360px); align-items: start; }
-  @media (max-width: 1000px) { .dashgrid { grid-template-columns: 1fr; } }
+  @media (max-width: 1000px) { .dashgrid { grid-template-columns: minmax(0, 1fr); } }
   .tiles { display: grid; gap: 12px; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); }
   .tile { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 12px 14px 8px;
           position: relative; cursor: grab; min-width: 0; }
@@ -118,9 +118,19 @@
                  padding: 3px 8px; border-radius: 6px; pointer-events: none; max-width: 90%; }
   .history table { border-collapse: collapse; font-size: 13px; margin-top: 8px; font-variant-numeric: tabular-nums; }
   .history th, .history td { padding: 4px 10px; border-bottom: 1px solid var(--line); text-align: right; white-space: nowrap; }
-  .history th:first-child, .history td:first-child, .history td.note { text-align: left; }
+  .history th:first-child, .history td:first-child, .history .note { text-align: left; }
   .history td.note { white-space: normal; color: var(--muted); min-width: 160px; }
   .history .tablewrap { overflow-x: auto; }
+  .history h3 { font-size: 15px; margin: 18px 0 6px; }
+  .history #rep-table td, .history #rep-table th { text-align: left; }
+  .history #rep-table td:last-child { white-space: normal; }
+  .repair-form { display: flex; flex-wrap: wrap; gap: 10px; align-items: flex-end; margin-bottom: 6px; }
+  .repair-form label { display: flex; flex-direction: column; gap: 4px; font-size: 13px; color: var(--muted); }
+  .repair-form label.wide { flex: 1 1 260px; }
+  .repair-form input { width: 100%; }
+  .repair-form #rep-odo { width: 130px; }
+  input.drivenote { width: 100%; min-width: 200px; font-size: 13px; padding: 6px 8px; }
+  input.drivenote.failed { border-color: var(--bad); }
   :root { --series-2: #eb6834; }
   @media (prefers-color-scheme: dark) { :root { --series-2: #d95926; } }
   .causes h2 { margin-bottom: 8px; }
@@ -249,13 +259,24 @@
   <section class="card history" id="history">
     <h2>Drive history</h2>
     <p id="hist-note">Each saved recording becomes one point, so the same commute can be compared from week to week.
-      Miles per gallon is the app's estimate: good for comparing drives with each other, not exact (your
-      fill-ups are the real number).</p>
+      Miles per gallon comes from the fuel the engine computer says it injects, with nothing added or taken off. Drives
+      without that reading (older ones) show an air flow estimate instead.</p>
     <div class="charts" id="hist-charts"></div>
     <details class="settings">
-      <summary>Show as a table</summary>
+      <summary>Show as a table, with your notes</summary>
       <div class="tablewrap"><table id="hist-table"></table></div>
+      <p class="muted">Notes are saved in the drive's folder when you leave the box. Every drive, with these numbers and
+        your notes, is also in <code>all-drives.csv</code> in the data folder.</p>
     </details>
+    <h3>Repair log</h3>
+    <div class="repair-form">
+      <label>Date <input type="date" id="rep-date"></label>
+      <label>Odometer, miles <input type="text" inputmode="numeric" id="rep-odo" maxlength="12" placeholder="optional"></label>
+      <label class="wide">What was done <input type="text" id="rep-work" maxlength="2000" placeholder="e.g. replaced the alternator and the positive battery clamp"></label>
+      <button id="rep-add">Add</button>
+    </div>
+    <div id="rep-msg" class="muted" role="status"></div>
+    <div class="tablewrap"><table id="rep-table"></table></div>
   </section>
 </div>
 
@@ -543,8 +564,8 @@ function alertBox(msg) { $("job-idle").hidden = false; $("job-idle").textContent
 
 // ---- Drive history ------------------------------------------------------
 const HIST = [
-  { name: "Estimated mpg", unit: "mpg", lines: [["mpg_est", "Estimated mpg"]], d: 1,
-    help: "Estimated from fuel rate and speed over the drive." },
+  { name: "Miles per gallon", unit: "mpg", lines: [["mpg_pcm", "Engine computer's fuel data"], ["mpg_airflow", "Air flow estimate"]], d: 1,
+    help: "Each drive uses one or the other: the fuel the engine computer says it injects, or an air flow estimate for drives without that reading. Don't compare one kind with the other." },
   { name: "Warm-up time", unit: "min", lines: [["warmup_min", "Minutes to 176 °F"]], d: 1,
     help: "Only drives that started cold." },
   { name: "Fuel used warming up", unit: "%", lines: [["warmup_fuel_pct", "Share of the drive's fuel"]], d: 0,
@@ -589,6 +610,7 @@ async function loadHistory() {
     $("hist-table").innerHTML = "";
     return;
   }
+  for (const r of rows) r[r.mpg_from === "pcm" ? "mpg_pcm" : "mpg_airflow"] = r.mpg_est;
   const n = rows.length, xOf = i => n === 1 ? 50 : 4 + i / (n - 1) * 92;
   for (const spec of HIST) {
     const series = spec.lines.map(([k]) => rows.map((r, i) => [i, r[k]]).filter(p => typeof p[1] === "number"));
@@ -603,7 +625,8 @@ async function loadHistory() {
     const el = document.createElement("div");
     el.className = "hchart";
     const color = si => si ? "var(--series-2)" : "var(--series)";
-    const latest = series[0].length ? series[0][series[0].length - 1][1] : null;
+    const shown = Math.max(0, series.findIndex(s => s.length));
+    const latest = series[shown].length ? series[shown][series[shown].length - 1][1] : null;
     let svg = `<line class="grid" x1="0" x2="100%" y1="100%" y2="100%"></line>`;
     if (lo < 0 && hi > 0) svg += `<line class="grid" x1="0" x2="100%" y1="${yOf(0)}%" y2="${yOf(0)}%" stroke-dasharray="3 3"></line>`;
     series.forEach((pts, si) => {
@@ -618,7 +641,7 @@ async function loadHistory() {
     const legend = spec.lines.length > 1
       ? `<div class="legend">${spec.lines.map(([, label], si) => `<span><i style="background:${color(si)}"></i>${label}</span>`).join("")}</div>` : "";
     el.innerHTML = `<div class="name">${spec.name}${spec.unit ? " (" + spec.unit + ")" : ""}</div>
-      <div class="value">${latest === null ? "–" : latest.toFixed(spec.d)}<small>latest${spec.lines.length > 1 ? " " + spec.lines[0][1].toLowerCase() : ""}</small></div>
+      <div class="value">${latest === null ? "–" : latest.toFixed(spec.d)}<small>latest${spec.lines.length > 1 ? " " + spec.lines[shown][1].toLowerCase() : ""}</small></div>
       <div class="axis"><span>low ${Math.min(...all).toFixed(spec.d)} · high ${Math.max(...all).toFixed(spec.d)}</span></div>${legend}
       <svg role="img" aria-label="${spec.name} by drive">${svg}</svg>
       <div class="axis"><span>${esc(driveLabel(rows[0]))}</span><span>${n > 1 ? esc(driveLabel(rows[n - 1])) : ""}</span></div>
@@ -629,26 +652,69 @@ async function loadHistory() {
         const r = rows[+h.dataset.i];
         const parts = spec.lines.map(([k, label]) => typeof r[k] === "number" ? `${label}: ${r[k].toFixed(spec.d)}` : null).filter(Boolean);
         tip.hidden = false;
-        tip.textContent = `${driveLabel(r)} · ${parts.join(" · ")}${r.miles ? ` · ${r.miles.toFixed(1)} mi` : ""}${r.notes ? " · " + r.notes : ""}`;
+        tip.textContent = `${driveLabel(r)} · ${parts.join(" · ")}${r.miles ? ` · ${r.miles.toFixed(1)} mi` : ""}${r.notes ? " · " + r.notes : ""}${r.drive_notes ? " · " + r.drive_notes : ""}`;
       };
       h.onmouseleave = () => { tip.hidden = true; };
     });
     box.appendChild(el);
   }
   const cols = [["Drive", r => esc(driveLabel(r))], ["Minutes", r => r.duration_min], ["Miles", r => r.miles],
-    ["Est. mpg", r => r.mpg_est], ["Start °F", r => r.start_coolant_f], ["Warm-up min", r => r.warmup_min],
+    ["Mpg", r => r.mpg_est == null ? null : r.mpg_est + (r.mpg_from === "pcm" ? "" : " est.")], ["Start °F", r => r.start_coolant_f], ["Warm-up min", r => r.warmup_min],
     ["Warm-up fuel %", r => r.warmup_fuel_pct], ["Idle LTFT %", r => r.idle_ltft], ["Cruise LTFT %", r => r.cruise_ltft],
     ["Idle total B1/B2 %", r => pair(r.idle_total_b1, r.idle_total_b2)], ["Cruise total B1/B2 %", r => pair(r.cruise_total_b1, r.cruise_total_b2)],
     ["Coast mph/s", r => r.coast_mph_s], ["Trans max °F", r => r.trans_max_f],
     ["Idle rpm var.", r => r.idle_rpm_stdev], ["Rest V", r => r.resting_v], ["Crank V", r => r.cranking_min_v],
     ["Charging after s", r => r.charging_after_s], ["Run avg/low V", r => pair(r.running_avg_v, r.running_min_v)],
     ["Below 13 V s", r => r.below_13v_s]];
-  $("hist-table").innerHTML = `<tr>${cols.map(c => `<th>${c[0]}</th>`).join("")}<th>Notes</th></tr>` +
-    rows.slice().reverse().map(r => `<tr>${cols.map(c => `<td>${c[1](r) ?? "–"}</td>`).join("")}<td class="note">${esc(r.notes)}</td></tr>`).join("");
+  if (!$("hist-table").contains(document.activeElement)) $("hist-table").innerHTML = `<tr>${cols.map((c, i) => `<th>${c[0]}</th>${i ? "" : `<th class="note">Notes</th>`}`).join("")}</tr>` +
+    rows.slice().reverse().map(r => `<tr>${cols.map((c, i) => `<td>${c[1](r) ?? "–"}</td>${i ? "" : `<td class="note">${esc(r.notes)}${noteBox(r)}</td>`}`).join("")}</tr>`).join("");
 }
+// The notes box of one drive. Saved when it is left (or on Enter), into the drive's own folder.
+function noteBox(r) {
+  return `<input class="drivenote" type="text" maxlength="2000" data-folder="${esc(r.folder)}" value="${esc(r.drive_notes)}"
+    placeholder="Add a note" aria-label="Notes on the drive of ${esc(driveLabel({ when: r.folder.slice(0, 15), folder: r.folder }))}">`;
+}
+document.addEventListener("keydown", e => { if (e.key === "Enter" && e.target.classList.contains("drivenote")) e.target.blur(); });
+document.addEventListener("change", async e => {
+  const box = e.target;
+  if (!box.classList.contains("drivenote")) return;
+  box.title = "Saving…";
+  try {
+    await api("/api/notes", { folder: box.dataset.folder, notes: box.value });
+    box.classList.remove("failed"); box.title = "Saved";
+    // The same drive can be in both lists.
+    document.querySelectorAll(".drivenote").forEach(b => { if (b !== box && b.dataset.folder === box.dataset.folder) b.value = box.value; });
+  } catch (err) { box.classList.add("failed"); box.title = err.message; }
+});
+
+function today() { const d = new Date(); return new Date(d - d.getTimezoneOffset() * 60000).toISOString().slice(0, 10); }
+async function loadRepairs() {
+  let rows;
+  try { rows = await api("/api/repairs"); } catch (e) { return; }
+  $("rep-table").innerHTML = rows.length
+    ? "<tr><th>Date</th><th>Odometer</th><th>What was done</th></tr>" + rows.slice().reverse().map(r =>
+      `<tr><td>${esc(r.date)}</td><td>${r.odometer_mi ? esc(r.odometer_mi) + " mi" : "–"}</td><td>${esc(r.work_done)}</td></tr>`).join("") : "";
+  $("rep-msg").className = "muted";
+  $("rep-msg").innerHTML = rows.length
+    ? `Kept in <code>repair-log.csv</code>. To change or remove a line, <button class="link" id="rep-open">open the file's folder</button> and edit it there.`
+    : "Nothing entered yet. Entries go to <code>repair-log.csv</code> in the data folder.";
+  if (rows.length) $("rep-open").onclick = () => api("/api/open", { folder: "repair-log.csv" }).catch(() => {});
+}
+$("rep-date").value = today();
+$("rep-add").onclick = async () => {
+  $("rep-add").disabled = true;
+  try {
+    await api("/api/repairs", { date: $("rep-date").value, odometer: $("rep-odo").value, work: $("rep-work").value });
+    $("rep-odo").value = $("rep-work").value = "";
+    await loadRepairs();
+  } catch (e) { $("rep-msg").textContent = e.message; $("rep-msg").className = "error"; }
+  $("rep-add").disabled = false;
+};
+$("rep-work").onkeydown = e => { if (e.key === "Enter") $("rep-add").click(); };
 function pair(a, b) { return a == null && b == null ? null : `${a ?? "–"} / ${b ?? "–"}`; }
 let historyFor = null;
 loadHistory();
+loadRepairs();
 
 // ---- Dashboard ----------------------------------------------------------
 const DEFAULT_TILES = ["rpm", "speed", "coolant_temp", "x_trans_temp_b010", "stft_b1", "ltft_b1", "stft_b2", "ltft_b2",
@@ -962,12 +1028,12 @@ async function pollPi() {
     $("pi-status").className = "";
   }
   renderSurvey(s, r.requests || {});
-  if (r.drives.length) {
+  if (r.drives.length && !(document.activeElement.classList.contains("drivenote") && $("pi-drives").contains(document.activeElement))) {
     const rows = r.drives.map(d => `<tr><td>${esc(d.folder.replace(/ \w+ (drive|no start).*$/, ""))}</td>
       <td>${d.duration_s ? fmt(d.duration_s) : ""}</td><td>${d.no_start ? `no start${d.lowest_v != null ? `, lowest ${d.lowest_v} V` : ""}` : d.mpg ? `about ${d.mpg} mpg` : ""}</td>
       <td>${d.check_engine_light_on ? "light ON" : d.check_engine_light_on === false ? "light off" : ""}${d.code_changes ? ` · ${d.code_changes} code change${d.code_changes === 1 ? "" : "s"}` : ""}${d.recovered ? " · <span class='muted'>saved after a power cut</span>" : ""}</td>
-      <td>${d.has_report ? `<button class="link" data-view="${esc(d.folder)}">View report</button> · ` : ""}<button class="link" data-open="${esc(d.folder)}">Open folder</button></td></tr>`);
-    $("pi-drives").innerHTML = `<table><tr><th>Started</th><th>Length</th><th>Fuel</th><th>Check engine</th><th></th></tr>${rows.join("")}</table>`;
+      <td>${d.has_report ? `<button class="link" data-view="${esc(d.folder)}">View report</button> · ` : ""}<button class="link" data-open="${esc(d.folder)}">Open folder</button></td><td>${noteBox(d)}</td></tr>`);
+    $("pi-drives").innerHTML = `<table><tr><th>Started</th><th>Length</th><th>Fuel</th><th>Check engine</th><th></th><th>Notes</th></tr>${rows.join("")}</table>`;
     $("pi-drives").className = "";
     $("pi-drives").querySelectorAll("[data-view]").forEach(b => b.onclick = () => window.open(`/view?f=${encodeURIComponent(b.dataset.view + "/report.md")}`, "_blank"));
     $("pi-drives").querySelectorAll("[data-open]").forEach(b => b.onclick = () => api("/api/open", { folder: b.dataset.open }));

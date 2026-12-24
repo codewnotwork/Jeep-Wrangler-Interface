@@ -36,14 +36,14 @@ import time
 from pathlib import Path
 from typing import Callable
 
-from . import vehicles
+from . import extras, vehicles
 from .elm327 import BROADCAST, Elm327, ElmError
 
 SCHEMA = "wrangler-survey/2"
 SWEEP_FIRST, SWEEP_LAST = 0x000, 0x7FF
 SWEEP_PROBES = ("3E01", "1A87", "22F190")
 WAKE = "3E01"         #: tester present, reply wanted
-WAKE_EVERY_S = 2.0
+WAKE_EVERY_S = extras.WAKE_EVERY_S
 #: Items asked in each 22 block (hh00..hhFF) to see whether the block exists.
 BLOCK_PROBES = (0x00, 0x01, 0x02, 0x80)
 LAST_21, LAST_22 = 0xFF, 0xFFFF

@@ -181,10 +181,15 @@ normal logging carries on after it.
   old version is put back by itself after 3 tries and that build isn't tried again.
   Only a change to the setup files (the install script or the services) still needs
   **Install on Pi**; the tab says so. The settings file is never touched.
-- Hidden engine data: on every drive the Pi also reads ten of the engine computer's
-  unlabeled items per pass (the ones the survey found) and sends them along in
+- Hidden engine data: on every drive the Pi also reads some of the engine computer's
+  unlabeled items on each pass (the ones the survey found: ten until each has been looked at
+  enough, then three) and sends them along in
   `items.csv`. The tab's **Hidden engine data** card fits them against the known
   readings when you press **Run the decoder**. To turn it off, set `"item_watch": false` in `/etc/wrangler-logger.json`.
+
+- Pi health: each drive also brings `pi-health.jsonl`, how the Pi itself was doing: its
+  temperature and low-voltage flags every 30 seconds, adapter resets, restarts of the logger and
+  the logger's messages. `pi-drive.json` has the summary (`pi_health`).
 
 ## A PC that sleeps (Wake-on-LAN)
 

@@ -54,7 +54,7 @@ from glob import glob
 from pathlib import Path
 from typing import Callable
 
-from . import __version__, battery, checks, drives, durable, economy, itemwatch, report, scan as scan_mod, survey as survey_mod, sync, vehicles
+from . import __version__, battery, checks, drives, durable, economy, health, itemwatch, report, scan as scan_mod, survey as survey_mod, sync, vehicles
 from .elm327 import Elm327, ElmError
 from .monitor import SELF_TEST_S, SELF_TESTS_FILE, VOLTAGE_FILE, Monitor
 from .piupdate import GOOD_AFTER_S
@@ -574,7 +574,8 @@ class DriveStore:
         meta = {"drive_id": partial.name[: -len(".partial")], "start_epoch": start, "end_epoch": start + duration,
                 "duration_s": round(duration, 1), "samples": samples,
                 "end_reason": "power was cut before the drive was saved", "recovered": True,
-                "logger_version": __version__, "pi": socket.gethostname(), **extra}
+                "logger_version": __version__, "pi": socket.gethostname(), "pi_health": health.summary(partial),
+                **extra}
         return self.finish(partial, meta)
 
     def prune(self, keep_sent: int, min_free_mb: int) -> None:
@@ -800,6 +801,7 @@ class CarLogger:
                                                   int(cfg["receiver_port"]), int(cfg["discovery_port"]))
         self.poweroff = poweroff or (lambda: subprocess.run(["systemctl", "poweroff"], check=False))
         self.led = Led(bool(cfg.get("led")))
+        self.health = health.HealthLog(Path(cfg["data_dir"]), lambda: self.power.details())
         self.quit = threading.Event()
         self.power_lost = threading.Event()
         self.idle = threading.Event()     #: set while no drive is being recorded or saved
@@ -878,6 +880,13 @@ class CarLogger:
         return None
 
     def run(self) -> None:
+        self.health.attach()
+        try:
+            self._run()
+        finally:
+            self.health.detach()
+
+    def _run(self) -> None:
         good = threading.Timer(GOOD_AFTER_S, self._update_survived)
         good.daemon = True
         good.start()
@@ -938,16 +947,22 @@ class CarLogger:
         The new connection goes into ``elm`` itself, so whoever holds ``elm`` carries on with it."""
         try:
             elm.reinit()
+            self.health.event(health.ADAPTER_RESET)
             return
         except (TransportError, OSError):
             pass
-        fresh = self.open_elm()
+        try:
+            fresh = self.open_elm()
+        except (ElmError, TransportError, OSError) as exc:
+            self.health.event(health.ADAPTER_FAILED, error=str(exc)[:200])
+            raise
         try:
             elm.transport.close()
         except Exception:
             pass
         elm.transport = fresh.transport
         elm.reinit()
+        self.health.event(health.ADAPTER_REOPENED)
 
     def _rpm(self, elm: Elm327) -> float | None:
         """Engine speed, or None when the truck does not answer (key off)."""
@@ -1009,6 +1024,7 @@ class CarLogger:
                           drive_ride_through_s=float(cfg.get("drive_ride_through_s") or 0),
                           recover=self._recover_adapter, engine_on_rpm=float(cfg["engine_on_rpm"]))
         self.idle.clear()
+        self.health.begin(folder)
         self.monitor = monitor
         self.state = "key on: reading codes before the start (wait for blink code 13)" if key_on else "recording a drive"
         self.led.show("solid" if key_on else "heartbeat")
@@ -1044,10 +1060,8 @@ class CarLogger:
                             and not self.power_lost.is_set()):
                         reason = CRANK_LOST
                     elif monitor.lost_contact is not None:
-                        last: dict[str, float] = {}
-                        for _, values in monitor.window(10):
-                            last.update(values)
-                        reason = self.end_reason(elm, monitor.lost_contact, last, lost=reason, probed=probed)
+                        reason = self.end_reason(elm, monitor.lost_contact, monitor.last_readings(), lost=reason,
+                                                 probed=probed)
                 elif self.quit.is_set():
                     reason = "logger stopped"
                 elif self.power_lost.is_set():
@@ -1088,10 +1102,13 @@ class CarLogger:
             }
             if not started:
                 meta["kind"] = sync.NO_START
+            self.health.end()
+            meta["pi_health"] = health.summary(folder)
             final = self.store.finish(folder, meta)
             log.info("saved %s (%s)", final.name, reason)
             return final
         finally:
+            self.health.end()
             self.monitor = None
             self.led.recording(False)
             self.idle.set()

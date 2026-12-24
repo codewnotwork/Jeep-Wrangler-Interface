@@ -217,6 +217,8 @@ class SimulatedTransport:
         #: Mimic an adapter whose automatic protocol search fails on this truck.
         self.auto_search_fails = False
         self.protocol = "0"
+        #: Whether several readings can be asked for in one request (up to six, as CAN allows).
+        self.takes_groups = True
         self._pending = b""
         self.header = 0x7DF
         self.headers = False
@@ -299,8 +301,14 @@ class SimulatedTransport:
                     return self._reply([0x7F, 0x3E, 0x12])  # like the truck: only 3E 01
                 return self._reply([0x7E, 0x00])
             return self._reply([0x5A, int(cmd[2:4], 16), 0x31, 0x32, 0x33])
-        if mode == 0x01 and len(cmd) == 5:
-            cmd = cmd[:4]  # trailing digit: number of replies to wait for
+        if mode == 0x01 and len(cmd) % 2:
+            cmd = cmd[:-1]  # trailing digit: number of replies to wait for
+        if mode == 0x01 and 6 <= len(cmd) <= 14:
+            if not self.takes_groups:
+                return "NO DATA"
+            answers = [self._current(int(cmd[i:i + 2], 16)) for i in range(2, len(cmd), 2)]
+            data = [b for a in answers if a for b in a]
+            return self._reply([0x41, *data]) if data else "NO DATA"
         if mode == 0x01 and len(cmd) == 4:
             pid = int(cmd[2:4], 16)
             if pid % 0x20 == 0:
@@ -316,15 +324,8 @@ class SimulatedTransport:
             if pid == 0x01:
                 a = (0x80 if v.mil_on else 0) | len(v.stored_dtcs)
                 return self._reply([0x41, 0x01, a, 0x07, v.monitors_available, v.monitors_incomplete])
-            if pid == 0x03:
-                return self._reply([0x41, 0x03, 0x02 if v.values()["coolant_temp"] > 40 else 0x01, 0x00])
-            for key, p in PIDS.items():
-                if p.pid == pid:
-                    now = v.values()
-                    if key not in now:
-                        return "NO DATA"  # engine off: the PCM leaves some readings out
-                    return self._reply([0x41, pid, *_encode(key, now[key])])
-            return "NO DATA"
+            data = self._current(pid)
+            return self._reply([0x41, *data]) if data else "NO DATA"
         if mode in (0x03, 0x07, 0x0A):
             codes = {0x03: v.stored_dtcs, 0x07: v.pending_dtcs, 0x0A: v.permanent_dtcs}[mode]
             payload = [mode + 0x40, len(codes)]
@@ -345,6 +346,16 @@ class SimulatedTransport:
         if cmd == "0902":
             return self._reply([0x49, 0x02, 0x01, *DEFAULT_VIN.encode("ascii")])
         return "NO DATA"
+
+    def _current(self, pid: int) -> list[int] | None:
+        """One mode 01 reading as it stands in a reply: its number, then its bytes."""
+        now = self.vehicle.values()
+        if pid == 0x03:
+            return [0x03, 0x02 if now["coolant_temp"] > 40 else 0x01, 0x00]
+        key = next((k for k, p in PIDS.items() if p.pid == pid), None)
+        if key not in now:
+            return None  # engine off: the PCM leaves some readings out
+        return [pid, *_encode(key, now[key])]
 
     @staticmethod
     def _bitmap(base: int, ids: set[int]) -> list[int] | None:
@@ -415,7 +426,8 @@ class SimulatedTransport:
             (0x740, 0x22, 0x1234): [int(coolant) + 40],                # a body module item
             # Laid out like the 12/15 drive (OBDb set): fuel mass cyl 1 /64, injector raw count,
             # odometer x 8.192 mi, fine MAP /5 kPa.
-            (0x7E0, 0x22, 0x0255): [0x03, 0xF4],
+            # The fuel mass follows the manifold pressure (32 kPa at idle).
+            (0x7E0, 0x22, 0x0255): list(round(0x03F4 * v.values()["map"] / 32).to_bytes(2, "big")),
             (0x7E0, 0x22, 0x0234): [0x02, 0x45],
             (0x7E0, 0x22, 0x043B): [0x33, 0xC5],
             (0x7E0, 0x22, 0x0174): [0x00, 0xBE],

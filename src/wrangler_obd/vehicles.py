@@ -31,6 +31,9 @@ class Vehicle:
     transmission: int    #: transmission computer request address
     tire_in: float       #: stock tire diameter, the app's default for both tire boxes
     verified: bool       #: False while the details above are still assumptions
+    #: The adapter's number for the car's CAN setting (``elm327.PROTOCOLS``), used without a search.
+    #: 6 is 11-bit addresses at 500 kbaud: what the Jeep has, and GM's cars of the Trax's years.
+    can_protocol: str = "6"
 
 
 VEHICLES: dict[str, Vehicle] = {

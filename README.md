@@ -45,10 +45,14 @@ Press **Connect**, then use the **Dashboard** tab:
   engine. The app watches the voltage while it cranks and saves the resting voltage and the lowest
   point.
 - **Drive history** (bottom of the Dashboard): one point per saved recording, so the same commute
-  can be compared over weeks: estimated mpg, warm-up time and the share of fuel burned warming
+  can be compared over weeks: mpg, warm-up time and the share of fuel burned warming
   up, long-term fuel correction at idle and at cruise, idle steadiness, resting and cranking
   voltage, and charging (seconds until charging, running average and lowest, time below 13 V).
-  The mpg is an estimate, fine for comparing drives with each other but not exact.
+  The mpg comes from the fuel the engine computer reports, uncorrected; drives without that
+  reading show an air flow estimate, marked as one. The table under the charts has a notes box for
+  every drive (saved as `drive-notes.txt` in its folder), and below it is the **Repair log**: date,
+  odometer and what was done, kept in `repair-log.csv`. The same numbers for every drive are in
+  `all-drives.csv`, made again each time a drive arrives or the app opens.
 - **Stop and save** writes a folder under `Documents\jeep-data` holding `report.md` and
   `report.json` (written for an AI model or a mechanic to read: codes, readiness and on-board
   test results, statistics for every reading, code checks, before/after each marker), `log.csv` (every sample) and
@@ -141,6 +145,7 @@ simulator, no truck needed).
 
 ```bash
 wrangler-obd --sim info                       # adapter, protocol, VIN, battery, CEL
+wrangler-obd --port COM3 --search-protocol info  # let the adapter find the CAN setting itself
 wrangler-obd --port /dev/ttyUSB0 pids         # PIDs your PCM supports
 wrangler-obd --tcp 192.168.0.10:35000 live    # live terminal dashboard
 wrangler-obd --port COM3 live --pids rpm,coolant_temp,ltft_b1,ltft_b2
@@ -191,16 +196,15 @@ Any `report` run with `--duration` includes an estimated mpg for the drive, spli
 wrangler-obd --port COM3 report --out commute --duration 1800 --speed-factor 1.03
 ```
 
-The 3.8L has no air flow sensor, so fuel use is worked out from manifold pressure, RPM
-and intake temperature. Treat the absolute number as approximate until you calibrate it;
-comparisons between drives are sound from the start. Two corrections:
+Drives recorded by the app or the Pi add up the fuel mass the engine computer reports per
+injection, as it is, with no correction. This command doesn't read that item, so it estimates fuel
+use from manifold pressure, RPM and intake temperature (the 3.8L has no air flow sensor): fine for
+comparing its own runs, approximate as an absolute number.
 
-- **Speed.** If the tires are a different size than the computer is set up for, the
-  reported speed and distance are off. Hold a steady 60 mph on the speedometer, read a
-  phone GPS, and pass `--speed-factor` as GPS speed divided by 60. Or pass
-  `--tire 33 --tire-calibrated 32` with both diameters in inches.
-- **Fuel.** Fill the tank, log every drive, fill again, then pass `--fuel-factor` as the
-  gallons the pump shows divided by the gallons the reports added up to.
+If the tires are a different size than the computer is set up for, the reported speed and
+distance are off. Hold a steady 60 mph on the speedometer, read a
+phone GPS, and pass `--speed-factor` as GPS speed divided by 60. Or pass
+`--tire 33 --tire-calibrated 32` with both diameters in inches.
 
 ### Idle check
 
@@ -289,11 +293,12 @@ print(elm.read_dtcs())
 - `dtc.py`: trouble code decoding and descriptions (generic + common JK codes)
 - `mode06.py`: on-board test result decoding (monitor names, unit scaling)
 - `idle.py`: idle check (RPM dip detection, misfire counter change)
-- `economy.py`: fuel use and mpg estimate from MAP, RPM and intake temperature
-- `drives.py`: one summary line per drive (mpg estimate, warm-up, fuel corrections) and the drive history
+- `economy.py`: fuel use and mpg from the PCM's fuel mass, or estimated from MAP, RPM and intake temperature
+- `logbook.py`: `all-drives.csv`, the repair log and the notes on drives
+- `drives.py`: one summary line per drive (mpg, warm-up, fuel corrections) and the drive history
 - `battery.py`: resting, cranking and charging voltage numbers, and key ons without a start
 - `autoupdate.py`: the receiver's daily background update, with a way back if the new version won't run
-- `vehicles.py`: vehicle profiles (Jeep, Trax): report name, data folder, module addresses
+- `vehicles.py`: vehicle profiles (Jeep, Trax): report name, data folder, CAN setting, module addresses
 - `extras.py`: manufacturer readings to try, one list per vehicle (Jeep list from the OBDb signal set)
 - `scan.py`: finds manufacturer data items (services 21 and 22) on one module
 - `pedal.py`: pedal-to-throttle curve
@@ -309,6 +314,7 @@ print(elm.read_dtcs())
 - `durable.py`: writing files so that a power cut can't leave them empty or half written
 - `itemwatch.py`: on the Pi, reads a few of the engine computer's unlabeled items on every pass (`items.csv`)
 - `decoder.py`: on the PC, matches those items against the known readings (`wrangler-obd decode`)
+- `health.py`: how the Pi itself did during a drive (`pi-health.jsonl`)
 - `sync.py`, `receiver.py`: sending drives from the Pi, and the receiver on the PC
 - `pisetup.py`, `pi/`: installing the logger on the Pi from the app
 

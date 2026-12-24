@@ -57,6 +57,9 @@ def _word(d: Sequence[int]) -> int:
 
 _DEFS = [
     Pid(0x04, "engine_load", "Calculated engine load", "%", 1, _pct),
+    # Bank 1's byte as sent: the PCM's open/closed loop state is a code, not an amount.
+    Pid(0x03, "fuel_status", "Fuel system status (1 open loop, cold; 2 closed loop; 4 open loop, load or fuel cut; "
+        "8 open loop, fault; 16 closed loop, fault)", "code", 2, lambda d: float(d[0])),
     Pid(0x05, "coolant_temp", "Engine coolant temperature", "°C", 1, _temp),
     Pid(0x06, "stft_b1", "Short term fuel trim, bank 1", "%", 1, _trim),
     Pid(0x07, "ltft_b1", "Long term fuel trim, bank 1", "%", 1, _trim),

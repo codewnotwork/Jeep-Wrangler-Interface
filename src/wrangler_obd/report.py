@@ -74,7 +74,7 @@ def summarize_log(samples: Iterable, duration_s: float | None = None) -> dict:
 
     def collect(part: list[Sample]) -> dict:
         out = {}
-        for key in list(PIDS) + [f"x_{e.key}" for e in extras.active()]:
+        for key in [k for k in PIDS if k != "fuel_status"] + [f"x_{e.key}" for e in extras.active()]:
             vals = [r[key] for r in part if key in r]
             if vals:
                 out[key] = _stats(vals)
@@ -573,6 +573,7 @@ def to_markdown(report: dict) -> str:
         out += ["", "## Recorded log", "", f"{log['samples']} samples"
                 + (f" over {log['duration_s']:.0f} s" if "duration_s" in log else "")
                 + (f", raw data in `{log['file']}`." if log.get("file") else ".")]
+        out += _sampling_markdown(report.get("sampling"))
         out += [f"_{n}_" for n in log.get("notes", [])]
         for name, title in (("idle", "Warm, settled idle"), ("cruise", "Steady warm cruise (not coasting)")):
             seg = log.get("segments", {}).get(name)
@@ -588,6 +589,20 @@ def to_markdown(report: dict) -> str:
         out += ["", "### Whole log", ""]
         out += _stat_table(log.get("overall", {}))
     return "\n".join(out) + "\n"
+
+
+def _sampling_markdown(s: dict | None) -> list[str]:
+    if not s:
+        return []
+    n = s["readings_per_request"]
+    out = [f"Standard readings were asked for {'one at a time' if n == 1 else f'up to {n} per request'}"
+           f"{' (' + s['why'] + ')' if s.get('why') else ''}."]
+    if s.get("rows_per_s") is not None:
+        out[0] += f" {s['rows_per_s']} rows per second on average"
+        if s.get("median_row_s_running") is not None:
+            out[0] += f", one every {s['median_row_s_running']} s (median) with the engine running"
+        out[0] += "."
+    return out
 
 
 def codes_text(codes: list | None) -> str:

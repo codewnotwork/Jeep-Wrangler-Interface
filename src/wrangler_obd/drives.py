@@ -1,19 +1,22 @@
 """One line per drive, so the same commute can be compared over weeks.
 
 ``drive_summary`` reduces a recording to the numbers worth tracking from
-drive to drive: estimated mpg, how long the engine took to warm up and how
+drive to drive: mpg, how long the engine took to warm up and how
 much fuel went into that, idle quality and the fuel corrections at idle and
-at cruise. ``history`` collects those lines from every saved recording.
+at cruise. ``recordings`` collects those lines from every saved recording.
 
-Fuel figures are the speed-density estimate (see ``economy.py``): the
-absolute mpg can be off, but drives compare fairly with each other.
+Fuel figures come from the PCM's own fuel mass where a drive has it, else from the
+air flow estimate (``mpg_from``: "pcm" or "estimate", see ``economy.py``). Compare
+drives of the same kind with each other.
 """
 
 from __future__ import annotations
 
 import json
+import os
 import re
 import statistics
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Mapping, Sequence
 
@@ -29,17 +32,16 @@ MIN_DRIVE_S = 120.0
 #: A recording made in the app, or a drive from a Pi (" 2" when two began in the same minute). A key
 #: on without a start is named "... no start" and stays out.
 _RECORDING = re.compile(r" (monitor|drive)( \d+)?$")
+MADE_IN_APP = re.compile(r" monitor( \d+)?$")
+#: The same, and the key ons without a start.
+ANY_RECORDING = re.compile(r"^\d{4}-\d\d-\d\d \d{4} .*\b(monitor|drive|no start)( \d+)?$")
 
 
-def _litres(samples: Sequence[Sample], fuel_factor: float = 1.0) -> float:
+def _litres(samples: Sequence[Sample], flows: Sequence[float | None]) -> float:
     total = 0.0
-    for (t0, v0), (t1, _) in zip(samples, samples[1:]):
-        dt = t1 - t0
-        if not 0 < dt <= 30 or v0.get("rpm", 0) < 100:
-            continue
-        flow = economy.fuel_flow_lph(v0, fuel_factor)
-        if flow is not None:
-            total += flow * dt / 3600.0
+    for (t0, _), (t1, _), flow in zip(samples, samples[1:], flows):
+        if 0 < t1 - t0 <= 30 and flow is not None:
+            total += flow * (t1 - t0) / 3600.0
     return total
 
 
@@ -48,20 +50,20 @@ def _mean_trim(rows: Sequence[Mapping[str, float]], kind: str) -> float | None:
     return round(statistics.fmean(vals), 1) if vals else None
 
 
-def drive_summary(samples: Sequence[Sample], speed_factor: float = 1.0, fuel_factor: float = 1.0) -> dict:
+def drive_summary(samples: Sequence[Sample], speed_factor: float = 1.0) -> dict:
     """The numbers to compare between drives. Fields are None when the data is missing."""
     samples = list(samples)
-    out: dict = {"duration_min": None, "miles": None, "mpg_est": None, "gallons_est": None,
+    out: dict = {"duration_min": None, "miles": None, "mpg_est": None, "gallons_est": None, "mpg_from": None,
                  "start_coolant_f": None, "warmup_min": None, "warmup_gallons_est": None, "warmup_fuel_pct": None,
                  "idle_ltft": None, "cruise_ltft": None, "idle_rpm_stdev": None}
     out.update(checks.trend_numbers({}))
     if len(samples) < 2:
         return out
     out["duration_min"] = round((samples[-1][0] - samples[0][0]) / 60, 1)
-    eco = economy.summarize(samples, speed_factor, fuel_factor)
+    eco = economy.summarize(samples, speed_factor)
     if eco:
         out["miles"], out["mpg_est"] = eco.get("distance_miles"), eco.get("mpg")
-        out["gallons_est"] = eco.get("fuel_gallons")
+        out["gallons_est"], out["mpg_from"] = eco.get("fuel_gallons"), eco.get("source")
 
     coolant = [(t, v["coolant_temp"]) for t, v in samples if "coolant_temp" in v]
     if coolant:
@@ -73,8 +75,9 @@ def drive_summary(samples: Sequence[Sample], speed_factor: float = 1.0, fuel_fac
                 # From the engine start, not from key on (the logger starts recording before the crank).
                 t0 = next((t for t, v in samples if v.get("rpm", 0) >= 400), samples[0][0])
                 out["warmup_min"] = round((warm_at - t0) / 60, 1)
-                warm_l = _litres([s for s in samples if s[0] <= warm_at], fuel_factor)
-                total_l = _litres(samples, fuel_factor)
+                _, flows = economy.fuel_flows(samples)
+                warm_l = _litres([s for s in samples if s[0] <= warm_at], flows)
+                total_l = _litres(samples, flows)
                 out["warmup_gallons_est"] = round(warm_l / L_PER_GALLON, 3)
                 out["warmup_fuel_pct"] = round(100 * warm_l / total_l) if total_l > 0 else None
 
@@ -116,32 +119,39 @@ def read_log(path: Path) -> list[Sample]:
     return samples
 
 
-def history(data_dir: Path) -> list[dict]:
-    """One summary per saved recording, oldest first.
+@dataclass
+class Recording:
+    folder: Path
+    summary: dict   #: ``drive_summary``'s numbers
+    report: dict    #: report.json, {} without one
+    pi: dict        #: pi-drive.json, {} for a recording made in the app
+
+
+def read_doc(path: Path) -> dict:
+    """A saved JSON object, or {} when it is missing or damaged."""
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return doc if isinstance(doc, dict) else {}
+
+
+def recordings(data_dir: Path) -> list[Recording]:
+    """Every saved recording with its numbers, oldest first.
 
     Uses the ``drive`` block saved in each report.json; older recordings
     without one are worked out from their log.csv once and cached.
     """
     data_dir = Path(data_dir)
     cache_file = data_dir / "history-cache.json"
-    try:
-        cache = json.loads(cache_file.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        cache = {}
-    changed = False
-    out = []
+    cache, changed, out = read_doc(cache_file), False, []
     for folder in sorted(p for p in data_dir.iterdir() if p.is_dir()) if data_dir.exists() else []:
         log = folder / "log.csv"
-        if not log.exists() or not _RECORDING.search(folder.name):
+        if not log.exists() or not (_RECORDING.search(folder.name) or ANY_RECORDING.search(folder.name)):
             continue
-        summary, doc = None, {}
-        try:
-            doc = json.loads((folder / "report.json").read_text(encoding="utf-8"))
-            summary = doc.get("drive")
-            notes = doc.get("owner_notes") or ""
-        except (OSError, ValueError):
-            notes = ""
-        if summary is None:
+        doc = read_doc(folder / "report.json")
+        summary = doc.get("drive")
+        if not isinstance(summary, dict):
             key = f"{folder.name}|{log.stat().st_mtime_ns}"
             if key not in cache:
                 cache[key] = drive_summary(read_log(log))
@@ -154,12 +164,23 @@ def history(data_dir: Path) -> list[dict]:
                 cache[key] = battery.charging_trend(battery.charging(read_log(log), doc.get("cranking")))
                 changed = True
             summary = {**summary, **cache[key]}
-        if summary.get("duration_min") is None or summary["duration_min"] * 60 < MIN_DRIVE_S:
-            continue
-        out.append({"folder": folder.name, "when": folder.name[:15], "notes": notes[:120], **summary})
+        out.append(Recording(folder, summary, doc, read_doc(folder / "pi-drive.json")))
     if changed:
+        tmp = cache_file.with_name(f"{cache_file.name}.{os.getpid()}.tmp")
         try:
-            cache_file.write_text(json.dumps(cache), encoding="utf-8")
+            tmp.write_text(json.dumps(cache), encoding="utf-8")
+            os.replace(tmp, cache_file)  # whole or not at all: the receiver and the app both write it
         except OSError:
-            pass
+            tmp.unlink(missing_ok=True)
+    return out
+
+
+def history(data_dir: Path, found: list[Recording] | None = None) -> list[dict]:
+    """One line per drive worth comparing (two minutes or more), oldest first, for the app's charts."""
+    out = []
+    for rec in recordings(data_dir) if found is None else found:
+        minutes, name = rec.summary.get("duration_min"), rec.folder.name
+        if minutes is None or minutes * 60 < MIN_DRIVE_S or not _RECORDING.search(name):
+            continue
+        out.append({"folder": name, "when": name[:15], "notes": (rec.report.get("owner_notes") or "")[:120], **rec.summary})
     return out
