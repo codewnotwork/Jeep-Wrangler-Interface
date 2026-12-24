@@ -60,6 +60,9 @@ class Extra:
         return value if self.low <= value <= self.high else None
 
 
+#: A module that was sent tester present this recently still answers its own items.
+WAKE_EVERY_S = 2.0
+
 _F = 5.0 / 9.0  # the set gives some temperatures in °F; they are stored here in °C
 
 EXTRAS = [
@@ -97,10 +100,10 @@ EXTRAS = [
           0, 2, 1, 0, "count", 0, 65535),
     # Fuel mass per injection, cylinders 1-6 (22 0255-025A; OBDb names 1-4, 5-6 inferred). raw / 64;
     # the unit is inferred as mg per injection (OBDb gives none): 12/15 at 36 s read 03F4-0401 =
-    # 15.8-16.0 where economy.py's estimate gave 17.1. Cylinder 1 is read about once a second so
-    # fuel used can be added up beside the mpg estimate; the others at the normal rate.
+    # 15.8-16.0 where economy.py's estimate gave 17.1. Cylinder 1 is read on every pass: fuel used
+    # and mpg are added up from it (economy.py); the others at the normal rate.
     Extra("fuel_mass_cyl1", "Fuel mass per injection, cylinder 1 (unit inferred)", ENGINE, 0x22, 0x0255,
-          0, 2, 1 / 64, 0, "mg", 0, 400, every=4),
+          0, 2, 1 / 64, 0, "mg", 0, 400, every=1),
     Extra("fuel_mass_cyl2", "Fuel mass per injection, cylinder 2 (unit inferred)", ENGINE, 0x22, 0x0256,
           0, 2, 1 / 64, 0, "mg", 0, 400),
     Extra("fuel_mass_cyl3", "Fuel mass per injection, cylinder 3 (unit inferred)", ENGINE, 0x22, 0x0257,

@@ -140,8 +140,9 @@ def test_2_a_reading_that_keeps_failing_is_left_alone(tmp_path, monkeypatch, mat
     broken = []
     extras_every(monkeypatch, 2)
 
-    def rule(cmd):
-        return reply if broken and cmd.startswith(match) else None
+    def rule(cmd):  # asked for on its own or six at a time
+        grouped = cmd.startswith("01") and match[2:] in [cmd[i:i + 2] for i in range(2, len(cmd) - 1, 2)]
+        return reply if broken and (cmd.startswith(match) or match.startswith("01") and grouped) else None
     threading.Timer(3, lambda: broken.append(1)).start()
     folder, doc, meta, transport = _record(tmp_path, rule, seconds=9, drive_ride_through_s=1)
     assert meta["end_reason"] == "logger stopped" and meta["duration_s"] > 6

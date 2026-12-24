@@ -43,6 +43,7 @@ def test_fuel_mass_is_read_often_and_the_odometer_rarely():
     found = extras.EXTRAS
     on_4 = {e.key for e in extras.due(found, 4)}
     assert "fuel_mass_cyl1" in on_4 and "fuel_mass_cyl2" not in on_4 and "odometer" not in on_4
+    assert "fuel_mass_cyl1" in {e.key for e in extras.due(found, 1)}
     assert {"fuel_mass_cyl2", "map_fine"} <= {e.key for e in extras.due(found, 20)}
     assert "odometer" in {e.key for e in extras.due(found, 200)}
 
@@ -90,6 +91,6 @@ def test_a_drive_logs_the_new_columns(tmp_path):
         assert col in header
     rows = [r.split(",") for r in (tmp_path / "drive" / "log.csv").read_text(encoding="utf-8").splitlines()]
     i = rows[0].index("x_fuel_mass_cyl1 (mg)")
-    assert sum(1 for r in rows[1:] if len(r) > i and r[i]) >= 5   # every 4th pass, not every 20th
+    assert sum(1 for r in rows[1:] if len(r) > i and r[i]) >= 5
     doc = json.loads((tmp_path / "drive" / "report.json").read_text(encoding="utf-8"))
     assert doc

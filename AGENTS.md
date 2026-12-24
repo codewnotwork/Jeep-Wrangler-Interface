@@ -67,7 +67,7 @@ truck says it supports but answered with "no data" (0xFFFF), so treat them as un
 The idle segment is warm, settled idle with the foot off the pedal, and the cruise segment
 leaves out coasting (fuel cut sends every O2 sensor to 0 V). On this truck the catalyst
 temperatures are the PCM's estimate (both banks identical), not sensor readings.
-`drive` holds the per-drive numbers the Drive history chart compares (mpg estimate, warm-up
+`drive` holds the per-drive numbers the Drive history chart compares (mpg, warm-up
 minutes and fuel share, idle and cruise long-term fuel correction, idle rpm spread), and
 `cranking` the battery check (null unless the recording began with the engine off). Mode 06
 results carry `checks` (what the test is for), `result` (the PCM's pass/FAIL with the value
@@ -84,6 +84,11 @@ first trans reading next to intake air and coolant on a cold-soak start (the sca
 trims, `coast_mph_s` and `trans_max_f` for the Drive history charts.
 
 **In-Jeep logger drives** start at key on (engine off), so `cranking` is filled on the Pi too.
+`sampling` in the report says whether the standard readings were asked for six per request or one
+by one on that drive (tried at the start of each), and how many rows per second came of it.
+`pi_health` in `pi-drive.json` sums up `pi-health.jsonl`: the Pi's temperature, low-voltage flags,
+adapter resets, restarts and the logger's messages during the drive. An `end_reason` of "key off"
+can follow a dead engine: once rpm has read 0 for 2 s, a speed from before that is ignored.
 The Pi's green light: solid = reading codes (wait), blink code 13 (1 long, 3 short) = ready to
 crank, heartbeat = recording. A crank that knocked the adapter out shows `lost_contact_s` in
 `cranking` (its `cranking_min_v` may be null) and gaps in `crank_contact_gaps`. After more than
@@ -192,15 +197,20 @@ with a dedicated flash tool, both outside this project.
 
 ## Playbook: fuel economy
 
-The owner's main goal is better fuel economy. `report --duration` gives an estimated mpg
-split by speed band. Before comparing anything:
+The owner's main goal is better fuel economy. `fuel_economy` in a recording's `report.json` has
+mpg split by speed band. `source` says where the fuel comes from: "pcm" is the PCM's own fuel mass
+per injection (22 0255), used as it is (owner's choice 12/2026: no correction factor); "estimate" is
+worked out from air flow, for older drives, the Trax and `report --duration`. Never compare one with
+the other. The unit of the PCM's number (mg) is inferred; `air_flow_estimate_gallons` beside it and
+a tank of gas are the checks. `fuel_status` in log.csv is the PCM's open/closed loop code
+(1 open loop cold, 2 closed, 4 open loop for load or fuel cut on deceleration, 8 and 16 faults), and
+`fuel_cut_s` the time the fuel mass read zero with the engine turning. Before comparing anything:
 
 1. Set `--speed-factor` from a GPS check at a steady 60 mph. The truck is on the factory
    size, 255/70R18 (32.1 in, 647 revolutions per mile), and its cruise rpm in overdrive
    (about 1,930 at 69 mph) fits a 3.73 axle with them, so expect a factor close to 1.0.
    The axle tag on the rear diff cover would confirm the ratio.
-2. Set `--fuel-factor` from one tank: pump gallons divided by the sum of estimated gallons.
-3. Compare like with like: same route, warm engine, similar weather. Look at the share of
+2. Compare like with like: same route, warm engine, similar weather. Look at the share of
    fuel burned while stopped, fuel trims, coolant temperature reaching 90 °C (a thermostat
    stuck open costs mileage), and upstream O2 sensor switching.
 
@@ -215,13 +225,20 @@ Folders named `<date> <time> jeep drive` in `Documents/jeep-data` were recorded 
 Raspberry Pi logger (see `docs/raspberry-pi.md`), not by the laptop. Read them like any
 other recording: `report.md`, then `report.json`. `pi-drive.json` says why the recording
 ended. `"recovered": true` means power was cut mid-drive, so the report was built from
-the log alone, without codes, readiness or a vehicle snapshot.
+the log alone, without codes, readiness or a vehicle snapshot. `drive-notes.txt`, when there, is
+what the owner wrote about that drive.
+
+Start with two tables in the data folder. `all-drives.csv` has one row per recording, oldest
+first, in US units: mpg and `mpg_from`, trims, voltages, codes and how it ended. A blank cell was
+not measured or not read; "none" under the codes means read and empty (in drives from before
+2026-12-24 a failed read could also be saved as empty). `repair-log.csv` is what was done to
+the car, so compare drives before and after its dates. The owner writes it; don't change it.
 
 ## Hidden engine data (item watch and decoder)
 
 The survey found about 1,800 service-22 items in the engine computer (plus about 100
 service-21 items and the ABS module's 21 items) without saying what they are. On every
-normal drive the Pi reads three of them per pass, right after the standard readings
+normal drive the Pi reads ten of them per pass until each has been screened, then three, right after the standard readings
 (`itemwatch.py`), and writes each answer to `items.csv` in the drive folder:
 `elapsed_s,module,item,raw`, where `elapsed_s` is the same string as that pass's row in
 `log.csv`. `report.json` → `item_watch` counts what was read. On the Pi each item moves

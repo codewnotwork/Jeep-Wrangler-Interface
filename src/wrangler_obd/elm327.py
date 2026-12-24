@@ -7,7 +7,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 
 from . import dtc as dtc_mod
-from . import mode06
+from . import mode06, vehicles
 from .pids import PIDS, PIDS_BY_NUMBER, Pid, decode_fuel_system, decode_monitor_status, decode_supported
 from .transport import Transport, TransportError
 
@@ -28,8 +28,11 @@ _NOT_ANSWERED = {"STOPPED", "?"}
 _RESETS = ("LVRESET", "ELM327V")
 _ERRORS = ("UNABLETOCONNECT", "BUSERROR", "CANERROR", "BUSINIT:...ERROR", "FBERROR", "DATAERROR", "BUFFERFULL")
 
-#: Protocol settings tried in order by ``connect``: automatic, then each CAN variant.
-CONNECT_PROTOCOLS = ("0", "6", "7", "8", "9")
+#: Tried in order by ``connect(search=True)``: automatic, then each CAN variant. Normally only the
+#: car's own setting is used (``vehicles.Vehicle.can_protocol``).
+SEARCH_PROTOCOLS = ("0", "6", "7", "8", "9")
+#: Times the first request is sent on the car's own setting: a garbled answer is not a silent car.
+CONNECT_TRIES = 2
 
 PROTOCOLS = {
     "0": "Automatic",
@@ -56,6 +59,8 @@ TRANSMISSION = 0x7E1
 STRAY_WAIT_S = 2.0
 #: Times to ask for one part of the list of supported readings before giving up on it.
 LIST_TRIES = 3
+#: Readings that fit in one request: the service and six numbers are one CAN frame.
+GROUP_MAX = 6
 #: Times to ask for codes or the light when a computer that should answer doesn't.
 ASK_TRIES = 3
 #: A computer that has gone missing this often in a row is no longer waited for.
@@ -330,8 +335,12 @@ class Elm327:
 
     # -- setup -----------------------------------------------------------
 
-    def connect(self) -> None:
-        """Reset the adapter and configure it for parsing, then find the protocol."""
+    def connect(self, search: bool = False) -> None:
+        """Reset the adapter, configure it for parsing, and check that the vehicle answers.
+
+        The CAN setting is the one in the vehicle's profile, so nothing is searched for: a search
+        takes up to a minute when the key is off, and can settle on the wrong setting. ``search``
+        tries them all, for finding out what an unknown car uses."""
         banner = self.command("ATZ", timeout=max(self.timeout, 5.0)).splitlines()
         if not banner:
             raise ElmError("the adapter did not answer the reset")
@@ -341,11 +350,12 @@ class Elm327:
             reply = self.command(cmd)
             if "OK" not in reply:
                 raise ElmError(f"adapter rejected {cmd}: {reply!r}")
-        # Automatic search first, then the CAN settings one by one: some adapters
+        # When searching, automatic comes first, then the CAN settings one by one: some adapters
         # give up on the automatic search with UNABLE TO CONNECT even though the
-        # truck answers on a fixed setting. 6 (11-bit, 500k) is the 2010 JK's.
+        # truck answers on a fixed setting.
+        own = vehicles.current().can_protocol
         tried = []
-        for proto in CONNECT_PROTOCOLS:
+        for proto in SEARCH_PROTOCOLS if search else (own,) * CONNECT_TRIES:
             reply = self.command(f"ATSP{proto}")
             if "OK" not in reply:
                 raise ElmError(f"adapter rejected ATSP{proto}: {reply!r}")
@@ -360,11 +370,11 @@ class Elm327:
             tried.append(f"{'auto' if proto == '0' else proto}: {text}")
         else:
             # One more data point for diagnosis: ask the engine computer by its own address.
-            self.command("ATSP6")
+            self.command(f"ATSP{own}")
             self.command("ATSH7E0")
             raw = self.command("0100", timeout=max(self.timeout, 10.0))
             self.command("ATSH7DF")
-            tried.append("6 to 7E0: " + (" ".join(raw.split())[:40] or "nothing"))
+            tried.append(f"{own} to 7E0: " + (" ".join(raw.split())[:40] or "nothing"))
             try:
                 volts = self.battery_voltage()
             except ElmError:
@@ -390,10 +400,10 @@ class Elm327:
         """Reset the adapter and set it up again on the protocol ``connect`` found, without the search.
 
         For a quick recovery when the adapter has reset itself or garbled a reply (a voltage dip
-        while cranking): the search ``connect`` does can take tens of seconds; this takes about one.
+        while cranking): it doesn't wait for the vehicle to answer.
         Sends only adapter settings, nothing to the truck."""
         self.command("ATZ", timeout=max(self.timeout, 5.0))
-        for cmd in ("ATD", "ATE0", "ATL0", "ATS0", "ATH0", f"ATSP{self.protocol_code or '6'}"):
+        for cmd in ("ATD", "ATE0", "ATL0", "ATS0", "ATH0", f"ATSP{self.protocol_code or vehicles.current().can_protocol}"):
             reply = self.command(cmd)
             if "OK" not in reply:
                 raise ElmError(f"adapter rejected {cmd}: {reply!r}")
@@ -505,6 +515,32 @@ class Elm327:
                     return None  # the PCM answered with its "not available" value
                 return Reading(pid, pid.decode(data))
         return None
+
+    def read_group(self, keys: list[str], suffix: str | None = None) -> dict[str, Reading | None]:
+        """Several readings (up to ``GROUP_MAX``) in one request, which CAN allows.
+
+        A reading the answer leaves out is missing from the result; None means the PCM's "not
+        available" value. ``ElmError`` when the answer is damaged or not laid out as it should be:
+        the bytes only make sense when every one of them is accounted for."""
+        wanted = {PIDS[k].pid: PIDS[k] for k in keys}
+        cmd = "01" + "".join(f"{n:02X}" for n in wanted)
+        got = self._query(cmd + (("1" if self.fast else "") if suffix is None else suffix))
+        if got.cut or got.mixed:  # two computers' frames in between each other: whose is whose is a guess
+            raise ElmError(f"the answer to {cmd} was {'cut off' if got.cut else 'mixed with another'}")
+        out: dict[str, Reading | None] = {}
+        for m in got.messages:
+            if not m or m[0] != 0x41:
+                continue
+            i = 1
+            while i < len(m):
+                pid = wanted.get(m[i])
+                if pid is None or i + 1 + pid.nbytes > len(m):
+                    raise ElmError(f"the answer to {cmd} could not be told apart")
+                data = m[i + 1 : i + 1 + pid.nbytes]
+                # With two computers the first one that has it counts, as in ``read_pid``.
+                out.setdefault(pid.key, None if pid.is_no_data(data) else Reading(pid, pid.decode(data)))
+                i += 1 + pid.nbytes
+        return out
 
     def read_pids(self, keys: list[str]) -> dict[str, Reading]:
         supported = self.supported_pids()

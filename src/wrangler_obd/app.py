@@ -26,7 +26,7 @@ from importlib import resources
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-from . import cli, decoder, drives, economy, pisetup, receiver, updater, vehicles
+from . import cli, decoder, drives, economy, logbook, pisetup, receiver, updater, vehicles
 from .elm327 import Elm327, ElmError
 from .monitor import Monitor
 from .simulator import SimulatedTransport
@@ -537,6 +537,18 @@ class App:
 
     # -- files ---------------------------------------------------------------
 
+    def history(self) -> list[dict]:
+        """The drives for the charts; brings ``all-drives.csv`` up to date from the same reading."""
+        found = drives.recordings(self.data_dir)
+        logbook.update_all_drives(self.data_dir, found)
+        return [{**row, "drive_notes": logbook.read_notes(self.data_dir / row["folder"])}
+                for row in drives.history(self.data_dir, found)]
+
+    def save_notes(self, folder, text) -> str:
+        kept = logbook.save_notes(self.data_dir, folder, text)
+        threading.Thread(target=logbook.update_all_drives, args=(self.data_dir,), daemon=True).start()
+        return kept
+
     def make_zip(self) -> Path:
         stamp = f"{datetime.now():%Y-%m-%d %H%M}"
         target = self.data_dir.parent / f"{self.data_dir.name} {stamp}"
@@ -606,7 +618,9 @@ class Handler(BaseHTTPRequestHandler):
         if url.path == "/api/version":
             return self._json(self.app.version())
         if url.path == "/api/history":
-            return self._json(drives.history(self.app.data_dir))
+            return self._json(self.app.history())
+        if url.path == "/api/repairs":
+            return self._json(logbook.repairs(self.app.data_dir))
         if url.path == "/api/live":
             return self._json(self.app.live())
         if url.path == "/api/pi":
@@ -670,6 +684,10 @@ class Handler(BaseHTTPRequestHandler):
                 set_autostart(bool(body.get("on")))
                 if body.get("on"):
                     app.start_receiver()
+            elif path == "/api/notes":
+                return self._json({"notes": app.save_notes(body.get("folder"), body.get("notes"))})
+            elif path == "/api/repairs":
+                return self._json(logbook.add_repair(app.data_dir, body.get("date"), body.get("odometer"), body.get("work")))
             elif path == "/api/zip":
                 z = app.make_zip()
                 try:

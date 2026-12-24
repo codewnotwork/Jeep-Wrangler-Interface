@@ -30,7 +30,7 @@ def _open(args: argparse.Namespace) -> Elm327:
     else:
         raise SystemExit("choose an adapter: --port /dev/ttyUSB0, --tcp 192.168.0.10:35000, or --sim")
     elm = Elm327(transport, timeout=args.timeout)
-    elm.connect()
+    elm.connect(search=args.search_protocol)
     return elm
 
 
@@ -164,7 +164,7 @@ def cmd_report(elm: Elm327, args: argparse.Namespace) -> None:
             except KeyboardInterrupt:
                 pass
         summary = report_mod.summarize_log(timed, time.monotonic() - start)
-        mpg = economy.summarize(timed, speed_factor, args.fuel_factor)
+        mpg = economy.summarize(timed, speed_factor)
     data = report_mod.build_report(elm, summary, log_name, notes=args.notes or "", fuel_economy=mpg)
     for name, text in (("report.json", report_mod.to_json(data)), ("report.md", report_mod.to_markdown(data))):
         with open(os.path.join(args.out, name), "w", encoding="utf-8") as fh:
@@ -304,6 +304,8 @@ def build_parser() -> argparse.ArgumentParser:
     conn.add_argument("--baud", type=int, help="serial baud rate (default: auto-detect)")
     conn.add_argument("--tcp", help="Wi-Fi ELM327 host[:port], e.g. 192.168.0.10:35000")
     conn.add_argument("--sim", action="store_true", help="use the built-in simulator instead of a real adapter")
+    conn.add_argument("--search-protocol", action="store_true",
+                      help="try every CAN setting instead of the car's own (for a car that does not answer)")
     conn.add_argument("--timeout", type=float, default=5.0, help="seconds to wait for each reply")
     parser.add_argument("--metric", action="store_true", help="show °C, km/h, kPa instead of US units")
     parser.add_argument("--vehicle", choices=sorted(vehicles.VEHICLES), default=vehicles.DEFAULT,
@@ -330,8 +332,6 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--tire-calibrated", type=float, help="tire diameter the truck's computer is set up for, in inches")
     p.add_argument("--speed-factor", type=float,
                    help="true speed divided by the speed the truck reports (from a GPS check); overrides --tire")
-    p.add_argument("--fuel-factor", type=float, default=1.0,
-                   help="gallons at the pump divided by gallons this tool estimated, from a fill-up check")
     p = sub.add_parser("idle", help="idle check: find small RPM stumbles and which cylinder or bank is behind them")
     p.add_argument("--out", required=True, help="folder to write idle-report.md, idle-report.json and idle-log.csv into")
     p.add_argument("--duration", type=float, default=180, help="seconds to sample (default 180)")

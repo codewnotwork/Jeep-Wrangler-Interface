@@ -37,6 +37,7 @@ import csv
 import json
 import logging
 import os
+import statistics
 import threading
 import time
 from collections import deque
@@ -45,7 +46,7 @@ from pathlib import Path
 from typing import Callable
 
 from . import battery, checks, drives, durable, economy, extras, itemwatch, report
-from .elm327 import DtcReport, Elm327, ElmError
+from .elm327 import GROUP_MAX, DtcReport, Elm327, ElmError
 from .pids import PIDS, to_imperial
 from .transport import TransportError
 
@@ -57,9 +58,11 @@ MIN_INTERVAL_S = 0.05
 SELF_TEST_S = 600.0         #: Mode 06 and readiness are read again this long after the last time, once stopped...
 SELF_TEST_LATEST_S = 900.0  #: ...and at the latest after this long, moving or not
 SELF_TEST_RETRY_S = 60.0    #: no answer: try again after this long
+GROUP_TRIES, GROUP_RETRY_S = 3, 60.0  #: how often six readings in one request are tried before single ones stay
 FAILS_IN_A_ROW = 3          #: a request that fails this often in a row, while others are answered, is left alone...
 REST_S = (60.0, 120.0, 300.0, 600.0)  #: ...for this long, longer each time it still fails after that
 STALL_FOCUS_S = 20.0        #: this long after the engine stopped only rpm and voltage are read, to catch the next crank
+ENGINE_STOPPED_S = 2.0      #: 0 rpm this long: the engine has stopped, not just a missed reading
 CODE_REREADS = 5            #: times to try again for codes that could not be read
 ITEM_DROPS_MAX = 3          #: the hidden items are left alone after costing the adapter's answer this often in a row
 
@@ -71,6 +74,84 @@ SELF_TESTS_FILE = "self-tests.jsonl"
 log = logging.getLogger(__name__)
 
 
+class Grouping:
+    """Whether this truck's standard readings are asked for six at a time or one by one.
+
+    Tried at the start of a drive on real readings: six in one request are used when all six come back
+    whole and sooner than six single requests. One damaged answer could spoil that for a whole drive,
+    so it is tried ``GROUP_TRIES`` times, ``GROUP_RETRY_S`` apart, before it stays with single
+    requests. A group that fails later is read one by one for a while."""
+
+    def __init__(self) -> None:
+        self.suffix: str | None = None  #: None: single requests
+        self.tries = 0
+        self.next_try = 0.0
+        self.failures = 0
+        self.faults = Faults()
+        self.alone: set[str] = set()    #: readings the truck lists but doesn't give, asked for singly
+        self.info: dict = {"readings_per_request": 1, "why": "not tried"}
+
+    @property
+    def on(self) -> bool:
+        return self.suffix is not None
+
+    def due(self, t: float) -> bool:
+        return not self.on and self.tries < GROUP_TRIES and t >= self.next_try
+
+    def test(self, elm: Elm327, keys: list[str], t: float) -> None:
+        self.tries += 1
+        self.next_try = t + GROUP_RETRY_S
+        keys = keys[:GROUP_MAX]
+        self.info = {"readings_per_request": 1, "tested_at_s": round(t, 1), "tested_with": list(keys)}
+        try:
+            self._test(elm, keys)
+        except (ElmError, TransportError) as exc:
+            self.info["why"] = str(exc)
+            raise
+
+    def _test(self, elm: Elm327, keys: list[str]) -> None:
+        began = time.monotonic()
+        answered = [k for k in keys if elm.read_pid(k) is not None]
+        single_s = time.monotonic() - began
+        self.info["single_ms"] = round(single_s * 1000)
+        if len(answered) < len(keys):
+            self.info["why"] = "not every reading of the test answered on its own"
+            return
+        for suffix in ("1", ""):  # with and without telling the adapter to wait for just one reply
+            began = time.monotonic()
+            try:
+                got = elm.read_group(keys, suffix)
+            except ElmError as exc:
+                self.info["why"] = str(exc)
+                continue
+            except TransportError:
+                self.tries = GROUP_TRIES  # it silenced the adapter, which costs seconds: not again
+                raise
+            group_s = time.monotonic() - began
+            self.info["group_ms"] = round(group_s * 1000)
+            missing = [k for k in keys if got.get(k) is None]
+            if missing:
+                self.info["why"] = f"the grouped answer left out {', '.join(missing)}"
+            elif group_s >= single_s:
+                self.info["why"] = "the grouped request was not faster"
+            else:
+                self.suffix = suffix
+                self.info.update(readings_per_request=len(keys), why="the grouped answer was whole and faster")
+                return
+
+    def usable(self, group: list[str], t: float) -> bool:
+        return self.on and len(group) > 1 and not self.faults.resting(" ".join(group), t)
+
+    def ok(self, group: list[str]) -> None:
+        self.faults.ok(" ".join(group))
+
+    def failed(self, group: list[str], t: float, exc: BaseException) -> None:
+        self.failures += 1
+        # One that silences the adapter costs seconds each time: read these one by one at once.
+        self.faults.failed(" ".join(group), t, exc, at_once=isinstance(exc, TransportError))
+        self.info["last_failure"] = {"at_s": round(t, 1), "error": str(exc)[:200]}
+
+
 class Faults:
     """Requests that fail while the truck answers others. After a few failures in a row one rests for
     a while, so a single bad item costs neither the recording nor much of its time."""
@@ -78,12 +159,12 @@ class Faults:
     def __init__(self) -> None:
         self._seen: dict[str, dict] = {}
 
-    def failed(self, key: str, t: float, exc: BaseException) -> None:
+    def failed(self, key: str, t: float, exc: BaseException, at_once: bool = False) -> None:
         f = self._seen.setdefault(key, {"failures": 0, "row": 0, "rests": 0, "until": 0.0, "first_s": round(t, 1)})
         f["failures"] += 1
         f["row"] += 1
         f["last_s"], f["error"] = round(t, 1), str(exc)
-        if f["row"] >= FAILS_IN_A_ROW:
+        if at_once or f["row"] >= FAILS_IN_A_ROW:
             f["until"] = t + REST_S[min(f["rests"], len(REST_S) - 1)]
             f["rests"] += 1
 
@@ -136,6 +217,9 @@ class Monitor:
         self._item_drops = 0
         #: Requests that fail while the truck answers others.
         self.faults = Faults()
+        #: Six standard readings in one request, where the truck takes it.
+        self.grouping = Grouping()
+        self._woke: dict[int, float] = {}  #: when each module was last sent tester present
         #: The request that silenced the adapter: counted against it once the truck answers again.
         self._suspect: tuple[str, float, BaseException] | None = None
         #: When the truck stopped answering for good (a key off looks like this too).
@@ -227,6 +311,18 @@ class Monitor:
         read, a Mode 06 read during the drive, a gap in contact) says nothing about the engine."""
         since = self._off_since
         return 0.0 if since is None else self._last_t - since
+
+    def last_readings(self) -> dict[str, float]:
+        """The newest value of each reading in the last 10 s of the recording.
+
+        Once the engine has been off for a couple of seconds, only what was read since it stopped:
+        rpm is read alone then, and a speed from before would look like a truck still moving."""
+        since = self._off_since if self.engine_off_for_s >= ENGINE_STOPPED_S else None
+        last: dict[str, float] = {}
+        for t, values in self.window(10):
+            if since is None or t >= since:
+                last.update(values)
+        return last
 
     @property
     def ready_to_crank(self) -> bool:
@@ -322,7 +418,9 @@ class Monitor:
                 e, failed = todo[0], None
                 try:
                     with self.elm.ecu(module, reply):
-                        extras.wake(self.elm)
+                        if now - self._woke.get(module, float("-inf")) > extras.WAKE_EVERY_S:
+                            extras.wake(self.elm)
+                            self._woke[module] = now
                         while todo:
                             e = todo.pop(0)
                             data = self.elm.read_data(e.service, e.ident)
@@ -345,9 +443,15 @@ class Monitor:
         """The standard readings, engine speed first: while that answers the truck is there, and any
         other one that fails is only left out of this pass."""
         values: dict[str, float] = {}
-        for key in sorted(wanted, key=lambda k: k != "rpm"):
-            if self.faults.resting(key, tick):
-                continue
+        keys = [k for k in sorted(wanted, key=lambda k: k != "rpm") if not self.faults.resting(k, tick)]
+        if len(keys) > 1 and self.crank.done and self.grouping.due(tick):
+            self.grouping.test(self.elm, keys, tick)
+        left_out: dict[str, list[str]] = {}
+        if self.grouping.on and len(keys) > 1:
+            keys = self._read_grouped(keys, values, tick, left_out)
+        for key in keys:
+            if key != "rpm" and self.faults.resting(key, tick):
+                continue  # rpm answered just now, which made the last failure this one's own
             try:
                 reading = self.elm.read_pid(key)
             except ElmError as exc:
@@ -359,12 +463,56 @@ class Monitor:
                 if key != "rpm":
                     self._suspect = (key, tick, exc)
                 raise
+            if key in left_out:
+                if reading is None:
+                    self.grouping.alone.add(key)  # it isn't the group's fault
+                else:
+                    self.grouping.failed(left_out[key], tick, ElmError(f"the answer left out {key}"))
             if reading is not None:
                 values[key] = reading.value
                 if key == "rpm":
                     self._engine_speed_answered(tick)
             self.faults.ok(key)
         return values
+
+    def _read_grouped(self, keys: list[str], values: dict[str, float], tick: float,
+                      left_out: dict[str, list[str]]) -> list[str]:
+        """Read ``keys`` six to a request into ``values``. Returns the ones still to be asked for
+        singly; ``left_out`` gets those a whole answer didn't have, with their group."""
+        left = [k for k in keys if k in self.grouping.alone]
+        keys = [k for k in keys if k not in self.grouping.alone]
+        for i in range(0, len(keys), GROUP_MAX):
+            group = keys[i : i + GROUP_MAX]
+            if not self.grouping.usable(group, tick):
+                left += group
+                continue
+            try:
+                got = self.elm.read_group(group, self.grouping.suffix)
+            except ElmError as exc:
+                if group[0] == "rpm":
+                    # Whether the truck is there at all is for a single rpm request to say, first.
+                    if not self._truck_answers():
+                        raise
+                self.grouping.failed(group, tick, exc)
+                left += group
+                continue
+            except TransportError as exc:
+                self.grouping.failed(group, tick, exc)
+                raise
+            missing = [k for k in group if k not in got]
+            if missing:
+                # Bytes lost on the way can look like this too, so none of it counts.
+                left += group
+                left_out.update(dict.fromkeys(missing, group))
+                continue
+            self.grouping.ok(group)
+            for key, reading in got.items():
+                if reading is not None:
+                    values[key] = reading.value
+                self.faults.ok(key)
+            if "rpm" in values and group[0] == "rpm":
+                self._engine_speed_answered(tick)
+        return sorted(left, key=lambda k: k != "rpm")
 
     def _engine_speed_answered(self, tick: float) -> None:
         if self._lost_at is not None:
@@ -756,6 +904,7 @@ class Monitor:
     def _back_in_contact(self, tick: float) -> None:
         start, cranking = self._lost_at, self._awaiting_crank()
         self._lost_at = None
+        self._woke.clear()
         gap = {"from_s": round(start, 1), "to_s": round(tick, 1)}
         (self.crank_gaps if cranking else self.contact_gaps).append(gap)
         if cranking:
@@ -810,6 +959,14 @@ class Monitor:
                 data = whole if len(whole) > len(data) else data
         return data
 
+    def _sampling(self, data: list[tuple[float, dict[str, float]]]) -> dict:
+        """How the standard readings were asked for, and how often a row was written."""
+        steps = [b - a for (a, v), (b, _) in zip(data, data[1:]) if v.get("rpm", 0) >= battery.RUNNING_RPM and b > a]
+        middle = statistics.median(steps) if steps else None
+        return {**self.grouping.info, "group_failures": self.grouping.failures,
+                "rows_per_s": round(self.count / self.recorded_s, 2) if self.recorded_s > 0 else None,
+                "median_row_s_running": None if middle is None else round(middle, 3)}
+
     def _save(self) -> None:
         data = self._whole_log()
         if not data and not self.voltage_trace:
@@ -848,6 +1005,7 @@ class Monitor:
             doc["snapshot_source"] = "last recorded values"
         seen = {k for _, values in data for k in values}
         doc["not_reported"] = [{"key": c["key"], "name": c["name"]} for c in self.catalog if c["key"] not in seen]
+        doc["sampling"] = self._sampling(data)
         if self.tires:
             doc["tire_correction"] = {**self.tires, "speed_factor": round(self.speed_factor, 4)}
         doc["code_checks"] = {"every_s": CODE_CHECK_S, "checks": self.code_checks, "changes": self.code_events}

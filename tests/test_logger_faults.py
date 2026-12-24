@@ -306,7 +306,8 @@ def test_one_bad_answer_does_not_split_a_drive(tmp_path, bad):
     lg, vehicle = logger_for(tmp_path)
     transport = GlitchTransport(vehicle)
     lg.open_elm = lambda: Elm327(transport)
-    _run(lg, 7, (3, lambda: transport.bad.append(bad)))
+    # Two in a row: after one, a grouped request is followed by a single one, and nothing is missed.
+    _run(lg, 7, (3, lambda: transport.bad.extend([bad] * (2 if bad else 1))))
     (folder,) = _drives(lg)
     doc, meta = _crank_doc(folder)
     assert meta["end_reason"] == "logger stopped" and meta["duration_s"] > 4 and meta["error"] is None

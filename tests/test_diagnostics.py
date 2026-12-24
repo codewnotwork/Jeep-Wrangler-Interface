@@ -264,8 +264,7 @@ def test_fuel_economy():
     assert e["mpg"] < e["by_speed"]["over 55 mph"]["mpg"]
     bigger = economy.summarize(samples, speed_factor=1.03125)
     assert bigger["mpg"] == pytest.approx(e["mpg"] * 1.03125, rel=0.01)
-    thirsty = economy.summarize(samples, fuel_factor=1.1)
-    assert thirsty["fuel_gallons"] == pytest.approx(e["fuel_gallons"] * 1.1, rel=0.01)
+    assert e["source"] == "estimate" and e["is_estimate"] and "fuel_factor" not in e
     assert economy.summarize([(0.0, {"rpm": 700.0})]) is None
     assert "mpg" in "\n".join(economy.to_markdown(e))
 

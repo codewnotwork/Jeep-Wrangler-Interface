@@ -51,6 +51,7 @@ STILL_DRIVES = 2      #: ... on this many drives: the item is "still"
 MAX_FAILS = 3         #: this many failed reads in a row: dropped
 STILL_EVERY = 20      #: one still item is re-read every this many passes
 SAVE_EVERY_S = 60.0   #: the state is saved this often during a drive (and at the end)
+SCREENED_PER_PASS = 3  #: once every item has been looked at, this many per pass: the drive's own log goes faster
 WAKE_EVERY_S = survey.WAKE_EVERY_S
 SLOW_NRC = 0x78       #: "busy, answer coming"
 
@@ -246,7 +247,7 @@ class ItemWatch:
 
         Half the places go to items still being screened (never read first, then the ones read
         least, not yet this drive), half to items that have been seen to change (the one read
-        longest ago first). Every ``still_every`` passes one place goes to a still item.
+        longest ago first). With none left to screen only ``SCREENED_PER_PASS`` are read. Every ``still_every`` passes one place goes to a still item.
         """
         items = self.state["items"]
         screen, moving, still = [], [], []
@@ -258,7 +259,7 @@ class ItemWatch:
                 moving.append(k)
             elif s == "still":
                 still.append(k)
-        n = self.per_pass
+        n = self.per_pass if screen else min(self.per_pass, SCREENED_PER_PASS)
         want_still = 1 if still and n > 1 and self.passes % self.still_every == 0 else 0
         share = n - want_still
         n_screen = (share + 1) // 2 if screen and moving else (share if screen else 0)

@@ -83,7 +83,7 @@ def test_falls_back_to_fixed_can_protocol():
     t = SimulatedTransport()
     t.auto_search_fails = True
     e = Elm327(t)
-    e.connect()
+    e.connect(search=True)
     assert t.protocol == "6"
     assert e.read_pid("rpm") is not None
 

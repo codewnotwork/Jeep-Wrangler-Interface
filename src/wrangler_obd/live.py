@@ -388,6 +388,7 @@ def serve(console: Console, path: str = SOCKET, idle_s: float = IDLE_S, max_s: f
 
 
 def open_adapter(cfg: dict):
+    from . import vehicles
     from .carlogger import find_adapter
     from .elm327 import Elm327, ElmError
     from .transport import SerialTransport, TransportError
@@ -403,7 +404,7 @@ def open_adapter(cfg: dict):
         note = f"connected: {elm.version}, {elm.protocol}"
     except ElmError as exc:
         # Engine off or key off: the adapter still works for AT commands.
-        elm.command("ATSP6")
+        elm.command(f"ATSP{vehicles.current().can_protocol}")
         note = f"adapter ready ({elm.version}), but the truck did not answer yet: {exc}"
     return elm, note
 

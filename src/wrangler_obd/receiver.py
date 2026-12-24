@@ -32,7 +32,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlparse
 
-from . import sync, vehicles
+from . import logbook, sync, vehicles
 
 PAIRING_FILE = "pi-pairing.json"
 STATUS_FILE = "pi-status.json"
@@ -189,7 +189,9 @@ class Receiver:
             index[drive] = target.name
             _write_json(self.data_dir / INDEX_FILE, index)
             self.awake.poke()
-            return target.name
+        # Beside the answer, so the Pi isn't kept waiting: it may be running on its own battery.
+        threading.Thread(target=logbook.update_all_drives, args=(self.data_dir,), daemon=True).start()
+        return target.name
 
     def _folder_name(self, meta: dict) -> str:
         try:
@@ -464,6 +466,7 @@ def received_drives(data_dir: Path | None = None, limit: int = 50, label: str | 
             "code_changes": len((doc.get("code_checks") or {}).get("changes") or []),
             "check_engine_light_on": doc.get("check_engine_light_on"),
             "has_report": (folder / "report.md").is_file(),
+            "drive_notes": logbook.read_notes(folder),
         })
     return out
 
