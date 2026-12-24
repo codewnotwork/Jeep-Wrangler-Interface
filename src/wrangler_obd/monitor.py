@@ -20,7 +20,11 @@ does not.
 
 A recording begun at key on also keeps every voltage reading taken until the
 engine runs (``voltage.csv``), and one whose engine never ran is reported as
-"key on, no start" (``battery.no_start``).
+"key on, no start" (``battery.no_start``). When the engine stops during the
+recording (a stall), the voltage is watched again, so the next start is measured too.
+
+One request that keeps failing while the truck still answers others is left
+alone for a while (``Faults``) instead of ending the recording; the report lists it.
 
 Every elapsed time is measured with the monotonic clock. The wall clock only
 stamps the rows: on the Pi it can be corrected by hours when it joins the
@@ -41,7 +45,7 @@ from pathlib import Path
 from typing import Callable
 
 from . import battery, checks, drives, durable, economy, extras, itemwatch, report
-from .elm327 import Elm327, ElmError
+from .elm327 import DtcReport, Elm327, ElmError
 from .pids import PIDS, to_imperial
 from .transport import TransportError
 
@@ -53,12 +57,48 @@ MIN_INTERVAL_S = 0.05
 SELF_TEST_S = 600.0         #: Mode 06 and readiness are read again this long after the last time, once stopped...
 SELF_TEST_LATEST_S = 900.0  #: ...and at the latest after this long, moving or not
 SELF_TEST_RETRY_S = 60.0    #: no answer: try again after this long
+FAILS_IN_A_ROW = 3          #: a request that fails this often in a row, while others are answered, is left alone...
+REST_S = (60.0, 120.0, 300.0, 600.0)  #: ...for this long, longer each time it still fails after that
+STALL_FOCUS_S = 20.0        #: this long after the engine stopped only rpm and voltage are read, to catch the next crank
+CODE_REREADS = 5            #: times to try again for codes that could not be read
 ITEM_DROPS_MAX = 3          #: the hidden items are left alone after costing the adapter's answer this often in a row
+
+CODES, SELF_TESTS = "codes", "self_tests"  #: names in ``Faults`` for what is not a reading
 
 VOLTAGE_FILE = "voltage.csv"
 SELF_TESTS_FILE = "self-tests.jsonl"
 
 log = logging.getLogger(__name__)
+
+
+class Faults:
+    """Requests that fail while the truck answers others. After a few failures in a row one rests for
+    a while, so a single bad item costs neither the recording nor much of its time."""
+
+    def __init__(self) -> None:
+        self._seen: dict[str, dict] = {}
+
+    def failed(self, key: str, t: float, exc: BaseException) -> None:
+        f = self._seen.setdefault(key, {"failures": 0, "row": 0, "rests": 0, "until": 0.0, "first_s": round(t, 1)})
+        f["failures"] += 1
+        f["row"] += 1
+        f["last_s"], f["error"] = round(t, 1), str(exc)
+        if f["row"] >= FAILS_IN_A_ROW:
+            f["until"] = t + REST_S[min(f["rests"], len(REST_S) - 1)]
+            f["rests"] += 1
+
+    def ok(self, key: str) -> None:
+        f = self._seen.get(key)
+        if f is not None:
+            f["row"] = f["rests"] = 0
+
+    def resting(self, key: str, t: float) -> bool:
+        f = self._seen.get(key)
+        return f is not None and t < f["until"]
+
+    def summary(self, names: dict[str, str]) -> list[dict]:
+        return [{"key": k, "name": names.get(k, k), **{x: f[x] for x in ("failures", "first_s", "last_s", "error")}}
+                for k, f in self._seen.items()]
 
 
 class Monitor:
@@ -94,6 +134,14 @@ class Monitor:
         self._failed_at = 0.0                #: when that reading failed (a timeout takes seconds itself)
         self._misses = 0
         self._item_drops = 0
+        #: Requests that fail while the truck answers others.
+        self.faults = Faults()
+        #: The request that silenced the adapter: counted against it once the truck answers again.
+        self._suspect: tuple[str, float, BaseException] | None = None
+        #: When the truck stopped answering for good (a key off looks like this too).
+        self.contact_lost_at: float | None = None
+        #: When the engine stopped during the recording, while a new start is watched for.
+        self._stopped_at: float | None = None
         #: Each gap in contact during the crank: {"from_s", "to_s"} (to_s None if it never came back).
         self.crank_gaps: list[dict] = []
         #: The same for gaps with the engine running.
@@ -110,6 +158,8 @@ class Monitor:
         self.code_checks = 0
         self.code_events: list[dict] = []
         self._code_state: tuple | None = None
+        self._unread_event: dict | None = None  #: a change whose codes could not be read yet
+        self._rereads = 0
         self._codes_csv = None
         #: Mode 06 and readiness as read again during the recording (``report.self_test_reading``).
         self.self_tests: list[dict] = []
@@ -131,6 +181,8 @@ class Monitor:
         self._ready_at: float | None = None
         self.catalog: list[dict] = []
         self.error: str | None = None
+        #: Set when the logger's own code failed, not the truck or the adapter.
+        self.fault: BaseException | None = None
         #: The error that cut the recording off when the truck stopped answering (key off,
         #: cable out), for the logger to tell those apart. None otherwise.
         self.lost_contact: BaseException | None = None
@@ -179,7 +231,7 @@ class Monitor:
     @property
     def ready_to_crank(self) -> bool:
         """Codes and readiness are read and the voltage is being watched: safe to start the engine."""
-        return self.phase == "recording" and self.crank.watching and self.count > 0
+        return self.phase == "recording" and self.crank.watching and self._stopped_at is None and self.count > 0
 
     def add_marker(self, text: str) -> dict:
         marker = {"t": round(self.clock(), 1), "text": text.strip()[:200] or "Marker"}
@@ -206,15 +258,16 @@ class Monitor:
         self.catalog = [{"key": k, "name": PIDS[k].name, "unit": PIDS[k].unit} for k in keys]
         self.catalog += [{"key": f"x_{e.key}", "name": f"{e.name} (unconfirmed)", "unit": e.unit} for e in found]
         dtcs, status = self.start_info.get("dtcs"), self.start_info.get("status")
-        if dtcs is not None and status is not None:
-            self._code_state = (status.get("mil_on"), status.get("dtc_count"), tuple(dtcs.pending))
+        if status is not None:
+            pending = None if dtcs is None or dtcs.pending is None else tuple(dtcs.pending)
+            self._code_state = (status.get("mil_on"), status.get("dtc_count"), pending)
         self._ready_at = self.clock()
         self.phase = "recording"
         return fast, slow, found
 
     def _supported(self) -> set[int]:
         supported = self.elm.supported_pids()
-        if not supported:
+        if PIDS["rpm"].pid not in supported:  # nothing, or only what the transmission computer has
             raise ElmError("the truck did not say which readings it has")
         return supported
 
@@ -223,7 +276,8 @@ class Monitor:
 
         Someone may crank before the codes are read. While the truck does not answer at all, the
         item waits (up to the ride-through time); an item that fails while the truck does answer
-        gets one more try and is then left out (``ElmError``)."""
+        is tried ``FAILS_IN_A_ROW`` times and is then left out (``ElmError``), also when it is one
+        that never gets any reply (the adapter goes silent, and answers again once set up)."""
         failed = 0
         while True:
             tick = self.clock()
@@ -233,15 +287,16 @@ class Monitor:
             except (ElmError, TransportError) as exc:
                 if not self._ride_limit():
                     raise
-                if isinstance(exc, ElmError) and self._truck_answers():
-                    if self._lost_at is not None:
-                        self._back_in_contact(self.clock())
-                    failed += 1
-                    if failed >= 2:
-                        raise
-                    continue
-                if not self._ride_through(exc, tick):
-                    raise TransportError(str(exc)) from exc  # the truck is gone, not just this item
+                if isinstance(exc, TransportError) or not self._truck_answers():
+                    if not self._ride_through(exc, tick):
+                        raise TransportError(str(exc)) from exc  # the truck is gone, not just this item
+                    if not self._truck_answers():
+                        continue
+                if self._lost_at is not None:
+                    self._back_in_contact(self.clock())
+                failed += 1
+                if failed >= FAILS_IN_A_ROW:
+                    raise ElmError(str(exc)) from exc
                 continue
             if self._lost_at is not None:
                 self._back_in_contact(self.clock())
@@ -257,17 +312,81 @@ class Monitor:
         return rpm is not None
 
     def _read_extras(self, found: list[extras.Extra]) -> dict[str, float]:
+        """The manufacturer readings in ``found`` that answer. One that fails is noted and passed over."""
         values: dict[str, float] = {}
+        now = self.clock()
+        found = [e for e in found if not self.faults.resting(f"x_{e.key}", now)]
         for module, reply in extras.modules(found):
-            with self.elm.ecu(module, reply):
-                extras.wake(self.elm)
-                for e in found:
-                    if (e.module, e.reply) == (module, reply):
-                        data = self.elm.read_data(e.service, e.ident)
-                        value = e.decode(data) if data is not None else None
-                        if value is not None:
-                            values[f"x_{e.key}"] = value
+            todo = [e for e in found if (e.module, e.reply) == (module, reply)]
+            while todo:
+                e, failed = todo[0], None
+                try:
+                    with self.elm.ecu(module, reply):
+                        extras.wake(self.elm)
+                        while todo:
+                            e = todo.pop(0)
+                            data = self.elm.read_data(e.service, e.ident)
+                            value = e.decode(data) if data is not None else None
+                            if value is not None:
+                                values[f"x_{e.key}"] = value
+                            self.faults.ok(f"x_{e.key}")
+                except ElmError as exc:
+                    failed = exc
+                    if todo and todo[0] is e:
+                        todo.pop(0)  # the module itself was refused
+                except TransportError as exc:
+                    self._suspect = (f"x_{e.key}", now, exc)
+                    raise
+                if failed is not None:
+                    self._request_failed(f"x_{e.key}", now, failed)
         return values
+
+    def _read_standard(self, wanted: list[str], tick: float) -> dict[str, float]:
+        """The standard readings, engine speed first: while that answers the truck is there, and any
+        other one that fails is only left out of this pass."""
+        values: dict[str, float] = {}
+        for key in sorted(wanted, key=lambda k: k != "rpm"):
+            if self.faults.resting(key, tick):
+                continue
+            try:
+                reading = self.elm.read_pid(key)
+            except ElmError as exc:
+                if key == "rpm":
+                    raise
+                self._request_failed(key, tick, exc)
+                continue
+            except TransportError as exc:
+                if key != "rpm":
+                    self._suspect = (key, tick, exc)
+                raise
+            if reading is not None:
+                values[key] = reading.value
+                if key == "rpm":
+                    self._engine_speed_answered(tick)
+            self.faults.ok(key)
+        return values
+
+    def _engine_speed_answered(self, tick: float) -> None:
+        if self._lost_at is not None:
+            self._back_in_contact(tick)  # before the crank watch sees the engine run
+        if self._suspect is not None:
+            key, t, exc = self._suspect
+            self._suspect = None
+            self.faults.failed(key, t, exc)
+
+    def _request_failed(self, key: str, t: float, exc: ElmError) -> None:
+        """One request got an error: note it if the truck still answers, else pass the error on."""
+        if not self._truck_answers():
+            raise exc
+        self.faults.failed(key, t, exc)
+
+    def _crank_only(self, tick: float) -> bool:
+        """Read just rpm and the voltage now, so that the second or two of a crank is sampled densely."""
+        if not self.crank.watching or self.count == 0:
+            return False
+        if self._stopped_at is not None:
+            return tick - self._stopped_at < STALL_FOCUS_S
+        return self.crank_focus
 
     def _items_failed(self, exc: Exception) -> None:
         """The hidden-item watch hit a fault of its own: stop it, say why, and keep logging the drive."""
@@ -299,21 +418,27 @@ class Monitor:
                     tick, wall = self.clock(), time.time()
                     full_pass = self.count % SLOW_EVERY == 0
                     wanted = fast + (slow if full_pass else [])
-                    focus = self.crank_focus and self.crank.watching and self.count > 0
-                    if self.crank.watching and (not full_pass or focus) and "rpm" in fast:
+                    focus = self._crank_only(tick)
+                    first_start = self.crank.watching and self._stopped_at is None
+                    if (focus or (first_start and not full_pass)) and "rpm" in fast:
                         # Still watching means the engine hasn't run yet (key on, engine off):
                         # read rpm and voltage as fast as possible
                         # so the dip while cranking isn't missed.
                         wanted = ["rpm"]
                     try:
-                        values = {k: r.value for k, r in self.elm.read_pids(wanted).items()}
+                        values = self._read_standard(wanted, tick)
                         reading_now = extras.due(found, self.count) if found and not focus else []
                         if reading_now:
                             values.update(self._read_extras(reading_now))
                         if self._lost_at is not None:
-                            self._back_in_contact(tick)  # before the crank watch sees the engine run
+                            self._back_in_contact(tick)
+                        if self.crank.done and values.get("rpm", battery.RUNNING_RPM) <= battery.STOPPED_RPM:
+                            self.crank.again(tick)  # the engine stopped: a start from here on is measured too
+                            self._stopped_at = tick
                         if self.crank.watching:
                             self._watch_crank(tick, values.get("rpm"))
+                            if self.crank.done:
+                                self._stopped_at = None
                         # Rounded once here, so the time a browser sends back as "since" matches exactly.
                         t = round(tick, 3)
                         self._note_engine(t, values.get("rpm"))
@@ -337,7 +462,7 @@ class Monitor:
                                 self.items.flush(to_disk=True)
                         # This pass is on the card. What follows is extra: losing the adapter in it
                         # is a gap like any other.
-                        if not self.crank.watching:
+                        if self.crank.done or (self._stopped_at is not None and not focus):
                             self._read_items(t)
                             self._answer_live()
                             if tick - last_codes >= CODE_CHECK_S:
@@ -356,6 +481,7 @@ class Monitor:
             self.lost_contact = exc
             self.error = f"Lost contact with the truck: {exc}"
         except Exception as exc:  # surface anything unexpected on the page
+            self.fault = exc
             self.error = f"Monitoring stopped: {exc!r}"
         finally:
             self.elm.fast = False
@@ -374,6 +500,7 @@ class Monitor:
             try:
                 self._save()
             except Exception as exc:
+                self.fault = self.fault or exc
                 self.error = self.error or f"The log was saved but the report could not be written: {exc!r}"
             self.saving = False
             self._length = self.clock()
@@ -418,40 +545,101 @@ class Monitor:
 
     def _check_codes(self, t: float) -> None:
         """Check engine light, code count and pending codes; on any change, every code and the freeze frame."""
+        if self.faults.resting(CODES, t):
+            return
+        try:
+            self._check_codes_now(t)
+        except TransportError as exc:
+            self._suspect = (CODES, t, exc)
+            raise
+        self.faults.ok(CODES)
+
+    def _check_codes_now(self, t: float) -> None:
         try:
             status = self.elm.monitor_status()
-            pending = self.elm.pending_dtcs()
         except ElmError:
             return  # no answer this time: try again at the next check
         if status is None:
             return
+        try:
+            pending = self.elm.pending_dtcs()
+        except ElmError:
+            pending = None  # not read is not "none": compare with the last list that was read
         self.code_checks += 1
-        state = (status.get("mil_on"), status.get("dtc_count"), tuple(pending))
-        changed = self._code_state is not None and state != self._code_state
+        before = self._code_state
+        known = before[2] if pending is None and before is not None else pending
+        state = (status.get("mil_on"), status.get("dtc_count"), None if known is None else tuple(known))
+        changed = before is not None and (state[:2] != before[:2] or (before[2] is not None and state[2] != before[2]))
         first = self._codes_csv is None
         if first:
             self._codes_csv = open(self.out / "codes.csv", "w", newline="", encoding="utf-8")
             csv.writer(self._codes_csv).writerow(["elapsed_s", "mil_on", "dtc_count", "pending", "changed"])
-        csv.writer(self._codes_csv).writerow([f"{t:.3f}", int(bool(state[0])), state[1], " ".join(pending),
-                                              int(changed)])
+        csv.writer(self._codes_csv).writerow([f"{t:.3f}", int(bool(state[0])), state[1],
+                                              "not read" if pending is None else " ".join(pending), int(changed)])
         self._codes_csv.flush()
         if changed:
-            event: dict = {"t": round(t, 1), "before": {"mil_on": self._code_state[0], "dtc_count": self._code_state[1],
-                                                        "pending": list(self._code_state[2])},
+            event: dict = {"t": round(t, 1), "before": {"mil_on": before[0], "dtc_count": before[1],
+                                                        "pending": None if before[2] is None else list(before[2])},
                            "mil_on": state[0], "dtc_count": state[1]}
+            self.code_events.append(event)
+            self._unread_event, self._rereads = event, 0
+        self._code_state = state
+        if self._unread_event is not None:
+            self._read_event_codes(self._unread_event, t)
+        elif not self.code_events and self._rereads < CODE_REREADS:
+            self._read_missing_start_codes(t)
+
+    def _code_lists(self) -> tuple[tuple[str, Callable], ...]:
+        return (("stored", self.elm.stored_dtcs), ("pending", self.elm.pending_dtcs),
+                ("permanent", self.elm.permanent_dtcs))
+
+    def _read_event_codes(self, event: dict, t: float) -> None:
+        """Every code and the freeze frame for a change just seen. What could not be read is asked for
+        again at the next checks."""
+        codes, error = event.setdefault("codes", {}), None
+        for name, read in self._code_lists():
+            if codes.get(name) is None:
+                try:
+                    codes[name] = read()
+                except ElmError as exc:
+                    codes[name], error = None, str(exc)
+        if "freeze_frame" not in event:
             try:
-                dtcs = self.elm.read_dtcs()
-                event["codes"] = {"stored": dtcs.stored, "pending": dtcs.pending, "permanent": dtcs.permanent}
                 event["freeze_frame"] = report.frame_dict(self.elm.freeze_frame())
             except ElmError as exc:
-                event["read_error"] = str(exc)
-            self.code_events.append(event)
-            # Kept on the card at once: a stall right after a code sets must not lose it.
-            durable.write_text(self.out / "code-events.json", json.dumps(self.code_events, indent=1))
-        self._code_state = state
+                error = str(exc)
+        if error is None and (codes["stored"] is None or codes["pending"] is None):
+            error = "no answer"
+        if self._rereads:
+            event["codes_read_at_s"] = round(t, 1)
+        event.pop("read_error", None)
+        if error is not None:
+            event["read_error"] = error
+        self._rereads += 1
+        if error is None or self._rereads > CODE_REREADS:
+            self._unread_event = None
+        # Kept on the card at once: a stall right after a code sets must not lose it.
+        durable.write_text(self.out / "code-events.json", json.dumps(self.code_events, indent=1))
+
+    def _read_missing_start_codes(self, t: float) -> None:
+        """Codes that could not be read at the start, read now."""
+        dtcs = (self.start_info or {}).get("dtcs")
+        if dtcs is None or (dtcs.stored is not None and dtcs.pending is not None):
+            return
+        self._rereads += 1
+        for name, read in self._code_lists()[:2]:
+            if getattr(dtcs, name) is None:
+                try:
+                    setattr(dtcs, name, read())
+                except ElmError:
+                    continue
+                if getattr(dtcs, name) is not None:
+                    self.start_info["codes_read_at_s"] = round(t, 1)
 
     def _read_self_tests(self, t: float, speed: float | None) -> None:
         """Mode 06 and readiness again, if the truck is stopped or it has waited long enough."""
+        if self.faults.resting(SELF_TESTS, t):
+            return
         late = t >= self._self_test_due + SELF_TEST_LATEST_S - SELF_TEST_S
         if not late and (speed is None or speed > 0):
             return
@@ -460,8 +648,12 @@ class Monitor:
             reading = report.self_test_reading(self.elm, t)
         except ElmError:
             reading = None
+        except TransportError as exc:
+            self._suspect = (SELF_TESTS, t, exc)
+            raise
         if reading is None:
             return
+        self.faults.ok(SELF_TESTS)
         self._self_test_due = t + SELF_TEST_S
         self.self_tests.append(reading)
         # Onto the card at once: at key off the truck goes quiet, and power can vanish.
@@ -514,9 +706,12 @@ class Monitor:
     def _awaiting_crank(self) -> bool:
         return self.crank_focus and self.crank.watching
 
+    def _first_start(self) -> bool:
+        return self._awaiting_crank() and self._stopped_at is None
+
     def _ride_limit(self) -> float:
-        """Seconds without an answer that don't end the recording: at key on, or with the engine running."""
-        return self.ride_through_s if self._awaiting_crank() else self.drive_ride_through_s
+        """Seconds without an answer that don't end the recording: at key on, or once the engine has run."""
+        return self.ride_through_s if self._first_start() else self.drive_ride_through_s
 
     def _ride_through(self, exc: BaseException, tick: float) -> bool:
         """A failed read: count it as missed and carry on, if still in time.
@@ -532,10 +727,11 @@ class Monitor:
             self._lost_at, self._failed_at, self._misses = tick, self.clock(), 0
             log.info("no answer%s (%s): carrying on", " while waiting for the start" if cranking else "", exc)
         if self.clock() - self._failed_at >= limit:
-            gap = {"from_s": round(self._lost_at, 1), "to_s": None}
-            (self.crank_gaps if cranking else self.contact_gaps).append(gap)
-            if cranking:
+            if self._first_start():
+                self.crank_gaps.append({"from_s": round(self._lost_at, 1), "to_s": None})
                 self.add_marker("lost contact during the crank")
+            else:
+                self.contact_lost_at = round(self._lost_at, 1)
             return False
         self._misses += 1
         gone = isinstance(exc, TransportError)
@@ -632,14 +828,16 @@ class Monitor:
         elif self.start_info:
             end_read = bool(info.get("tests"))
             # Fill anything the end read missed from the start read.
-            info = {k: (v if v not in (None, {}, []) else self.start_info.get(k)) for k, v in info.items()}
+            info = _filled_in(info, self.start_info)
         if info is None:
             doc = report.offline_report(summary, "log.csv", notes=self.notes, fuel_economy=mpg)
         else:
             if not info.get("snapshot") and self.start_info and self.start_info.get("snapshot"):
                 info = {**info, "snapshot": self.start_info["snapshot"]}
             doc = report.assemble_report(info, summary, "log.csv", notes=self.notes, fuel_economy=mpg)
-            doc["vehicle_data_read_at"] = f"{info.get('read_at')} ({when})"
+            late = info.get("codes_read_at_s")
+            doc["vehicle_data_read_at"] = (f"{info.get('read_at')} ({when})"
+                                           + (f"; codes read again at {late} s" if late else ""))
         if not doc["snapshot"]:
             # Nothing could be read at all: the last recorded values are the next best thing.
             last: dict[str, float] = {}
@@ -657,13 +855,19 @@ class Monitor:
         if self.crank.watching:
             self.crank.finish(data[-1][0] if data else 0.0)  # recording ended mid-crank or with the engine off
         doc["cranking"] = self.crank.result
-        if self.crank.result and self.crank.attempts and (
-                self._ready_at is None or self.crank.attempts[-1]["at_s"] < self._ready_at + 0.05):  # at_s is rounded to 0.1
+        if self.crank.result and (
+                self._ready_at is None or self.crank.first_start()[-1]["at_s"] < self._ready_at + 0.05):  # rounded to 0.1
             doc["cranking"] = {**self.crank.result, "before_ready": True}
         if self.crank_gaps:
             doc["crank_contact_gaps"] = list(self.crank_gaps)
         if self.contact_gaps:
             doc["contact_gaps"] = list(self.contact_gaps)
+        if self.contact_lost_at is not None:
+            doc["contact_lost_at_s"] = self.contact_lost_at
+        failed = self.faults.summary({**{c["key"]: c["name"] for c in self.catalog},
+                                      CODES: "Check engine light and codes", SELF_TESTS: "On-board tests (Mode 06)"})
+        if failed:
+            doc["readings_failed"] = failed
         doc["drive"]["cranking_min_v"] = (self.crank.result or {}).get("cranking_min_v")
         checks.add_to_report(doc, data, self.speed_factor)
         if self.self_tests:
@@ -677,3 +881,14 @@ class Monitor:
         durable.write_text(self.out / "report.json", report.to_json(doc))
         durable.write_text(self.out / "report.md", report.to_markdown(doc))
         durable.write_text(self.out / "markers.json", json.dumps(self.markers, indent=2))
+
+
+def _filled_in(end: dict, start: dict) -> dict:
+    """What was read at the end of the recording, with what that read missed from the start."""
+    out = {k: (v if v not in (None, {}, []) else start.get(k)) for k, v in end.items()}
+    last, first = end.get("dtcs"), start.get("dtcs")
+    if last is not None and first is not None:
+        out["dtcs"] = DtcReport(*(getattr(first if getattr(last, name) is None else last, name)
+                                  for name in ("stored", "pending", "permanent")), mil_on=last.mil_on)
+    out["not_read"] = [name for name in end.get("not_read", ()) if name in start.get("not_read", ())]
+    return out

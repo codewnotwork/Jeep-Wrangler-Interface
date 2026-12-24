@@ -98,8 +98,8 @@ def cmd_dtc(elm: Elm327, args: argparse.Namespace) -> None:
     if report.mil_on is not None:
         print(f"Check engine light: {'ON' if report.mil_on else 'off'}")
     for label, codes in (("Stored", report.stored), ("Pending", report.pending), ("Permanent", report.permanent)):
-        print(f"{label} codes: {'none' if not codes else ''}")
-        for code in codes:
+        print(f"{label} codes: {report_mod.codes_text(codes)}")
+        for code in codes or []:
             print(f"  {code}  {dtc_mod.describe(code)}")
 
 

@@ -107,7 +107,8 @@ That's it. The Pi's green light tells you what the logger is doing:
 
 Starting the engine during blink code 13 records the battery check: resting voltage,
 the lowest voltage while cranking and how long it cranked, for each attempt if it took more than
-one. Starting it sooner is fine: the drive is still recorded and the codes are read again if the
+one. If the engine stalls during the drive, the next start is measured the same way.
+Starting it sooner is fine: the drive is still recorded and the codes are read again if the
 crank interrupted them, but the crank is measured with only a few voltage readings.
 
 Key on without the engine ever running is kept as a small "no start" record: every voltage
@@ -121,7 +122,9 @@ The dip while cranking can knock the adapter out for a few seconds (CAN ERROR, a
 or USB dropping). The logger carries on through that for up to 15 seconds
 (`crank_ride_through_s`), setting the adapter up again as needed, and marks the gap as
 "lost contact during the crank" in the report. With the engine running it does the same for up
-to 10 seconds (`drive_ride_through_s`), so one garbled answer doesn't split a drive in two.
+to 10 seconds (`drive_ride_through_s`), so one garbled answer doesn't split a drive in two. A single reading that keeps failing while the
+engine speed is still answered is left alone for a minute or more and listed in the report; the
+rest of the drive is recorded as usual.
 When the truck stays quiet after that, the drive ends as "key off (power went off)" if the
 power board sees the outside power gone too, unless the last speed was over about 9 mph: then
 the plug more likely came loose, and it ends as "lost contact". A recording whose voltage dipped like a

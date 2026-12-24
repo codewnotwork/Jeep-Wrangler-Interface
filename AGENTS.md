@@ -51,7 +51,11 @@ causes, findings, verdicts or "readings" in the reports (owner's choice, 12/2026
 evaluation is yours. The only pass/fail is the PCM's own (Mode 06, readiness, codes).
 `code_checks` lists the check engine light, stored code count and pending codes read every
 30 s while recording (`codes.csv`); on any change, every code and the freeze frame were
-saved at that moment (`code-events.json`). `markers` are the owner's notes of what they changed and
+saved at that moment (`code-events.json`; when they could only be read later, `codes_read_at_s`
+says when). A code list that is null in `trouble_codes` or a change ("not read" in `report.md` and
+`codes.csv`) got no answer: that is not "no codes". `readings_failed` lists requests that failed
+while the truck still answered others; each rests for a while after three failures in a row, so
+it has gaps in `log.csv`. `markers` are the owner's notes of what they changed and
 when, and `segments_between_markers` holds the averages before and after each one.
 Codes, readiness and Mode 06 are read before recording starts and again at the end;
 `vehicle_data_read_at` says which copy is in the report. Readiness and Mode 06 are also read
@@ -84,9 +88,13 @@ The Pi's green light: solid = reading codes (wait), blink code 13 (1 long, 3 sho
 crank, heartbeat = recording. A crank that knocked the adapter out shows `lost_contact_s` in
 `cranking` (its `cranking_min_v` may be null) and gaps in `crank_contact_gaps`. After more than
 one try, `cranking.attempts` lists each (`cranking` itself describes the last one, with the resting
-voltage from before the first). `before_ready`: cranked while the codes were still being read, so
+voltage from before the first). Attempts with `after_running` came after the engine had run and
+stopped (a stall); `cranking` itself stays on the first start. `crank_s` null with
+`crank_s_at_most`: nothing was read for part of the crank, so its length is not known.
+`before_ready`: cranked while the codes were still being read, so
 the voltage was read only now and then. `contact_gaps` are gaps of up to 10 s with the engine
-running that the recording carried on through. `clock_corrected_s` in `meta.json`: the Pi's clock
+running that the recording carried on through; `contact_lost_at_s` is where the answers stopped for
+good (every ordinary key off has it). `clock_corrected_s` in `meta.json`: the Pi's clock
 was corrected by that much during the drive, so log.csv's `timestamp` jumps there; `elapsed_s` is right.
 Folders named `... no start` are key ons whose engine never ran: `key_on_no_start` has the
 voltage numbers and every drop over 0.3 V, `voltage.csv` every reading. The full survey is off; a one-time parked session finishes the mapping: the

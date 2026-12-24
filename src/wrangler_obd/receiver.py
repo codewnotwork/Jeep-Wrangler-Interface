@@ -167,6 +167,8 @@ class Receiver:
         with self.lock:
             index = _read_json(self.data_dir / INDEX_FILE, {})
             if drive in index and (self.data_dir / index[drive]).is_dir():
+                # Sent again because the first "it's filed" never reached the Pi: drop the second copy.
+                shutil.rmtree(self.incoming / drive, ignore_errors=True)
                 return index[drive]
             files = meta.get("files") or {}
             folder = self.incoming / drive

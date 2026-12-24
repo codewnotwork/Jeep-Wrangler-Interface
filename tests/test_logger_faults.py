@@ -322,7 +322,7 @@ def test_a_real_loss_of_contact_still_ends_the_drive(tmp_path):
     elm = lg._connect()
     threading.Timer(2.5, lambda: transport.bad.extend(["CAN ERROR"] * 9999)).start()
     doc, meta = _crank_doc(lg.record(elm))
-    assert "CANERROR" in meta["error"] and doc["contact_gaps"][-1]["to_s"] is None
+    assert "CANERROR" in meta["error"] and doc["contact_lost_at_s"] > 0 and "contact_gaps" not in doc
 
 
 def test_hidden_items_that_keep_silencing_the_adapter_are_given_up(tmp_path):

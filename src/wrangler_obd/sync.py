@@ -15,6 +15,7 @@ WiFi drop halfway through just means the drive is sent again next time.
 from __future__ import annotations
 
 import hashlib
+import http.client
 import json
 import re
 import socket
@@ -110,16 +111,20 @@ class Uploader:
                                      headers={TOKEN_HEADER: self.token, **(headers or {})})
         try:
             with urllib.request.urlopen(req, timeout=timeout or self.timeout) as resp:
-                return json.loads(resp.read() or b"{}")
+                reply = json.loads(resp.read() or b"{}")
+            if not isinstance(reply, dict):
+                raise ValueError("not an answer from the receiver")
+            return reply
         except urllib.error.HTTPError as exc:
             try:
                 detail = json.loads(exc.read() or b"{}").get("error", "")
-            except ValueError:
+            except (ValueError, AttributeError, OSError, http.client.HTTPException):
                 detail = ""
             # 401 and 403 are about the pairing code, 5xx about the PC: every drive would get the same.
             kind = DriveRefused if exc.code in (400, 404, 409, 413, 422) else ReceiverError
             raise kind(f"the PC refused {method} {url}: {exc.code} {detail}".strip()) from exc
-        except (urllib.error.URLError, OSError, ValueError) as exc:
+        except (urllib.error.URLError, OSError, ValueError, http.client.HTTPException) as exc:
+            # HTTPException: something else lives at that address and doesn't speak HTTP.
             raise ReceiverError(f"could not reach {url}: {exc}") from exc
 
     def _ping(self, base: str) -> bool:
@@ -154,12 +159,13 @@ class Uploader:
                     break
                 try:
                     reply = json.loads(data)
-                except ValueError:
-                    continue
-                if reply.get("wrangler") == "receiver":
+                    if reply.get("wrangler") != "receiver":
+                        continue
                     base = f"http://{ip}:{int(reply.get('port') or self.port)}"
-                    if base not in found:
-                        found.append(base)
+                except (ValueError, TypeError, AttributeError):
+                    continue  # some other program's message
+                if base not in found:
+                    found.append(base)
         finally:
             sock.close()
         return found
@@ -213,7 +219,7 @@ class Uploader:
         try:
             with urllib.request.urlopen(req, timeout=60) as resp:
                 data = resp.read(MAX_FILE_BYTES + 1)
-        except (urllib.error.URLError, OSError) as exc:
+        except (urllib.error.URLError, OSError, http.client.HTTPException) as exc:
             raise ReceiverError(f"could not fetch {name}: {exc}") from exc
         if hashlib.sha256(data).hexdigest() != sha256:
             raise ReceiverError(f"{name} arrived damaged (checksum does not match)")

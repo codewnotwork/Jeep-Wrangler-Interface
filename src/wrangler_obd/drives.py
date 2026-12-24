@@ -11,7 +11,6 @@ absolute mpg can be off, but drives compare fairly with each other.
 
 from __future__ import annotations
 
-import csv
 import json
 import re
 import statistics
@@ -95,8 +94,8 @@ def drive_summary(samples: Sequence[Sample], speed_factor: float = 1.0, fuel_fac
 def read_log(path: Path) -> list[Sample]:
     """Read a log.csv written by the monitor or the logger back into samples (metric)."""
     samples: list[Sample] = []
-    with open(path, newline="", encoding="utf-8") as fh:
-        reader = csv.reader(fh)
+    with open(path, newline="", encoding="utf-8", errors="replace") as fh:
+        reader = battery.csv_rows(fh)
         header = next(reader, None)
         if not header or header[:2] != ["timestamp", "elapsed_s"]:
             return []

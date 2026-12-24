@@ -21,11 +21,13 @@ Jeep's, ``TRAX`` the Chevy Trax's, and ``active()`` gives the one in use.
 
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import dataclass
 from typing import Sequence
 
 from . import vehicles
 from .elm327 import ENGINE, TRANSMISSION, Elm327, ElmError
+from .transport import TransportError
 
 
 @dataclass(frozen=True)
@@ -202,12 +204,20 @@ def wake(elm: Elm327) -> None:
         pass
 
 
-def _probe_module(elm: Elm327, module: int, reply: int | None, wanted: list[Extra]) -> list[dict]:
+def _probe_module(elm: Elm327, module: int, reply: int | None, wanted: list[Extra], failed: Counter) -> list[dict]:
+    """``failed`` counts each item's errors over the tries: one that failed twice is passed over,
+    so it doesn't cost the module's other readings."""
     found = []
     with elm.ecu(module, reply):
         wake(elm)
         for e in wanted:
-            data = elm.read_data(e.service, e.ident)
+            if failed[e.key] >= 2:
+                continue
+            try:
+                data = elm.read_data(e.service, e.ident)
+            except (ElmError, TransportError):
+                failed[e.key] += 1
+                raise
             value = e.decode(data) if data is not None else None
             if value is not None:
                 found.append({
@@ -227,8 +237,8 @@ def probe(elm: Elm327, ask=None) -> list[dict]:
     for module, reply in modules(candidates):
         wanted = [e for e in candidates if (e.module, e.reply) == (module, reply)]
 
-        def read(module=module, reply=reply, wanted=wanted):
-            return _probe_module(elm, module, reply, wanted)
+        def read(module=module, reply=reply, wanted=wanted, failed=Counter()):
+            return _probe_module(elm, module, reply, wanted, failed)
 
         try:
             found += read() if ask is None else ask(read)
