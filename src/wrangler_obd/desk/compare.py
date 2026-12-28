@@ -29,7 +29,7 @@ EXPECTED = {
     "sampling": "the logger's own account of its grouping test is not in the journal; the counts come from the rows",
     "code_checks": "here every look at the light after the first is counted, the end-of-drive read included",
     "built_from": "only in a report built from a journal",
-    "data_source": "only in a report built from a journal (until the logger writes it too)",
+    "data_source": "not in the logger's reports from before it wrote where the data came from",
     "not_built_from_the_journal_yet": "only in a report built from a journal",
     **{name: "not built from the journal yet" for name in build_mod.NOT_YET},
     "readings_failed": "the same requests, with the reason in this code's words",

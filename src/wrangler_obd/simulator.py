@@ -209,6 +209,8 @@ CR = "\r"
 class SimulatedTransport:
     """Implements the Transport protocol on top of a SimulatedVehicle."""
 
+    simulated = True  #: what is read through this is invented: reports say so (``report.data_source``)
+
     def __init__(self, vehicle: SimulatedVehicle | None = None) -> None:
         self.vehicle = vehicle or SimulatedVehicle()
         self.echo = True
