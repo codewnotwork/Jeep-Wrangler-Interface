@@ -55,8 +55,25 @@ def test_a_reading_says_what_it_was_checked_against():
         cars.load("delorean")
 
 
-def test_the_pi_is_not_sent_the_desk_code():
-    assert not any("desk" in name or "cars" in name for name in pisetup.package_files())
+def test_the_pi_gets_the_car_files_as_one_module_and_none_of_the_desk_code(tmp_path):
+    import importlib.util
+    import sys
+
+    files = pisetup.package_files()
+    assert not any("desk" in name for name in files) and all(n.count("/") == 1 for n in files)
+    # The Pi's own update takes single .py files only, so the car files travel inside cars.py.
+    (tmp_path / "cars_on_the_pi.py").write_bytes(files["wrangler_obd/cars.py"])
+    spec = importlib.util.spec_from_file_location("cars_on_the_pi", tmp_path / "cars_on_the_pi.py")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["cars_on_the_pi"] = module
+    try:
+        spec.loader.exec_module(module)
+        assert module.keys() == cars.keys()
+        for key in cars.keys():
+            assert repr(module.load(key)).replace("cars_on_the_pi.", "") == repr(cars.load(key)).replace(
+                "wrangler_obd.cars.", "")
+    finally:
+        del sys.modules["cars_on_the_pi"]
 
 
 # -- what each exchange says ----------------------------------------------------------------------

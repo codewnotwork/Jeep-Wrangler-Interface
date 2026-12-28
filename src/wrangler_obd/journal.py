@@ -70,6 +70,7 @@ class Journal:
         #: Why the journal of the drive being recorded (or the last one) is not whole; None when it is.
         self.error: str | None = None
         self.lines = 0     #: written to the open file (or the last one)
+        self.started: float | None = None  #: this clock at the header of the open file (or the last one)
         self.bytes = 0
         self._lock = threading.RLock()
         self._recent: deque[str] = deque(maxlen=KEEP_LINES)
@@ -97,7 +98,7 @@ class Journal:
                 self._fh = open(path, "a", encoding="utf-8", newline="\n")
                 self._path = path
                 now = self.clock()
-                self._synced = self._clocked = now
+                self._synced = self._clocked = self.started = now
                 header = {"journal": VERSION, "source": self.source, "t": round(now, 3),
                           "wall": round(self.wall(), 3), **about}
                 self._write(json.dumps(header, separators=(",", ":"), default=str))

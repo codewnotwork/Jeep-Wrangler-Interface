@@ -217,3 +217,197 @@ def test_what_is_asked_next():
     assert rec.state == recorder.RUN and rec.engine_ran
     rec._heard_rpm(0.0)
     assert rec.state == recorder.WATCH  # it stopped: a start is watched for again
+
+
+# -- in the in-Jeep program -------------------------------------------------------------------------------
+
+import json  # noqa: E402
+
+from test_carlogger import logger_for, pc  # noqa: E402, F401
+
+from wrangler_obd import carlogger, receiver, sync  # noqa: E402
+
+
+def key_on_logger(tmp_path, vehicle, port=1, **cfg):
+    lg, _ = logger_for(tmp_path, port, recorder="new", key_off_quiet_s=1.5, no_start_min_s=1, **cfg)
+    transport = SimulatedTransport(vehicle)
+    real, off = transport._handle, threading.Event()
+    transport._handle = lambda cmd: "CAN ERROR" if off.is_set() and not cmd.startswith("AT") else real(cmd)
+    lg.open_elm = lambda: Elm327(transport)
+    return lg, off
+
+
+def test_the_pi_keeps_only_the_journal_and_the_pc_makes_the_drive(tmp_path, pc):  # noqa: F811
+    data, port = pc
+    vehicle = KeyOnVehicle(start_at=2.0)
+    lg, key_off = key_on_logger(tmp_path, vehicle, port)
+    elm = lg._connect()
+    assert lg._recorder_wanted()
+    shown = []
+    lg.led.show = shown.append
+    threading.Timer(6, key_off.set).start()
+    folder = lg.record_journal(elm)
+    assert {p.name for p in folder.iterdir()} == {journal.PACKED, "meta.json", "pi-health.jsonl"}
+    meta = json.loads((folder / "meta.json").read_text())
+    assert meta["recorder"] == recorder.VERSION and meta["engine_started"] and "kind" not in meta
+    assert meta["end_reason"] == carlogger.KEY_OFF_QUIET and 6 <= meta["duration_s"] <= 10
+    assert meta["journal"]["error"] is None and meta["journal"]["lines"] > 100
+    assert shown[0] == "solid" and "ready" in shown and shown.index("ready") < shown.index("heartbeat")
+    assert elm.gate is None  # the gate is the recorder's: taken off again for the survey and the live console
+    header = next(journal.read(folder / journal.PACKED))
+    assert header["kind"] == "key on" and header["recorder"] == recorder.VERSION and header["source"] == "simulator"
+
+    assert lg.upload_round()["sent"] == 1
+    received = next(data.glob("* jeep drive"))
+    for _ in range(100):  # the files are made beside the answer to the Pi
+        if (received / "report.md").exists():
+            break
+        threading.Event().wait(0.1)
+    names = {p.name for p in received.iterdir()}
+    assert {"log.csv", "report.json", "report.md", "voltage.csv", "pi-drive.json", journal.PACKED} <= names
+    doc = json.loads((received / "report.json").read_text(encoding="utf-8"))
+    assert doc["data_source"] == "simulator" and doc["cranking"]["cranking_min_v"] < 10.8
+    assert doc["trouble_codes"]["stored"][0]["code"] == "P0456" and doc["log"]["samples"] > 20
+    assert receiver.received_drives(data)[0]["check_engine_light_on"] is True
+    assert receiver.build_from_journal(received) == []  # nothing is made twice or written over
+
+
+def test_a_key_on_without_a_start_is_filed_as_one(tmp_path, pc):  # noqa: F811
+    data, port = pc
+    lg, key_off = key_on_logger(tmp_path, KeyOnVehicle(start_at=999), port)
+    elm = lg._connect()
+    threading.Timer(3, key_off.set).start()
+    folder = lg.record_journal(elm)
+    meta = json.loads((folder / "meta.json").read_text())
+    assert meta["kind"] == sync.NO_START and not meta["engine_started"]
+    assert lg.upload_round()["sent"] == 1
+    assert len(list(data.glob("* jeep no start"))) == 1
+
+
+def test_the_old_logger_takes_over_when_the_recorder_itself_fails_twice(tmp_path, monkeypatch):
+    vehicle = KeyOnVehicle(start_at=999)
+    lg, key_off = key_on_logger(tmp_path, vehicle)
+
+    def broken(self, stop):
+        raise RuntimeError("a mistake in the recorder")
+
+    monkeypatch.setattr(recorder.Recorder, "run", broken)
+    for n in (1, 2):
+        assert lg._recorder_wanted()
+        folder = lg.record_journal(lg._connect())
+        meta = json.loads((folder / "meta.json").read_text())
+        assert "a mistake in the recorder" in meta["error"] and meta["journal"]["lines"] > 5  # what it kept is sent
+    assert not lg._recorder_wanted()
+    faults = json.loads((tmp_path / "pi" / lg.RECORDER_FAULTS).read_text())
+    assert faults["faults"] == 2
+    # A new build of the logger gets a fresh try.
+    monkeypatch.setattr(carlogger, "installed_build", lambda: {"build": "a newer one"})
+    assert lg._recorder_wanted()
+    # Switched off in the settings, or with no journal to write, it is the old logger from the start.
+    lg.cfg["recorder"] = "old"
+    assert not lg._recorder_wanted()
+
+
+def test_a_recording_cut_off_by_a_power_loss_is_sent_at_the_next_start(tmp_path, pc):  # noqa: F811
+    data, port = pc
+    vehicle = KeyOnVehicle(start_at=1.0)
+    lg, key_off = key_on_logger(tmp_path, vehicle, port)
+    elm = lg._connect()
+    drive_id, partial = lg.store.new()
+    lg._journal_begin(partial, drive_id, "key on", recorder=recorder.VERSION)
+    rec = recorder.Recorder(elm, JEEP, notes=lg.journal)
+    stop = threading.Event()
+    threading.Timer(4, stop.set).start()
+    rec.run(stop)
+    lg.journal.close()  # and then the power went: nothing was finished
+    assert partial.name.endswith(".partial") and (partial / journal.FILE).exists()
+    (recovered,) = lg.store.recover()
+    meta = json.loads((recovered / "meta.json").read_text())
+    assert meta["recovered"] and meta["recorder"] == recorder.VERSION and meta["engine_started"]
+    assert meta["journal"]["file"] == journal.PACKED and 3 <= meta["duration_s"] <= 6
+    assert lg.upload_round()["sent"] == 1
+    received = next(data.glob("* jeep drive"))
+    for _ in range(100):
+        if (received / "report.md").exists():
+            break
+        threading.Event().wait(0.1)
+    assert json.loads((received / "report.json").read_text(encoding="utf-8"))["log"]["samples"] > 10
+
+
+def test_hidden_items_are_read_on_a_drive_and_the_pc_pairs_them_with_the_rows_it_makes(tmp_path, monkeypatch):
+    monkeypatch.setattr(recorder, "PASS_S", 0.02)  # a drive of seconds has to do for one of many minutes
+    from test_itemwatch import SIM_ITEMS, FastTruck, write_survey
+
+    from wrangler_obd import decoder
+
+    class Truck(FastTruck):
+        """Its engine speed and road speed go up and down a step at a time, so an item read a few
+        milliseconds from its row (some are, on a clock twenty times too fast) is one step out."""
+
+        def values(self):
+            v, t = super().values(), self.elapsed()
+            if not self.engine_off:
+                up, fast = int(t / 1.5) % 22, int(t / 2.5) % 18
+                v["rpm"] = 700.0 + 150 * (up if up <= 11 else 22 - up)
+                v["speed"] = 8.0 * (fast if fast <= 9 else 18 - fast)
+            return v
+
+    data_dir = tmp_path / "pi"
+    write_survey(data_dir, {"7E0": ("7E8", SIM_ITEMS)})
+    vehicle = Truck()
+    lg, _ = logger_for(tmp_path, 1, recorder="new", key_off_quiet_s=1.5, item_watch_per_pass=len(SIM_ITEMS))
+    transport = SimulatedTransport(vehicle)
+    real, off = transport._handle, threading.Event()
+    transport._handle = lambda cmd: "CAN ERROR" if off.is_set() and not cmd.startswith("AT") else real(cmd)
+    lg.open_elm = lambda: Elm327(transport)
+    elm = lg._connect()
+    threading.Timer(5, off.set).start()
+    folder = lg.record_journal(elm)
+    meta = json.loads((folder / "meta.json").read_text())
+    watch = meta["item_watch"]
+    assert "error" not in watch, watch
+    assert watch["reads"] > 40 and watch["items"] == len(SIM_ITEMS) and watch["errors"] <= 1
+    assert watch["moving"] >= 3 and watch["dropped"] == 0 and "error" not in watch
+    assert not (folder / "items.csv").exists() and (data_dir / "itemwatch" / "state.json").exists()
+
+    assert {"log.csv", "items.csv"} <= set(receiver.build_from_journal(folder))  # what the PC does on arrival
+    doc = json.loads((folder / "report.json").read_text(encoding="utf-8"))
+    assert doc["item_watch"]["reads"] == watch["reads"] and doc["not_built_from_the_journal_yet"] == []
+    found = decoder.analyse(folder.parent)
+    seen = {r["item"]: r for r in found["items"]}
+    # Every hidden item, and the car's own readings beside them (the journal doesn't say who asked).
+    assert found["reads_without_a_log_row"] == 0 and {f"7E0 {i}" for i in SIM_ITEMS} <= set(seen)
+    rpm = seen["7E0 22:B012"]
+    assert rpm["class"] == "match" and rpm["best"]["signal"] == "rpm" and rpm["best"]["formula"] == "AB / 4"
+
+
+def test_questions_from_the_pc_are_answered_during_a_recording_and_cannot_write(tmp_path):
+    import os
+    import tempfile
+
+    from wrangler_obd import live
+
+    path = os.path.join(tempfile.mkdtemp(), "live.sock")
+    lg, key_off = key_on_logger(tmp_path, KeyOnVehicle(start_at=0.5))
+    lg.mailbox = live.Mailbox(tmp_path / "live", path=path, wait_s=10)
+    lg.mailbox.start()
+    elm = lg._connect()
+    done = {}
+    drive = threading.Thread(target=lambda: done.setdefault("folder", lg.record_journal(elm)))
+    drive.start()
+    try:
+        threading.Event().wait(2.5)
+        out = live.ask(["ATSH7E0", "22B010", "04", "0100"], path=path)
+        threading.Event().wait(0.5)
+    finally:
+        key_off.set()
+        drive.join(30)
+        lg.mailbox.close()
+    assert "reply" in out[1] and "refused" in out[2] and "reply" in out[3]
+    lines = list(journal.read(done["folder"] / journal.PACKED))
+    sent = [(x["t"], x["tx"].strip()) for x in lines if "tx" in x]
+    assert any(tx == "22B010" for _, tx in sent) and not any(tx == "04" for _, tx in sent)
+    # The readings went on around the question, and the adapter was put back for them.
+    asked_at = next(t for t, tx in sent if tx == "22B010")
+    after = [x for x in lines if x.get("tx", "").startswith("010C") and x["t"] > asked_at]
+    assert len(after) > 3 and all("41" in (x.get("rx") or "") for x in after[:3])

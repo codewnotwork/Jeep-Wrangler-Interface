@@ -111,9 +111,23 @@ def _hex(text: str) -> int:
     return int(text, 16)
 
 
+#: The Pi's self-update carries single .py files only, so the copy of this module that is sent to
+#: the Pi has the car files written into it here (``pisetup.package_files``). Empty on the PC.
+_EMBEDDED: dict[str, dict] = {}
+
+
 def keys() -> list[str]:
     """Every car there is a file for."""
+    if _EMBEDDED:
+        return sorted(_EMBEDDED)
     return sorted(p.name[:-5] for p in resources.files(__name__).iterdir() if p.name.endswith(".json"))
+
+
+def for_the_pi() -> bytes:
+    """This module as one file with every car's data in it."""
+    docs = {k: json.loads(resources.files(__name__).joinpath(f"{k}.json").read_text(encoding="utf-8")) for k in keys()}
+    source = resources.files(__name__).joinpath("__init__.py").read_text(encoding="utf-8").replace("\r\n", "\n")
+    return (source + f"\n\n_EMBEDDED.update(json.loads({json.dumps(docs)!r}))\n").encode("utf-8")
 
 
 @lru_cache(maxsize=None)
@@ -122,7 +136,8 @@ def load(key: str) -> Car:
     key = (key or "").strip().lower()
     if key not in keys():
         raise KeyError(f"unknown car {key!r}; there is a file for: {', '.join(keys())}")
-    doc = json.loads(resources.files(__name__).joinpath(f"{key}.json").read_text(encoding="utf-8"))
+    doc = _EMBEDDED[key] if _EMBEDDED else json.loads(
+        resources.files(__name__).joinpath(f"{key}.json").read_text(encoding="utf-8"))
     bus = doc["bus"]
     readings = tuple(
         Reading(key=r["key"], name=r["name"], module=_hex(r["module"]), service=_hex(r["service"]),

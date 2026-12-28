@@ -79,7 +79,10 @@ def build(facts: Iterable[dict], zero: float = 0.0) -> Rows:
             values = {k: v for k, v in fact["values"].items() if v is not None}
             if "rpm" in fact["values"]:
                 last_rpm = values.get("rpm")
-            if values and ("rpm" in values or row is None):
+            # A second engine speed in the same millisecond is the same row: no two rows of log.csv
+            # carry the same time (the decoder pairs the hidden items with the rows by it).
+            if values and ("rpm" in values or row is None) and not (
+                    row is not None and f"{t - zero:.3f}" == f"{out.samples[-1][0] - zero:.3f}"):
                 row = {}
                 out.samples.append((t, row))
             if row is not None:

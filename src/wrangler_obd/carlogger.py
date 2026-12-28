@@ -56,8 +56,9 @@ from typing import Callable
 
 from . import (__version__, battery, checks, drives, durable, economy, health, itemwatch, journal as journal_mod, report,
                scan as scan_mod, survey as survey_mod, sync, vehicles)
+from . import cars, recorder  # at the top, so a copy of the logger that lacks them is not installed
 from .elm327 import Elm327, ElmError
-from .monitor import SELF_TEST_S, SELF_TESTS_FILE, VOLTAGE_FILE, Monitor
+from .monitor import ITEM_DROPS_MAX, SELF_TEST_S, SELF_TESTS_FILE, VOLTAGE_FILE, Monitor
 from .piupdate import GOOD_AFTER_S
 from .transport import SerialTransport, TransportError
 
@@ -146,6 +147,9 @@ DEFAULTS: dict = {
     #: Keep every request to the adapter and its reply as they were, in the drive's folder
     #: (journal.jsonl.gz), so the PC can work the drive out again from them. See journal.py.
     "journal": True,
+    #: "new": the recorder (``recorder.py``) keeps the journal and the PC makes the drive's files;
+    #: the logger below takes over by itself if the recorder's own code fails twice. "old": the logger.
+    "recorder": "new",
     "journal_max_mb": 64,        #: per drive
     "trans_hunt_ranges": [["trans", "21", "00", "FF"], ["trans", "22", "0400", "04FF"],
                           ["engine", "21", "00", "FF"]],
@@ -401,6 +405,19 @@ def _engine_did_start(folder: Path) -> None:
     _write_durable(folder / "report.md", text)
 
 
+class _Either:
+    """Set when any of several events is: the recorder stops for the first of them."""
+
+    def __init__(self, *events: threading.Event) -> None:
+        self.events = events
+
+    def is_set(self) -> bool:
+        return any(e.is_set() for e in self.events)
+
+    def wait(self, seconds: float) -> None:
+        self.events[0].wait(seconds)
+
+
 class _Stopwatch:
     """When a recording began and ended, right even when the Pi's clock is corrected during it.
 
@@ -529,6 +546,20 @@ class DriveStore:
         other = _survey_or_hunt(partial)
         if other is not None:
             return self._finish_recovered(partial, other, other.pop("duration_s"), 0, ended)
+        kept = journal_mod.find(partial)
+        if kept is not None and not (partial / "log.csv").exists():
+            # The recorder's: the journal is the drive, and the PC makes the rest from it.
+            held = recorder.what_a_journal_holds(kept)
+            if held["lines"] < 20:
+                self.discard(partial)
+                return None
+            journal_mod.pack(partial)
+            extra = {"recorder": recorder.VERSION, "engine_started": held["engine_ran"],
+                     "journal": {"lines": held["lines"], "bytes": None, "error": "cut off by a power loss",
+                                 "file": journal_mod.find(partial).name}}
+            if not held["engine_ran"]:
+                extra["kind"] = sync.NO_START
+            return self._finish_recovered(partial, extra, held["seconds"], 0, ended)
         samples = read_log(partial / "log.csv")
         trace = battery.read_trace(partial / VOLTAGE_FILE)
         no_start = None
@@ -828,6 +859,7 @@ class CarLogger:
         #: When the outside power actually went (the confirmation comes power_off_confirm_s later).
         self.power_off_since: float | None = None
         self.mailbox = None  #: live.Mailbox once run() starts it
+        self.recorder: recorder.Recorder | None = None  #: while it records
         self.update: dict = {}            #: the last self-update check (``piupdate.check``)
         self._update_at: float | None = None
         self.restart_pending = False      #: a self-update is installed and waits for a restart
@@ -1045,6 +1077,8 @@ class CarLogger:
                     self.survey(elm)
                 elif self._hunt_wanted():
                     self.hunt(elm)
+                elif self._recorder_wanted():
+                    self.record_journal(elm)
                 else:
                     self.record(elm)
                 quiet_since = time.monotonic()
@@ -1052,12 +1086,199 @@ class CarLogger:
             elif (rpm is not None and rpm < battery.CRANK_RPM and self.cfg.get("crank_capture")
                   and not self._survey_wanted() and not self._hunt_wanted()):
                 # Key on, engine off: start now, so the crank is part of the drive.
-                self.record(elm, key_on=True)
+                if self._recorder_wanted():
+                    self.record_journal(elm, key_on=True)
+                else:
+                    self.record(elm, key_on=True)
                 quiet_since = time.monotonic()
                 self.state = "waiting for the key"
             elif time.monotonic() - quiet_since > 120:
                 return  # reconnect now and then: a long wait may mean the adapter went to sleep
             self.quit.wait(2)
+
+    # -- the recorder: the journal is the drive, and the PC makes the rest of it ------------------------
+
+    RECORDER_FAULTS = "recorder-faults.json"
+    RECORDER_TRIES = 2
+
+    def _recorder_faults(self) -> dict:
+        try:
+            seen = json.loads((self._state_dir() / self.RECORDER_FAULTS).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+        # A new build of the logger gets a fresh try.
+        return seen if isinstance(seen, dict) and seen.get("build") == installed_build().get("build") else {}
+
+    def _recorder_wanted(self) -> bool:
+        """The recorder, unless it is switched off, has no journal to write, or its own code failed
+        ``RECORDER_TRIES`` times on this build: then the logger below records as it always has."""
+        if self.cfg.get("recorder") != "new" or self.journal is None:
+            return False
+        return int(self._recorder_faults().get("faults") or 0) < self.RECORDER_TRIES
+
+    def _recorder_fault(self, exc: BaseException) -> None:
+        seen = self._recorder_faults()
+        seen = {"build": installed_build().get("build"), "faults": int(seen.get("faults") or 0) + 1, "last": repr(exc)[:300]}
+        log.error("the recorder failed (%d of %d before the old logger takes over): %r",
+                  seen["faults"], self.RECORDER_TRIES, exc)
+        try:
+            _write_durable(self._state_dir() / self.RECORDER_FAULTS, json.dumps(seen))
+        except OSError as again:
+            log.warning("could not note the recorder's fault: %r", again)
+
+    def record_journal(self, elm: Elm327, key_on: bool = False) -> Path | None:
+        """Record from now until the key goes off, with the recorder. Returns the finished folder.
+
+        The folder holds the journal, the hidden items and the Pi's own health log; the PC makes
+        the rows and the report when it arrives. A fault in the recorder's own code ends this
+        recording (what it kept is still sent) and counts against it; see ``_recorder_wanted``.
+        With no journal to write (a full card), the old logger records this one."""
+        cfg = self.cfg
+        drive_id, folder = self.store.new()
+        clock, synced = _Stopwatch(), clock_synced()
+        self._journal_begin(folder, drive_id, "key on", recorder=recorder.VERSION,
+                            speed_factor=float(cfg.get("speed_factor") or 1.0), tires=cfg.get("tires"),
+                            engine_on_rpm=float(cfg["engine_on_rpm"]), notes=cfg.get("notes", ""))
+        notes = self.journal
+        if notes is None or not notes.recording:
+            log.warning("no journal for %s (%s): recording it with the old logger", drive_id, notes and notes.error)
+            self.store.discard(folder)
+            return self.record(elm, key_on=key_on)
+        self.idle.clear()
+        self.health.begin(folder)
+        self.state = "key on: reading codes before the start (wait for blink code 13)"
+        self.led.show("solid")
+        log.info("recording %s with the recorder", drive_id)
+        rec, reason, fault, items, item_summary = None, None, None, None, None
+        try:
+            rec = self.recorder = recorder.Recorder(
+                elm, cars.load(vehicles.current().key), notes=notes, engine_on_rpm=float(cfg["engine_on_rpm"]),
+                key_off_s=float(cfg.get("key_off_quiet_s") or 10.0),
+                adapter_gone_s=float(cfg.get("drive_ride_through_s") or 20.0), recover=self._recover_adapter)
+
+            def tell(what: str) -> None:
+                if what == "running":
+                    self.state = "recording a drive"
+                    self.led.show("heartbeat")
+                elif not rec.engine_ran or what == "engine off":
+                    self.state = ("ready to crank (key on, watching the battery voltage)" if rec.ready
+                                  else "key on: reading codes before the start (wait for blink code 13)")
+                    self.led.show("ready" if rec.ready else "solid")
+
+            rec.tell = tell
+            items = self._add_hidden_items(rec)
+            self._add_live_questions(rec)
+            reason = rec.run(_Either(self.quit, self.power_lost))
+        except Exception as exc:  # noqa: BLE001 - the recorder's own code: the old logger is the way back
+            fault, reason = exc, f"the recorder failed: {exc!r}"[:200]
+            self._recorder_fault(exc)
+        finally:
+            elm.gate, elm.fast = None, False
+            self.recorder = None
+        try:
+            self.state = "saving the drive"
+            if items is not None:
+                try:
+                    item_summary = {**items.finish(), **({"error": items.gave_up} if items.gave_up else {})}
+                except Exception as exc:  # noqa: BLE001
+                    item_summary = {"error": repr(exc)}
+            if self.power_lost.is_set():
+                reason = KEY_OFF_POWER
+            elif self.quit.is_set():
+                reason = "logger stopped"
+            elif reason == recorder.CAR_QUIET:
+                reason = KEY_OFF_QUIET
+            journal_info = self._journal_end(folder, reason)
+            ran = bool(rec and rec.engine_ran)
+            duration = rec.seconds if rec else 0.0
+            if fault is None:
+                if rec.ready:
+                    self._update_works()
+                # What is worth keeping, by the old logger's rules: any recording with a dip of the
+                # battery in it (a crank, a starter click); else a drive of ``min_drive_s``, or a key
+                # on without a start of ``no_start_min_s``, once per key on.
+                dipped = bool(battery.no_start(rec.watched)["dips"]) if rec.watched else False
+                keep = dipped or (duration >= float(cfg["min_drive_s"]) if ran else
+                                  not self._key_on_kept and duration >= float(cfg.get("no_start_min_s") or 0))
+                if not keep:
+                    log.info("recording %s (%.0f s, engine %s) not kept", drive_id, duration,
+                             "ran" if ran else "never ran")
+                    self.store.discard(folder)
+                    return None
+            self._key_on_kept = reason not in (KEY_OFF_QUIET, KEY_OFF_POWER)  # the key may still be on
+            meta = {
+                "drive_id": drive_id, **clock.epochs(), "duration_s": round(duration, 1), "samples": None,
+                "end_reason": reason, "started_at_key_on": key_on, "engine_started": ran,
+                "clock_synced_at_start": synced, "error": None if fault is None else repr(fault)[:300],
+                "recovered": False, "recorder": recorder.VERSION, "logger_version": __version__,
+                "pi": socket.gethostname(),
+            }
+            if not ran:
+                meta["kind"] = sync.NO_START
+            if journal_info is not None:
+                meta["journal"] = journal_info
+            if item_summary is not None:
+                meta["item_watch"] = item_summary
+            self.health.end()
+            meta["pi_health"] = health.summary(folder)
+            final = self.store.finish(folder, meta)
+            log.info("saved %s (%s)", final.name, reason)
+            return final
+        finally:
+            if self.journal is not None:
+                self.journal.close()
+            self.health.end()
+            self.led.recording(False)
+            self.idle.set()
+            self.kick.set()
+
+    def _add_hidden_items(self, rec: "recorder.Recorder"):
+        """The hidden items (``itemwatch.py``) as one more question: a few each time. Their answers
+        are in the journal like every other, and the PC makes items.csv from it."""
+        try:
+            items = itemwatch.ItemWatch.for_logger(self.cfg)
+            if items is None:
+                return None
+            items.start(None)
+        except Exception as exc:  # noqa: BLE001 - a damaged item list must not cost the drive
+            log.warning("hidden items not read this drive: %r", exc)
+            return None
+        items.gave_up, drops = None, [0]
+
+        def ask(r: "recorder.Recorder") -> None:
+            try:
+                items.read_some(r.elm, r.seconds)
+                drops[0] = 0
+            except (TransportError, OSError) as exc:
+                drops[0] += 1
+                if drops[0] >= ITEM_DROPS_MAX:  # one of them keeps silencing the adapter: the drive matters more
+                    items.gave_up, question.done = repr(exc), True
+                raise
+            except ElmError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - a fault in the item watch must not end the drive
+                log.warning("hidden items stopped: %r", exc)
+                items.gave_up, question.done = repr(exc), True
+
+        # Not while a start is watched for; about once a pass of the old logger while the engine runs.
+        question = rec.add("hidden items", ask, recorder.pace(None, 5.0, recorder.PASS_S))
+        return items
+
+    def _add_live_questions(self, rec: "recorder.Recorder") -> None:
+        """Questions the PC sends during a drive (``live.Mailbox``), answered in between."""
+        mailbox = self.mailbox
+        if mailbox is None:
+            return
+
+        def ask(r: "recorder.Recorder") -> None:
+            try:
+                mailbox.answer_some(r.elm)
+            except (TransportError, OSError):
+                raise
+            except Exception as exc:  # noqa: BLE001 - a fault here must not end the drive
+                log.warning("live question failed: %r", exc)
+
+        rec.add("questions from the PC", ask, recorder.pace(1.0, 0.5, 0.5))
 
     def record(self, elm: Elm327, key_on: bool = False) -> Path | None:
         """Record one drive, until the engine stops or the power goes. Returns the finished folder.
@@ -1552,7 +1773,8 @@ class CarLogger:
         return {
             "pi": socket.gethostname(), "logger_version": __version__, "logger_build": installed_build(),
             "state": self.state,
-            "ready_to_crank": bool(self.monitor and self.monitor.ready_to_crank),
+            "ready_to_crank": bool((self.monitor and self.monitor.ready_to_crank)
+                                   or (self.recorder and self.recorder.ready and not self.recorder.engine_ran)),
             "survey_session_armed": self._survey_armed().exists(),
             "survey_mapping_done": not self._survey_mapping_left(),
             "drives_waiting": len(self.store.pending()), "drives_on_pi": len(self.store.finished()),

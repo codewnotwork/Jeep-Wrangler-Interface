@@ -218,6 +218,9 @@ def local_mac() -> str:
 def package_files() -> dict[str, bytes]:
     """The files the Pi needs: this app's Python modules (the same version as the PC's)."""
     files = {f"wrangler_obd/{p.name}": p.read_bytes() for p in sorted(PACKAGE_DIR.glob("*.py"))}
+    from . import cars
+
+    files["wrangler_obd/cars.py"] = cars.for_the_pi()  # the car files, as the one .py file the Pi's update can carry
     for name in ("install.sh", "wrangler-logger.service", "wrangler-live.service", "wrangler-survey-once.service",
                  "wrangler-update-check.sh"):
         data = resources.files("wrangler_obd").joinpath("pi", name).read_bytes()
@@ -260,7 +263,9 @@ def package_file(name: str) -> bytes | None:
     if not re.fullmatch(r"[A-Za-z0-9_]+\.py", name or ""):
         return None
     path = PACKAGE_DIR / name
-    return path.read_bytes() if path.is_file() else None
+    if path.is_file():
+        return path.read_bytes()
+    return package_files().get(f"wrangler_obd/{name}")  # cars.py is made for the Pi: no such file here
 
 
 def pc_public_key(echo: Callable[[str], None] = print, home: Path | None = None) -> str:

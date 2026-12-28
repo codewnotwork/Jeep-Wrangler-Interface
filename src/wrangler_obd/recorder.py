@@ -44,6 +44,7 @@ PASS_S = 0.5                #: a reading's ``every`` in the car's file counts in
 FAILS_IN_A_ROW = 3
 REST_S = (30.0, 120.0, 600.0)
 WAKE_EVERY_S = 2.0
+WATCHED_MAX = 5000
 
 #: Why a recording ended.
 STOPPED, CAR_QUIET, ADAPTER_GONE = "stopped", "the car stopped answering", "the adapter stopped answering"
@@ -107,10 +108,15 @@ class Recorder:
         self.crank_watch_s = crank_watch_s
         #: Sets the adapter up again when it stops answering (the logger reopens USB too).
         self.recover = recover or (lambda e: e.reinit())
+        #: Called with "ready", "running" or "engine off" when that changes (the status light).
+        self.tell: Callable[[str], None] | None = None
         self.rpm: float | None = None        #: the last engine speed read
         self.engine_ran = False
         self.ready = False                   #: every start-up question has been asked: fine to crank
         self.asked = 0
+        #: (seconds, engine speed, volts at the port) while a start is watched for, so the program
+        #: that runs the recorder can tell a key-on with a crank in it from one with nothing in it.
+        self.watched: list[tuple[float, float | None, float]] = []
         self._began = self._watch_from = self._heard = clock()
         self._adapter_lost: float | None = None
         self._woke: dict[int, float] = {}
@@ -126,7 +132,7 @@ class Recorder:
         e = self.elm
         return [
             Question("rpm", lambda r: r._engine_speed(["rpm"]), pace(0, None, None)),
-            Question("volts", lambda r: e.battery_voltage(), pace(0, 10.0, 10.0)),
+            Question("volts", lambda r: r._volts(e.battery_voltage()), pace(0, 10.0, 10.0)),
             Question("plan", lambda r: r._plan(), pace(1.0, 1.0, 1.0)),
             Question("status", lambda r: e.monitor_status(), pace(30.0, 30.0, 30.0)),
             Question("stored", lambda r: e.stored_dtcs(), pace(300.0, 300.0, 300.0)),
@@ -136,6 +142,17 @@ class Recorder:
             Question("vin", lambda r: e.vin(), pace(None, None, None), once=True),
             Question("self_tests", lambda r: e.test_results(), pace(None, 600.0, 600.0)),
         ]
+
+    def add(self, key: str, ask: Callable[["Recorder"], object], paces: dict[str, float | None]) -> Question:
+        """One more question, from the program that runs the recorder (the hidden items, questions
+        from the PC). It is not one of the start-up questions: it waits its pace first."""
+        q = Question(key, ask, paces, asked_at=self.clock())
+        self.questions.append(q)
+        return q
+
+    def _volts(self, volts: float | None) -> None:
+        if volts is not None and not self.engine_ran and self.state == WATCH and len(self.watched) < WATCHED_MAX:
+            self.watched.append((self.seconds, self.rpm, volts))
 
     def _plan(self) -> None:
         """Once the car has said which standard readings it has: the questions for them, six to a
@@ -239,8 +256,18 @@ class Recorder:
         self._heard = now
         if rpm >= self.engine_on_rpm:
             self.engine_ran = True
+            if not was_running:
+                self._tell("running")
         elif was_running:
             self._watch_from = now  # it stopped: a start from here on is watched for like the first
+            self._tell("engine off")
+
+    def _tell(self, what: str) -> None:
+        if self.tell is not None:
+            try:
+                self.tell(what)
+            except Exception as exc:  # noqa: BLE001 - the light is extra
+                log.warning("could not show %r: %r", what, exc)
 
     def _note(self, kind: str, **fields) -> None:
         if self.notes is not None:
@@ -307,10 +334,16 @@ class Recorder:
         if not self.ready and all(x.asked_at is not None for x in self.questions):
             self.ready = True
             self._note("recorder", what="ready", seconds=round(self.clock() - self._began, 3))
+            self._tell("ready")
         return True
 
+    @property
+    def seconds(self) -> float:
+        """How long it has been recording."""
+        return self.clock() - self._began
+
     def run(self, stop: threading.Event) -> str:
-        """Ask until ``stop`` is set, the car goes quiet for ``key_off_s`` or the adapter is gone
+        """Ask until ``stop`` is set (anything with ``is_set()`` and ``wait(seconds)``), the car goes quiet for ``key_off_s`` or the adapter is gone
         for ``adapter_gone_s``. Returns why it ended."""
         self._note("recorder", what="begun", version=VERSION, car=self.car.key)
         reason = STOPPED
@@ -340,3 +373,29 @@ class Recorder:
         self._note("recorder", what="ended", reason=reason, asked=self.asked, engine_ran=self.engine_ran)
         self.elm.fast = False
         return reason
+
+
+def what_a_journal_holds(path) -> dict:
+    """The little the Pi needs to know of a journal the power cut off: how long it ran and whether
+    the engine did. (The PC works out everything else.)"""
+    from . import journal
+
+    first = last = None
+    ran, lines = False, 0
+    for line in journal.read(path):
+        t = line.get("t")
+        if t is None:
+            continue
+        if "journal" in line:
+            first = last = t  # the lines after the header that are older than it were asked before the recording
+            continue
+        lines += 1
+        first, last = (t if first is None else first), max(t, last or t)
+        rx = str(line.get("rx") or "")
+        at = rx.find("410C")
+        if at >= 0 and not ran:
+            try:
+                ran = int(rx[at + 4 : at + 8], 16) / 4 >= 400
+            except ValueError:
+                pass
+    return {"lines": lines, "seconds": 0.0 if first is None else last - first, "engine_ran": ran}

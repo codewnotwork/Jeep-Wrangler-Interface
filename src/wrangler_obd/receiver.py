@@ -20,6 +20,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import logging
 import os
 import secrets
 import shutil
@@ -33,6 +34,8 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 from . import logbook, sync, vehicles
+
+log = logging.getLogger("wrangler.receiver")
 
 PAIRING_FILE = "pi-pairing.json"
 STATUS_FILE = "pi-status.json"
@@ -61,6 +64,25 @@ def drive_label(data_dir: Path | None) -> str:
 def no_start_label(label: str) -> str:
     """"jeep drive" -> "jeep no start": how a key on whose engine never ran is named."""
     return label.removesuffix("drive") + "no start"
+
+
+NOT_BUILT_FILE = "report-not-built.txt"
+
+
+def build_from_journal(folder: Path) -> list[str]:
+    """Make ``log.csv`` and the report of a drive that arrived as a journal alone. Files that are
+    already there are left as they are. Returns the names written ([] when there was nothing to do)."""
+    from . import journal
+    from .desk import build
+
+    folder = Path(folder)
+    if (folder / "report.json").exists() or journal.find(folder) is None:
+        return []
+    drive = build.from_folder(folder)
+    wanted = {name: text for name, text in drive.files.items() if not (folder / name).exists()}
+    build.write(build.Drive(drive.header, drive.car, drive.rows, drive.report, wanted), folder)
+    (folder / NOT_BUILT_FILE).unlink(missing_ok=True)
+    return sorted(wanted)
 
 
 def _write_json(path: Path, data) -> None:
@@ -190,8 +212,24 @@ class Receiver:
             _write_json(self.data_dir / INDEX_FILE, index)
             self.awake.poke()
         # Beside the answer, so the Pi isn't kept waiting: it may be running on its own battery.
-        threading.Thread(target=logbook.update_all_drives, args=(self.data_dir,), daemon=True).start()
+        threading.Thread(target=self._after_arrival, args=(target,), daemon=True).start()
         return target.name
+
+    def _after_arrival(self, folder: Path) -> None:
+        """A drive that came as a journal alone (the recorder's) gets its log and report made here."""
+        try:
+            made = build_from_journal(folder)
+            if made:
+                log.info("built %s from its journal", ", ".join(made))
+        except Exception as exc:  # noqa: BLE001 - the journal is safe; the files can be made again
+            log.warning("could not build %s from its journal: %r", folder.name, exc)
+            try:
+                (folder / NOT_BUILT_FILE).write_text(
+                    f"The log and report could not be made from this drive's journal:\n{exc!r}\n\n"
+                    f'Try again with: wrangler-obd from-journal "{folder}" --write\n', encoding="utf-8")
+            except OSError:
+                pass
+        logbook.update_all_drives(self.data_dir)
 
     def _folder_name(self, meta: dict) -> str:
         try:

@@ -13,6 +13,7 @@ keeps count of while it drives, and that are not worked out from the journal yet
 
 from __future__ import annotations
 
+import bisect
 import json
 import statistics
 from dataclasses import dataclass, field
@@ -30,6 +31,7 @@ from ..transport import TransportError
 from . import decode, replay, rows as rows_mod
 
 #: Report parts the logger makes while it drives that ``build`` does not make yet.
+ITEMS_FILE = "items.csv"  #: what ``decoder.py`` reads
 NOT_YET = ("item_watch",)
 #: No engine speed for less than this is one request that failed, not a gap in contact
 #: (the logger waits this long after a miss before it asks again).
@@ -348,7 +350,30 @@ def _build(lines: list[dict], header: dict, car: cars.Car, markers: list[dict]) 
                                    [[f"{t:.3f}", "" if rpm is None else f"{rpm:.0f}", f"{volts:.2f}"] for t, rpm, volts in trace])
     if code_table:
         files["codes.csv"] = _csv(["elapsed_s", "mil_on", "dtc_count", "pending", "changed"], code_table)
+    items = _items(facts, rows)
+    if items:
+        files[ITEMS_FILE] = _csv(["elapsed_s", "module", "item", "raw"], items)
     return Drive(header, car, rows, doc, files)
+
+
+def _items(facts: list[dict], rows: rows_mod.Rows) -> list[list]:
+    """Every answer of a module to a request for one of its own items, as it came, stamped with the
+    time of the row nearest to it as log.csv writes it (the decoder pairs the two by that; a row's
+    time is that of its engine speed). The readings that are columns of log.csv are in it too:
+    the journal doesn't say who asked."""
+    starts = [t for t, _ in rows.samples]
+    out = []
+    for f in facts:
+        if f["kind"] != "reading" or not f.get("items") or f.get("module") is None:
+            continue
+        at = bisect.bisect_right(starts, f["t"])
+        if not starts:
+            continue  # no row to pair it with
+        if at == len(starts) or (at and f["t"] - starts[at - 1] <= starts[at] - f["t"]):
+            at -= 1
+        for key, raw in f["items"].items():
+            out.append([f"{starts[at] - rows.zero:.3f}", f"{f['module']:03X}", f"{key[:2]}:{key[2:]}", raw])
+    return out
 
 
 def from_folder(folder: Path) -> Drive:
@@ -361,7 +386,20 @@ def from_folder(folder: Path) -> Drive:
         markers = json.loads((folder / "markers.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
         markers = []
-    return build(journal.read(found), markers if isinstance(markers, list) else [])
+    drive = build(journal.read(found), markers if isinstance(markers, list) else [])
+    # The hidden items are read into items.csv on the Pi, and its note of them comes with the drive.
+    for name in ("pi-drive.json", "meta.json"):
+        try:
+            items = json.loads((folder / name).read_text(encoding="utf-8")).get("item_watch")
+        except (OSError, ValueError, AttributeError):
+            continue
+        if items:
+            doc = {**drive.report, "item_watch": items}
+            doc["not_built_from_the_journal_yet"] = [x for x in doc.get("not_built_from_the_journal_yet") or []
+                                                     if x != "item_watch"]
+            files = {**drive.files, "report.json": report.to_json(doc), "report.md": report.to_markdown(doc)}
+            return Drive(drive.header, drive.car, drive.rows, doc, files)
+    return drive
 
 
 def write(drive: Drive, folder: Path) -> list[Path]:
