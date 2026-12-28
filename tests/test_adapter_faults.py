@@ -407,3 +407,39 @@ def test_no_false_code_changes_on_a_trax_drive(tmp_path, monkeypatch):
     assert doc["code_checks"]["checks"] >= 4
     assert doc["code_checks"]["changes"] == []
     assert doc["check_engine_light_on"] is True
+
+
+def test_an_adapter_that_says_it_reset_is_set_up_again_at_once(tmp_path):
+    """One "LV RESET" and then answers as if nothing had happened: the adapter is on its default
+    settings all the same, so it is set up again without waiting for a second miss."""
+    import time
+
+    from wrangler_obd.monitor import Monitor
+    from wrangler_obd.simulator import SimulatedTransport, SimulatedVehicle
+
+    transport = SimulatedTransport(SimulatedVehicle())
+    real, seen = transport._handle, {"requests": 0, "set_up": 0}
+
+    def handle(cmd):
+        if cmd == "ATZ":
+            seen["set_up"] += 1
+        elif not cmd.startswith("AT"):
+            seen["requests"] += 1
+            if seen["requests"] == 80:  # once, in the middle of the drive
+                transport.echo = transport.spaces = True
+                return "LV RESET"
+        return real(cmd)
+
+    transport._handle = handle
+    elm = Elm327(transport)
+    elm.connect()
+    before = seen["set_up"]
+    monitor = Monitor(elm, tmp_path / "run", drive_ride_through_s=20)
+    monitor.start()
+    deadline = time.monotonic() + 20
+    while seen["requests"] < 200 and time.monotonic() < deadline:
+        time.sleep(0.05)
+    monitor.stop()
+    monitor.join(20)
+    assert monitor.error is None and seen["requests"] >= 200
+    assert seen["set_up"] == before + 1 and not transport.echo and not transport.spaces
