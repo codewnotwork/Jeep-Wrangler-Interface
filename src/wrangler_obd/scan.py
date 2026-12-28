@@ -19,6 +19,7 @@ from typing import Callable
 
 from . import vehicles
 from .elm327 import ENGINE, TRANSMISSION, Elm327
+from .report import data_source
 
 #: The Jeep's addresses. ``address`` gives the ones for the vehicle profile in use.
 MODULES = {"engine": ENGINE, "trans": TRANSMISSION}
@@ -74,6 +75,7 @@ def run(
         complete = False
     return {
         "schema": "wrangler-obd-scan/1",
+        "data_source": data_source(elm),
         "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "module": module,
         "label": label,

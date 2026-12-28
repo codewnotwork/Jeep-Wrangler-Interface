@@ -11,7 +11,7 @@ from pathlib import Path
 
 from . import economy, idle as idle_mod, pedal as pedal_mod, report as report_mod, scan as scan_mod
 from . import dtc as dtc_mod
-from . import vehicles
+from . import report_fields, vehicles
 from .elm327 import Elm327, ElmError
 from .logger import CsvLogger, record
 from .pids import DEFAULT_LIVE, PIDS, PIDS_BY_NUMBER, to_imperial
@@ -247,7 +247,7 @@ def cmd_pedal(elm: Elm327, args: argparse.Namespace) -> None:
             samples = idle_mod.capture(elm, args.duration, CsvLogger(fh, keys), keys)
         except KeyboardInterrupt:
             samples = []
-    result = pedal_mod.pedal_map([v for _, v in samples])
+    result = {"data_source": report_mod.data_source(elm), **pedal_mod.pedal_map([v for _, v in samples])}
     with open(os.path.join(args.out, "pedal-map.json"), "w", encoding="utf-8") as fh:
         json.dump(result, fh, indent=2)
         fh.write("\n")
@@ -255,6 +255,18 @@ def cmd_pedal(elm: Elm327, args: argparse.Namespace) -> None:
         fh.write(pedal_mod.to_markdown(result, args.notes or ""))
     print(f"Saved pedal-map.md, pedal-map.json and pedal-log.csv in {args.out}")
     print(result.get("note") or f"  {len(result['curve'])} rows in the pedal-to-throttle table.")
+
+
+def cmd_explain(names: list[str]) -> int:
+    missing = 0
+    for name in names or [""]:
+        lines = report_fields.explain(name)
+        if not lines:
+            missing += 1
+            print(f"{name}: no field, column or file of that name. Run 'wrangler-obd explain' to list them.", file=sys.stderr)
+        for line in lines:
+            print(line)
+    return 1 if missing else 0
 
 
 def cmd_ports() -> int:
@@ -350,6 +362,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--duration", type=float, default=45, help="seconds to sample (default 45)")
     p.add_argument("--notes", help="conditions, e.g. 'stock' or 'throttle controller on Sport'")
     sub.add_parser("ports", help="list serial (COM) ports to find the adapter")
+    p = sub.add_parser("explain", help="say what a field in a saved report, a column or a file means (no adapter needed)")
+    p.add_argument("field", nargs="*", help="e.g. charging.seconds_to_charging, cranking, all-drives.csv (default: list them)")
     p = sub.add_parser("decode", help="fit the hidden data items in the Pi's drives against the known readings (no adapter needed)")
     p.add_argument("--data-dir", help="folder with the drives (default: Documents/jeep-data)")
     p.add_argument("--max-drives", type=int, default=30, help="look at this many of the most recent drives (default 30)")
@@ -397,6 +411,8 @@ def main(argv: list[str] | None = None) -> int:
     vehicles.use(args.vehicle)
     if args.command == "ports":
         return cmd_ports()
+    if args.command == "explain":
+        return cmd_explain(args.field)
     if args.command == "decode":
         from . import decoder
 

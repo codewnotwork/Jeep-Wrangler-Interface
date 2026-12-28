@@ -234,8 +234,8 @@ cylinder, the odometer, torque converter slip, and finer manifold and barometric
 The identifiers come from the community OBDb signal sets
 [Jeep-Wrangler-JK](https://github.com/OBDb/Jeep-Wrangler-JK) and
 [Jeep-Wrangler](https://github.com/OBDb/Jeep-Wrangler) (CC BY-SA 4.0). Each reading sets how
-often a drive reads it: fuel mass for cylinder 1 about once a second (it is logged beside the
-mpg estimate, which is unchanged), the odometer rarely. Those sets span many engines and years and their test data shows a
+often a drive reads it: fuel mass for cylinder 1 on every pass (recorded drives
+add up their mpg from it), the odometer rarely. Those sets span many engines and years and their test data shows a
 2010 truck rejecting some of them, so each is marked unconfirmed until checked on this
 truck. The list is in `extras.py`.
 
@@ -263,9 +263,13 @@ against a throttle controller or a tune.
 
 ### Using an AI agent
 
-`AGENTS.md` is a playbook for Claude Code, Codex or a similar agent: setup, which command
-answers which question, and step-by-step procedures for an idle stumble, finding
-transmission temperature and measuring throttle response.
+`AGENTS.md` is what Claude Code, Codex or a similar agent reads first: the ground rules and how to judge
+what a recording shows. What a report's fields and files mean comes from the program itself:
+
+```bash
+wrangler-obd explain                    # every file and top-level field
+wrangler-obd explain charging           # one field, and everything inside it
+```
 
 ### Windows setup
 
@@ -308,9 +312,14 @@ print(elm.read_dtcs())
 - `troubleshoot.py`: idle/cruise segment finders used by the report (its fault-pattern rules are no longer used)
 - `alerts.py`: temperature-dependent voltage limits used by the segment math (its warnings are no longer shown)
 - `report.py`: diagnostic report (JSON + Markdown) and log statistics
+- `report_fields.py`: what every field in the saved reports means (`wrangler-obd explain`); the tests hold the reports to it
+- `checks.py`: per-drive numbers: fuel trims by bank, coast-down, transmission temperature
 - `simulator.py`: fake ELM327 + JK PCM that speaks the real text protocol
 - `logger.py`, `cli.py`: CSV logging and the `wrangler-obd` command
 - `carlogger.py`: the in-Jeep logger that runs on the Raspberry Pi
+- `live.py`: read-only questions to the car through the Pi, parked or during a drive
+- `survey.py`: maps which modules and data items the car answers
+- `piupdate.py`: the Pi updating its own logger from the PC
 - `durable.py`: writing files so that a power cut can't leave them empty or half written
 - `itemwatch.py`: on the Pi, reads a few of the engine computer's unlabeled items on every pass (`items.csv`)
 - `decoder.py`: on the PC, matches those items against the known readings (`wrangler-obd decode`)
