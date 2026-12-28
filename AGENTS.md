@@ -251,8 +251,7 @@ engine start, and time with the key on and the engine off. Its codes were read d
 recording, not after it: the report says how many seconds before the end the last look was. A row
 of its `log.csv` begins at each engine speed reading, and `items.csv` also holds the readings that
 are columns of `log.csv`. If `report-not-built.txt` is in the folder, the PC could not make the
-files; the journal is whole, and `wrangler-obd from-journal "<drive folder>" --write` tries again
-(into the `from-journal` folder). The file of each car (`cars/`) says whether the recorder is used
+files; the journal is whole, and the receiver tries again each time it starts. The file of each car (`cars/`) says whether the recorder is used
 on it: the Jeep yes, the Trax not yet.
 
 Start with two tables in the data folder. `all-drives.csv` has one row per recording, oldest

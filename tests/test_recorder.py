@@ -425,3 +425,35 @@ def test_a_car_the_recorder_has_not_been_tried_on_keeps_the_old_logger(tmp_path)
         assert not lg._recorder_wanted()
     finally:
         vehicles.use(before)
+
+
+def test_a_journal_the_pc_cannot_build_from_is_kept_and_says_so(tmp_path, pc, monkeypatch):  # noqa: F811
+    from wrangler_obd import logbook
+    from wrangler_obd.desk import build
+
+    data, port = pc
+    lg, key_off = key_on_logger(tmp_path, KeyOnVehicle(start_at=1.0), port)
+    elm = lg._connect()
+    threading.Timer(4, key_off.set).start()
+    assert lg.record_journal(elm) is not None
+
+    def broken(folder):
+        raise ValueError("a mistake in the PC's code")
+
+    monkeypatch.setattr(build, "from_folder", broken)
+    assert lg.upload_round()["sent"] == 1
+    received = next(data.glob("* jeep drive"))
+    for _ in range(100):
+        if (received / receiver.NOT_BUILT_FILE).exists():
+            break
+        threading.Event().wait(0.1)
+    note = (received / receiver.NOT_BUILT_FILE).read_text(encoding="utf-8")
+    assert "a mistake in the PC's code" in note and "from-journal" in note
+    assert (received / journal.PACKED).exists() and not (received / "report.json").exists()
+    logbook.update_all_drives(data)  # the drive table and the list of drives do without the report
+    assert receiver.received_drives(data)[0]["folder"] == received.name
+    # Once the mistake is mended, the receiver makes the files when it next starts, and the note goes.
+    monkeypatch.undo()
+    assert receiver.build_waiting(data) == 1 and receiver.build_waiting(data) == 0
+    assert (received / "report.md").exists() and not (received / receiver.NOT_BUILT_FILE).exists()
+    assert "jeep drive" in (data / "all-drives.csv").read_text(encoding="utf-8")

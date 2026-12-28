@@ -85,6 +85,43 @@ def build_from_journal(folder: Path) -> list[str]:
     return sorted(wanted)
 
 
+def build_or_say_why_not(folder: Path) -> bool:
+    """``build_from_journal``, never raising: when it can't, a note in the folder says why. The
+    journal is safe either way, so the files can be made later. True when files were made."""
+    try:
+        made = build_from_journal(folder)
+        if made:
+            log.info("built %s of %s from its journal", ", ".join(made), folder.name)
+        return bool(made)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("could not build %s from its journal: %r", folder.name, exc)
+        try:
+            (folder / NOT_BUILT_FILE).write_text(
+                f"The log and report could not be made from this drive's journal:\n{exc!r}\n\n"
+                "The receiver tries again each time it starts (after every update of the app).\n"
+                f'By hand: wrangler-obd from-journal "{folder}" --write\n', encoding="utf-8")
+        except OSError:
+            pass
+        return False
+
+
+def build_waiting(data_dir: Path) -> int:
+    """Make the files of every recorder's drive in ``data_dir`` that has none yet: the PC went off
+    before it could, or its code could not at the time and has been mended since. Returns how many."""
+    done = 0
+    try:
+        folders = sorted(p for p in Path(data_dir).iterdir() if p.is_dir())
+    except OSError:
+        return 0
+    for folder in folders:
+        if (folder / "report.json").exists() or not _read_json(folder / "pi-drive.json", {}).get("recorder"):
+            continue
+        done += build_or_say_why_not(folder)
+    if done:
+        logbook.update_all_drives(Path(data_dir))
+    return done
+
+
 def _write_json(path: Path, data) -> None:
     """Write via a temporary file, so a half-written file is never left behind."""
     tmp = path.with_name(path.name + ".tmp")
@@ -217,18 +254,7 @@ class Receiver:
 
     def _after_arrival(self, folder: Path) -> None:
         """A drive that came as a journal alone (the recorder's) gets its log and report made here."""
-        try:
-            made = build_from_journal(folder)
-            if made:
-                log.info("built %s from its journal", ", ".join(made))
-        except Exception as exc:  # noqa: BLE001 - the journal is safe; the files can be made again
-            log.warning("could not build %s from its journal: %r", folder.name, exc)
-            try:
-                (folder / NOT_BUILT_FILE).write_text(
-                    f"The log and report could not be made from this drive's journal:\n{exc!r}\n\n"
-                    f'Try again with: wrangler-obd from-journal "{folder}" --write\n', encoding="utf-8")
-            except OSError:
-                pass
+        build_or_say_why_not(folder)
         logbook.update_all_drives(self.data_dir)
 
     def _folder_name(self, meta: dict) -> str:
@@ -442,6 +468,8 @@ def serve(data_dir: Path | None = None, host: str = "0.0.0.0", port: int = sync.
     garage = Garage(cars)
     handler = type("BoundReceiverHandler", (Handler,), {"garage": garage})
     server = OnePortServer((host, port), handler)
+    for folder in cars.values():  # drives that arrived and never got their files
+        threading.Thread(target=build_waiting, args=(Path(folder),), daemon=True).start()
     udp = None
     if discovery_port is not None:
         udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
