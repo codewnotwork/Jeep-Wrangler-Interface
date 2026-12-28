@@ -1331,7 +1331,8 @@ class CarLogger:
         try:
             while reason is None:
                 self.quit.wait(0.25 if not started else 1)
-                if not started and monitor.engine_on_at is not None:
+                if not started and (monitor.engine_on_at is not None or monitor.engine_ran):
+                    # (engine_ran alone: it ran while the codes were read and had stopped by the first sample)
                     started = monitor.engine_ran = True
                     log.info("engine started")
                     self.state = "recording a drive"
