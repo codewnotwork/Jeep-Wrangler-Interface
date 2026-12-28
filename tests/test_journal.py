@@ -43,7 +43,7 @@ def test_an_exchange_is_one_line_with_the_bytes_as_they_were(tmp_path):
     j.event("power", outside=False)
     assert j.close() == {"lines": 5, "bytes": j.bytes, "error": None}
     header, ask, failed, power, end = lines(tmp_path / journal.FILE)
-    assert header == {"journal": 1, "source": "truck", "t": 100.0, "wall": 1_800_000_000.0, "drive_id": "d1"}
+    assert header == {"journal": 1, "source": "vehicle", "t": 100.0, "wall": 1_800_000_000.0, "drive_id": "d1"}
     assert ask == {"t": 100.0, "tx": "010C1\r", "ms": 41, "rx": "41 0C 0B B8 \r\r>"}
     assert failed == {"t": 100.041, "tx": "ATRV\r", "ms": 500, "err": "TransportError: no answer"}
     assert power == {"t": 100.541, "ev": "power", "outside": False}

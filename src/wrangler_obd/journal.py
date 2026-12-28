@@ -8,8 +8,8 @@ again from the truck's own words.
 The file is ``journal.jsonl`` in the drive's folder while it is recorded, and
 ``journal.jsonl.gz`` once the drive is saved (``pack``). Every line is one JSON object:
 
-* The first line is the header: ``{"journal": 1, "source": "truck", "t": ..., "wall": ...}``
-  plus whatever the logger says about the drive. ``source`` is "truck" or "simulator".
+* The first line is the header: ``{"journal": 1, "source": "vehicle", "t": ..., "wall": ...}``
+  plus whatever the logger says about the drive. ``source`` is "vehicle" or "simulator".
 * An exchange: ``{"t": 12.345, "tx": "010C1\\r", "rx": "41 0C 0B B8 \\r\\r>", "ms": 41}``.
   ``tx`` and ``rx`` are the bytes as text, one character per byte. ``err`` in place of ``rx``
   when nothing came back; ``"at": "write"`` when the request itself could not be sent.
@@ -66,7 +66,7 @@ class Journal:
         self.clock, self.wall = clock, wall
         self.min_free_mb, self.max_bytes = min_free_mb, max_bytes
         self._free_mb = free_mb or _free_mb
-        self.source = "truck"
+        self.source = "vehicle"
         #: Why the journal of the drive being recorded (or the last one) is not whole; None when it is.
         self.error: str | None = None
         self.lines = 0     #: written to the open file (or the last one)

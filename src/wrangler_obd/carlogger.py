@@ -987,7 +987,7 @@ class CarLogger:
             return
         try:
             kind = type(elm.transport).__name__
-            self.journal.source = "simulator" if kind.startswith("Simulated") else "truck"
+            self.journal.source = "simulator" if kind.startswith("Simulated") else "vehicle"
             elm.journal = self.journal
             self.journal.event("adapter", what=what, transport=kind)
         except Exception as exc:  # noqa: BLE001
@@ -1084,7 +1084,10 @@ class CarLogger:
                           recover=self._recover_adapter, engine_on_rpm=float(cfg["engine_on_rpm"]))
         self.idle.clear()
         self.health.begin(folder)
-        self._journal_begin(folder, drive_id, "drive", started_at_key_on=key_on)
+        self._journal_begin(folder, drive_id, "drive", started_at_key_on=key_on,
+                            # What the PC needs to work the drive out the way this logger did.
+                            speed_factor=float(cfg.get("speed_factor") or 1.0), tires=cfg.get("tires"),
+                            engine_on_rpm=float(cfg["engine_on_rpm"]), notes=cfg.get("notes", ""))
         self.monitor = monitor
         self.state = "key on: reading codes before the start (wait for blink code 13)" if key_on else "recording a drive"
         self.led.show("solid" if key_on else "heartbeat")

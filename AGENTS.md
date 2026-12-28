@@ -232,7 +232,7 @@ what the owner wrote about that drive.
 request the Pi sent to the adapter and the reply exactly as it came back, one JSON line each, with
 the time (`journal.py` describes the lines and reads them: `journal.read(path)`). `log.csv` holds
 values after their formulas; the journal holds what the truck said, so a reading can be worked out
-again when a formula is in doubt. Its header says `"source": "truck"` or `"simulator"`. `journal`
+again when a formula is in doubt. Its header says `"source": "vehicle"` or `"simulator"`. `journal`
 in `pi-drive.json` says how many lines it has and, in `error`, why it is not whole when it isn't.
 
 Start with two tables in the data folder. `all-drives.csv` has one row per recording, oldest
