@@ -1088,6 +1088,8 @@ class CarLogger:
                             # What the PC needs to work the drive out the way this logger did.
                             speed_factor=float(cfg.get("speed_factor") or 1.0), tires=cfg.get("tires"),
                             engine_on_rpm=float(cfg["engine_on_rpm"]), notes=cfg.get("notes", ""))
+        # Where this recording's own clock stands (the elapsed_s of log.csv), so the two can be lined up.
+        self._journal_event("logger", what="recording", elapsed=round(monitor.clock(), 3))
         self.monitor = monitor
         self.state = "key on: reading codes before the start (wait for blink code 13)" if key_on else "recording a drive"
         self.led.show("solid" if key_on else "heartbeat")

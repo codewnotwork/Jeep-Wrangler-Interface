@@ -268,7 +268,13 @@ def test_a_drive_carries_its_journal_to_the_pc(tmp_path, pc):  # noqa: F811
     events = [d for d in got if "ev" in d]
     assert events[0] == {"t": events[0]["t"], "ev": "adapter", "what": "opened", "transport": "SimulatedTransport"}
     assert any(d["ev"] == "power" and d["outside"] is True for d in events)
-    assert [d["reason"] for d in events if d["ev"] == "logger"] == ["engine off"]
+    began, ended = [d for d in events if d["ev"] == "logger"]
+    assert began["what"] == "recording" and ended["what"] == "ended" and ended["reason"] == "engine off"
+    # The recording's own clock can be lined up with the journal's: the first row of log.csv is a
+    # request for the engine speed at that moment.
+    zero = began["t"] - began["elapsed"]
+    first = float((folder / "log.csv").read_text().splitlines()[1].split(",")[1])
+    assert any(d.get("tx", "").startswith("010C") and abs(d["t"] - zero - first) < 0.005 for d in got)
     times = [d["t"] for d in got[1:]]
     assert times == sorted(times)
     # The same rows are in log.csv: the journal is beside it, not in its place.
