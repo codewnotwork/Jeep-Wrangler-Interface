@@ -1,5 +1,6 @@
 import json
 import socket
+import subprocess
 import threading
 import time
 
@@ -215,7 +216,60 @@ def test_key_off_shutdown_waits_for_upload_then_powers_off(tmp_path):
     lg.check_power(60, False)
     assert not off  # no PC yet: keep trying for 30 s
     lg.check_power(75, False)
-    assert off == [True] and lg.quit.is_set()
+    assert off == [True] and not lg.quit.is_set()  # systemd stops the logger, not the logger itself
+
+
+class _BoardWithoutPower(carlogger.NoPowerBoard):
+    name = "board"
+
+    def external(self):
+        return False
+
+
+def test_the_logger_runs_until_the_shutdown_request_has_gone_out(tmp_path):
+    """On the Trax and the Jeep (12/28) the logger ended in the moment it asked: systemd then ended the
+    request with it and started the logger again, until the board's 15 minutes were over."""
+    lg, _ = logger_for(tmp_path, power_off_confirm_s=0, grace_s=0)
+    lg.power, lg._connect = _BoardWithoutPower(), lambda: None  # home: the adapter is not plugged in
+    program = threading.Thread(target=lg.run, daemon=True)
+    asked, running = threading.Event(), []
+
+    def poweroff():
+        program.join(1.0)  # as long as a slow ``systemctl`` could take
+        running.append(program.is_alive())
+        asked.set()
+
+    lg.poweroff = poweroff
+    program.start()
+    try:
+        assert asked.wait(30) and running == [True]
+    finally:
+        lg.quit.set()  # what systemd's stop does (``main``)
+        lg.kick.set()
+    program.join(30)
+    assert not program.is_alive()
+
+
+def test_a_shutdown_request_that_fails_is_repeated_and_forgotten_when_the_power_is_back(tmp_path):
+    asked = []
+    lg, _ = logger_for(tmp_path, grace_s=0, power_off_confirm_s=3)
+
+    def poweroff():
+        asked.append(True)
+        raise subprocess.CalledProcessError(1, ["systemctl", "poweroff"], stderr="no")
+
+    lg.poweroff = poweroff
+    lg.check_power(0, False)
+    lg.check_power(3, False)
+    lg.check_power(4, False)
+    assert len(asked) == 1  # not every second
+    lg.check_power(3 + carlogger.POWER_OFF_AGAIN_S, False)
+    assert len(asked) == 2
+    lg.check_power(70, True)
+    assert not lg.power_lost.is_set() and not lg.quit.is_set()  # the key is back on: it records again
+    lg.check_power(71, False)
+    lg.check_power(74, False)
+    assert len(asked) == 3
 
 
 def test_shutdown_after_everything_sent_or_grace(tmp_path):
