@@ -254,7 +254,12 @@ def _build(lines: list[dict], header: dict, car: cars.Car, markers: list[dict]) 
         rows.clock.insert(0, (header["t"], float(header["wall"])))
     data = rows.elapsed()
     speed_factor = float(header.get("speed_factor") or 1.0)
-    key_on = bool(header.get("started_at_key_on"))
+    by_recorder = any(e.get("ev") == "recorder" for e in recorded.events)
+    if "started_at_key_on" in header:
+        key_on = bool(header["started_at_key_on"])
+    else:  # the recorder doesn't say: the first engine speed it read does
+        first_rpm = next((v["rpm"] for _, v in data if "rpm" in v), None)
+        key_on = first_rpm is not None and first_rpm < float(header.get("engine_on_rpm") or battery.RUNNING_RPM)
     end = recorded.last_t or start
 
     first = _vehicle_info(recorded.adapter(start), None)
@@ -264,6 +269,8 @@ def _build(lines: list[dict], header: dict, car: cars.Car, markers: list[dict]) 
     if saving is not None:
         # The logger said where its read at the end begins: a look at the codes after that is it.
         fresh = bool(status_at) and status_at[-1] >= saving
+    elif by_recorder:
+        fresh = bool(status_at)  # no start-up and end read: the codes are looked at all along
     else:
         # One look at the codes in the whole journal is the start-up read, however short the drive was.
         fresh = len(status_at) > 1 and end - status_at[-1] <= END_READ_S
@@ -272,6 +279,8 @@ def _build(lines: list[dict], header: dict, car: cars.Car, markers: list[dict]) 
     if last is not None and last.get("status") is not None and fresh:
         end_read = bool(last.get("tests"))
         info, when, read_t = (_filled_in(last, first) if first else last), "end of recording", status_at[-1:]
+        if by_recorder:
+            when = f"last look at the codes, {end - status_at[-1]:.0f} s before the end of the recording"
     summary = report.summarize_log(data, data[-1][0] - data[0][0] if data else 0.0)
     mpg = economy.summarize(data, speed_factor)
     notes = header.get("notes") or ""

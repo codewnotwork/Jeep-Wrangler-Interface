@@ -1,0 +1,219 @@
+"""The recorder (``wrangler_obd.recorder``): one list of questions, one loop, one gate."""
+
+import threading
+
+import pytest
+from test_carlogger import StoppableVehicle
+from test_checks import CrankFaultTransport, KeyOnVehicle
+
+from wrangler_obd import cars, journal, live, recorder
+from wrangler_obd.desk import build
+from wrangler_obd.elm327 import Elm327
+from wrangler_obd.simulator import SimulatedTransport
+from wrangler_obd.transport import TransportError
+
+JEEP = cars.load("jeep")
+
+
+def recording(tmp_path, vehicle, seconds, transport=None, after=(), prepare=None, **settings):
+    """Record ``vehicle`` for at most ``seconds``. ``after``: (seconds, what to do) pairs.
+    Returns (why it ended, the recorder, the journal's lines, the folder)."""
+    elm = Elm327(transport or SimulatedTransport(vehicle))
+    notes = journal.Journal()
+    notes.source = "simulator"
+    elm.journal = notes
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    notes.open(tmp_path / journal.FILE, drive_id="test", kind="key on", vehicle="jeep")
+    elm.connect()
+    rec = recorder.Recorder(elm, JEEP, **settings)
+    if prepare:
+        prepare(rec)
+    stop = threading.Event()
+    timers = [threading.Timer(seconds, stop.set)] + [threading.Timer(t, do) for t, do in after]
+    for t in timers:
+        t.start()
+    try:
+        reason = rec.run(stop)
+    finally:
+        for t in timers:
+            t.cancel()
+        notes.close()
+    return reason, rec, list(journal.read(tmp_path / journal.FILE)), tmp_path
+
+
+def sent(lines):
+    return [ln["tx"].strip() for ln in lines if "tx" in ln]
+
+
+def events(lines, what):
+    return [ln for ln in lines if ln.get("ev") == "recorder" and ln.get("what") == what]
+
+
+def test_a_key_on_start_is_recorded_and_the_pc_makes_the_drive_of_it(tmp_path):
+    vehicle = KeyOnVehicle(start_at=2.0)
+    reason, rec, lines, folder = recording(tmp_path, vehicle, 7)
+    assert reason == recorder.STOPPED and rec.engine_ran and rec.ready
+    asked = sent(lines)
+    # Everything that went out is something that only reads.
+    for cmd in asked:
+        live.check(cmd)
+    assert {"03", "07", "0A", "0101", "0902"} <= set(asked) and any(a.startswith("06") for a in asked)
+    assert any(a.startswith("3E01") for a in asked)
+    assert events(lines, "begun")[0]["version"] == recorder.VERSION and events(lines, "ready") and events(lines, "planned")
+    # With the engine off, the engine speed and the voltage are asked for many times a second.
+    began = events(lines, "begun")[0]["t"]
+    watching = [ln for ln in lines if "tx" in ln and began + 1.0 <= ln["t"] < began + 2.0]
+    assert sum(ln["tx"].startswith("ATRV") for ln in watching) >= 5
+    assert sum(ln["tx"].startswith("010C") for ln in watching) >= 5
+
+    drive = build.from_folder(folder)
+    doc = drive.report
+    assert doc["data_source"] == "simulator" and doc["vehicle"]["vin"] == "1J4AA2D10AL000000"
+    assert doc["trouble_codes"]["stored"][0]["code"] == "P0456" and doc["trouble_codes"]["pending"][0]["code"] == "P0171"
+    assert doc["onboard_tests"] and doc["readiness"] and doc["freeze_frame"]
+    assert doc["cranking"]["cranking_min_v"] < 10.8 and doc["cranking"]["resting_v"] > 12.3
+    assert "before the end of the recording" in doc["vehicle_data_read_at"]
+    assert any(x["key"] == "trans_temp_b010" for x in doc["manufacturer_readings"])
+    # A running row has every fast reading in it, as the logger's rows have.
+    running = [v for _, v in drive.rows.samples if v.get("rpm", 0) > 400]
+    assert len(running) > 10
+    whole = [v for v in running if {"rpm", "speed", "coolant_temp", "map", "ltft_b1", "throttle"} <= set(v)]
+    assert len(whole) >= 0.8 * len(running)
+    assert any("x_trans_temp_b010" in v for _, v in drive.rows.samples)
+
+
+def test_nothing_that_writes_gets_past_the_gate(tmp_path):
+    vehicle = StoppableVehicle()
+    elm = Elm327(SimulatedTransport(vehicle))
+    elm.connect()
+    rec = recorder.Recorder(elm, JEEP)
+    for cmd in ("04", "2E010203", "3101", "1003", "ATCAF0", "ATMA", "14FFFF"):
+        with pytest.raises(live.Refused):
+            elm.command(cmd)
+    sent_to_car = []
+    real = elm.transport.write
+    elm.transport.write = lambda data: (sent_to_car.append(data), real(data))[1]
+    rec.questions.insert(0, recorder.Question("clear", lambda r: elm.command("04"), recorder.pace(0, 0, 0)))
+    for _ in range(5):
+        rec.step()
+    assert rec.questions[0].done and not any(d.startswith(b"04") for d in sent_to_car) and sent_to_car
+
+
+def test_it_ends_when_the_car_goes_quiet(tmp_path):
+    vehicle = StoppableVehicle()
+    transport = SimulatedTransport(vehicle)
+    real = transport._handle
+    quiet = threading.Event()
+    transport._handle = lambda cmd: "NO DATA" if quiet.is_set() and not cmd.startswith("AT") else real(cmd)
+    reason, rec, lines, _ = recording(tmp_path, vehicle, 20, transport=transport, after=[(2.0, quiet.set)], key_off_s=1.5)
+    assert reason == recorder.CAR_QUIET and rec.engine_ran
+    ended = events(lines, "ended")[0]
+    assert ended["reason"] == recorder.CAR_QUIET and 3.0 <= ended["t"] - events(lines, "begun")[0]["t"] <= 6.0
+
+
+def test_a_crank_that_costs_the_cars_answers_is_ridden_through(tmp_path):
+    vehicle = KeyOnVehicle(start_at=1.5)
+    reason, rec, lines, folder = recording(tmp_path, vehicle, 7, transport=CrankFaultTransport(vehicle, "can", 1.5),
+                                           key_off_s=5)
+    assert reason == recorder.STOPPED and rec.engine_ran
+    doc = build.from_folder(folder).report
+    assert doc["cranking"]["cranking_min_v"] < 10.8  # the adapter's own voltage reading kept working
+    assert doc["crank_contact_gaps"] and doc["crank_contact_gaps"][0]["to_s"] is not None
+
+
+def test_an_adapter_that_drops_off_is_set_up_again_or_given_up_on(tmp_path):
+    vehicle = StoppableVehicle()
+    transport = SimulatedTransport(vehicle)
+    real, gone, recovered = transport.write, threading.Event(), []
+
+    def write(data):
+        if gone.is_set():
+            raise TransportError("device disconnected")
+        real(data)
+
+    transport.write = write
+
+    def recover(elm):
+        recovered.append(1)
+        if len(recovered) >= 3:
+            gone.clear()
+        elm.reinit()
+
+    reason, rec, lines, _ = recording(tmp_path, vehicle, 5, transport=transport, after=[(1.5, gone.set)],
+                                      recover=recover, key_off_s=30)
+    assert reason == recorder.STOPPED and len(recovered) >= 3 and events(lines, "adapter lost")
+    last = [ln for ln in lines if "rx" in ln][-1]
+    assert last["t"] > events(lines, "adapter lost")[0]["t"] + 0.4  # and it carried on afterwards
+
+    gone.clear()
+    recovered.clear()
+    reason, _, lines, _ = recording(tmp_path / "2", vehicle, 20, transport=transport, after=[(1.0, gone.set)],
+                                    recover=lambda elm: elm.reinit(), key_off_s=30, adapter_gone_s=1.5)
+    assert reason == recorder.ADAPTER_GONE
+
+
+def test_a_question_that_keeps_failing_rests_and_the_rest_is_asked(tmp_path):
+    vehicle = StoppableVehicle()
+    transport = SimulatedTransport(vehicle)
+    real = transport._handle
+    transport._handle = lambda cmd: "BUFFER FULL" if cmd.startswith("06") else real(cmd)
+
+    def often(rec):
+        next(q for q in rec.questions if q.key == "self_tests").pace = recorder.pace(0.2, 0.2, 0.2)
+
+    reason, rec, lines, _ = recording(tmp_path, vehicle, 3, transport=transport, prepare=often)
+    (resting,) = events(lines, "resting")
+    assert resting["question"] == "self_tests" and resting["seconds"] > 20
+    assert sum(a.startswith("06") for a in sent(lines)) <= 3 * 2  # each try may ask twice
+    assert sum(a.startswith("010C") for a in sent(lines)) > 20 and rec.ready
+
+
+def test_a_reading_the_car_lists_but_never_gives_leaves_its_group(tmp_path):
+    def forgetful(rec):
+        real = rec.elm.read_group
+
+        def read_group(keys, suffix=None):
+            got = real(keys, suffix)
+            got.pop("speed", None)  # listed as supported, never in the answer
+            return got
+
+        rec.elm.read_group = read_group
+
+    reason, rec, lines, _ = recording(tmp_path, StoppableVehicle(), 3, prepare=forgetful)
+    regrouped = events(lines, "regrouped")
+    assert [e["left_out"] for e in regrouped] == [["speed"]] and "speed" not in regrouped[0]["group"]
+    keys = [q.key for q in rec.questions if not q.done]
+    assert "speed" in keys and not any("+speed" in k or "speed+" in k for k in keys)
+    # The rest of its group is still asked as often as before.
+    assert sum(a.startswith("01" + "".join(f"{recorder.PIDS[k].pid:02X}" for k in regrouped[0]["group"])) for a in sent(lines)) > 10
+
+
+def test_what_is_asked_next():
+    now = [100.0]
+    elm = Elm327(SimulatedTransport(StoppableVehicle()))
+    rec = recorder.Recorder(elm, JEEP, clock=lambda: now[0])
+    order = []
+
+    def q(key, watch, off, run):
+        return recorder.Question(key, lambda r: order.append(key), recorder.pace(watch, off, run))
+
+    rec.questions = [q("pulse", 0, None, 0), q("slow", 1.0, None, 1.0), q("codes", 30.0, None, 30.0), q("off only", None, 5.0, None)]
+    for _ in range(16):
+        if not rec.step():
+            now[0] += recorder.MIN_GAP_S
+    # At the start everything is asked once, in the order of the list, with the pulse in between;
+    # after that the pulse, as often as it may be.
+    assert order[:6] == ["pulse", "slow", "pulse", "codes", "pulse", "off only"] and set(order[6:]) == {"pulse"} and rec.ready
+    order.clear()
+    now[0] += 1.0
+    for _ in range(8):
+        if not rec.step():
+            now[0] += recorder.MIN_GAP_S
+    assert order.count("slow") == 1 and order.count("pulse") >= 3 and "off only" not in order and "codes" not in order
+    assert rec.state == recorder.WATCH
+    now[0] += 500.0
+    assert rec.state == recorder.OFF
+    rec._heard_rpm(700.0)
+    assert rec.state == recorder.RUN and rec.engine_ran
+    rec._heard_rpm(0.0)
+    assert rec.state == recorder.WATCH  # it stopped: a start is watched for again

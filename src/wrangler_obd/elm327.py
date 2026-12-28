@@ -255,6 +255,10 @@ class Elm327:
         #: When set (``journal.Journal``), every byte to and from the adapter is noted there as it
         #: was, before anything is made of it. The in-car logger sets it; it never raises.
         self.journal = None
+        #: When set, every command is shown to it before it is sent, and what it raises stops the
+        #: command (``live.check``: only requests that read, and adapter settings that cannot turn
+        #: a read into something else). The recorder sets it, so one place decides what may go out.
+        self.gate = None
 
     # -- low level -------------------------------------------------------
 
@@ -291,6 +295,8 @@ class Elm327:
         if self._stop_requested:
             self._stop_requested = False
             raise Cancelled()
+        if self.gate is not None:
+            self.gate(cmd)
         self._send((cmd + "\r").encode("ascii"))
         reply = self._reply_text(self._receive(timeout or self.timeout), cmd)
         if not reply:
