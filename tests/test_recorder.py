@@ -530,7 +530,10 @@ def test_silence_at_key_off_does_not_count_against_a_pid(tmp_path, monkeypatch):
     monkeypatch.setattr(pidsearch.PidSearch, "read_some", lambda self, elm, t, speed=None: counted.append((t, speed)))
     vehicles.use("trax")
     try:
-        lg, key_off = key_on_logger(tmp_path, StoppableVehicle())
+        # As after ten minutes of driving: no start is watched for any more, so the search has its turn
+        # also with no word from the engine.
+        lg, key_off = key_on_logger(tmp_path, StoppableVehicle(), crank_wait_s=0.1)
+        lg.cfg["key_off_quiet_s"] = 5
         elm = lg._connect()
         threading.Timer(4, key_off.set).start()
         folder = lg.record_journal(elm)
