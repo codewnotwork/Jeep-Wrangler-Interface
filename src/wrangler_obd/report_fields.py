@@ -547,7 +547,7 @@ class PiHealth(TypedDict):
 
 class JournalInfo(TypedDict, total=False):
     lines: Annotated[int, Doc("lines in it")]
-    bytes: Annotated[int, Doc("size before it was packed", "bytes")]
+    bytes: Annotated[int | None, Doc("size before it was packed; null: not counted, power was cut", "bytes")]
     error: Annotated[str | None, Doc("why it is not whole; null: nothing went wrong")]
     file: Annotated[str | None, Doc("its file; null: none was saved")]
 
@@ -558,7 +558,13 @@ class PiDrive(TypedDict, total=False):
     start_epoch: Annotated[float, Doc("start, seconds since 1970", "s")]
     end_epoch: Annotated[float, Doc("end, seconds since 1970", "s")]
     duration_s: Annotated[float, Doc("length", "s")]
-    samples: Annotated[int, Doc("rows in log.csv")]
+    samples: Annotated[int | None, Doc("rows in log.csv; null: the recorder made it, and the PC makes the rows")]
+    recorder: Annotated[int, Doc(
+        "given when the recorder (recorder.py) made the recording, with its version. The Pi kept the journal and nothing else; "
+        "the PC made log.csv, the report, voltage.csv, codes.csv and items.csv from it when the drive arrived. The recording "
+        "runs from key on to key off, so it can hold more than one engine start and time with the engine off. Its codes were "
+        "read during the recording, not after it")]
+    item_watch: Annotated[ItemWatch, Doc("the unlabeled items the recorder read; the PC puts it in the report")]
     end_reason: Annotated[str, Doc(
         "why the recording ended. 'key off' can follow a dead engine: once rpm has read 0 for 2 s, a speed from before that is ignored")]
     started_at_key_on: Annotated[bool, Doc("the recording began with the engine off")]
@@ -583,14 +589,18 @@ FILES: dict[str, str] = {
                         "when a formula is in doubt. journal.jsonl: power was cut",
     "from-journal/": "log.csv and the report built again from the journal by `wrangler-obd from-journal --write`. The Pi's own files "
                      "stay the ones to read until the owner says otherwise",
-    "log.csv": "every sample, metric. Speeds are raw (no tire correction). A blank cell was not read on that pass",
+    "log.csv": "every sample, metric. Speeds are raw (no tire correction). A blank cell was not read on that pass. In a "
+               "recorder's drive (pi-drive.json has `recorder`) the PC made it, and a row begins at each engine speed reading",
     "pi-drive.json": "Pi drives only: how the recording went and why it ended",
     "pi-health.jsonl": "Pi drives only: the Pi's temperature, power flags, adapter resets, restarts and messages",
     "codes.csv": "the check engine light, code count and pending codes every 30 s; 'not read' is not 'none'",
     "code-events.json": "every code and the freeze frame, saved at the moment something changed",
     "self-tests.jsonl": "Mode 06 and readiness, read about every 10 minutes during the drive",
     "voltage.csv": "every voltage reading from key on until the engine ran",
-    "items.csv": "answers of the engine computer's unlabeled items, for `wrangler-obd decode`",
+    "items.csv": "answers of the engine computer's unlabeled items, for `wrangler-obd decode`. In a recorder's drive it also "
+                 "holds the module readings that are columns of log.csv",
+    "report-not-built.txt": "a recorder's drive whose files the PC could not make from the journal, and why. The journal is "
+                            "whole; the receiver tries again each time it starts",
     "markers.json": "notes with a time",
     "drive-notes.txt": "what the owner wrote about the drive",
     "all-drives.csv": "in the data folder: one row per recording, oldest first, US units. Blank: not measured or not read. "
