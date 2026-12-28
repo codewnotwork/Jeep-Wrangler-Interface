@@ -9,7 +9,7 @@ import pytest
 from test_carlogger import logger_for
 from test_checks import KeyOnVehicle, _faulty_key_on, _key_on_logger
 
-from wrangler_obd import cars, extras, journal, pisetup, survey, vehicles
+from wrangler_obd import cars, extras, journal, pidsearch, pisetup, survey, vehicles
 from wrangler_obd.cli import main as cli_main
 from wrangler_obd.desk import build, compare, decode, replay
 from wrangler_obd.desk import rows as rows_mod
@@ -189,6 +189,24 @@ def test_a_drive_built_from_its_journal_says_what_the_logger_said(tmp_path):
     assert {p.name: p.read_bytes() for p in folder.iterdir() if p.is_file()} == before
     assert {"log.csv", "report.json", "report.md"} <= {p.name for p in (folder / "from-journal").iterdir()}
     assert json.loads((folder / "from-journal" / "report.json").read_text(encoding="utf-8")) == drive.report
+
+
+def test_the_pid_search_does_not_change_what_is_built(tmp_path, monkeypatch):
+    # It asks single computers for standard readings too: those are not the log's own.
+    monkeypatch.setattr(pidsearch, "STILL_S", 0.0)
+    vehicles.use("trax")
+    try:
+        lg, vehicle = logger_for(tmp_path)
+        elm = lg._connect()
+        threading.Timer(4, lambda: setattr(vehicle, "engine_off", True)).start()
+        folder = lg.record(elm)
+        rows = list(csv.DictReader(open(folder / pidsearch.ANSWERS, encoding="utf-8")))
+        assert {("7E0", "0101", "answer"), ("7E2", "0142", "answer")} <= {(r["module"], r["request"], r["result"]) for r in rows}
+        result, drive = checked(folder)
+        assert "pid_search" in result["report"]["expected"]
+        assert 0 < len(drive.rows.samples) - result["rows"]["rows"] <= 8
+    finally:
+        vehicles.use("jeep")
 
 
 def test_a_key_on_start_gives_the_same_crank(tmp_path):

@@ -45,7 +45,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
 
-from . import battery, checks, drives, durable, economy, extras, itemwatch, report
+from . import battery, checks, drives, durable, economy, extras, itemwatch, pidsearch, report
 from .elm327 import GROUP_MAX, DtcReport, Elm327, ElmError
 from .pids import PIDS, to_imperial
 from .transport import TransportError
@@ -186,6 +186,7 @@ class Monitor:
     def __init__(self, elm: Elm327, out: Path, notes: str = "", speed_factor: float = 1.0,
                  tires: dict | None = None, sync_every_s: float | None = None,
                  crank_focus: bool = False, items: "itemwatch.ItemWatch | None" = None,
+                 search: "pidsearch.PidSearch | None" = None,
                  live=None, ride_through_s: float = 0.0, drive_ride_through_s: float = 0.0,
                  recover: "Callable[[Elm327], None] | None" = None,
                  engine_on_rpm: float = battery.RUNNING_RPM) -> None:
@@ -234,6 +235,10 @@ class Monitor:
         #: The in-Jeep logger sets this; the app's own recordings leave it off.
         self.items = items
         self.item_summary: dict | None = None
+        #: Published PIDs tried on this car, a few per pass (``pidsearch.py``). Set by the in-car logger.
+        self.search = search
+        self.search_summary: dict | None = None
+        self._search_drops = 0
         self.start_info: dict | None = None
         self.phase = "starting"
         self.samples: deque[tuple[float, dict[str, float]]] = deque(maxlen=BUFFER)
@@ -545,6 +550,15 @@ class Monitor:
             summary = {}
         self.item_summary = {**summary, "error": repr(exc)}
 
+    def _search_failed(self, exc: Exception) -> None:
+        """The same for the PID search."""
+        search, self.search = self.search, None
+        try:
+            summary = search.finish()
+        except Exception:  # noqa: BLE001 - the reason below is what matters
+            summary = {}
+        self.search_summary = {**summary, "error": repr(exc)}
+
     def _run(self) -> None:
         self.out.mkdir(parents=True, exist_ok=True)
         try:
@@ -560,6 +574,11 @@ class Monitor:
                         self.items.start(self.out)
                     except Exception as exc:  # the drive is logged without them
                         self._items_failed(exc)
+                if self.search is not None:
+                    try:
+                        self.search.start(self.out)
+                    except Exception as exc:
+                        self._search_failed(exc)
                 self.elm.fast = True
                 self._self_test_due = self.clock() + SELF_TEST_S
                 while not self._stop.is_set():
@@ -604,16 +623,21 @@ class Monitor:
                             fh.flush()
                             if self.items is not None:
                                 self.items.flush()
+                            if self.search is not None:
+                                self.search.flush()
                         if self.sync_every_s and tick - last_sync >= self.sync_every_s:
                             last_sync = tick
                             fh.flush()
                             os.fsync(fh.fileno())
                             if self.items is not None:
                                 self.items.flush(to_disk=True)
+                            if self.search is not None:
+                                self.search.flush(to_disk=True)
                         # This pass is on the card. What follows is extra: losing the adapter in it
                         # is a gap like any other.
                         if self.crank.done or (self._stopped_at is not None and not focus):
                             self._read_items(t)
+                            self._search_pids(t, values.get("speed"))
                             self._answer_live()
                             if tick - last_codes >= CODE_CHECK_S:
                                 last_codes = tick
@@ -651,6 +675,11 @@ class Monitor:
                     self.item_summary = self.items.finish()
                 except Exception as exc:  # the drive itself still gets saved
                     self.item_summary = {"error": repr(exc)}
+            if self.search is not None:
+                try:
+                    self.search_summary = self.search.finish()
+                except Exception as exc:
+                    self.search_summary = {"error": repr(exc)}
             try:
                 self._save()
             except Exception as exc:
@@ -685,6 +714,21 @@ class Monitor:
             raise
         except Exception as exc:  # a fault in the item watch must not end the drive
             self._items_failed(exc)
+
+    def _search_pids(self, t: float, speed: float | None) -> None:
+        """A few published PIDs this car has not been asked for yet, under the same rules as the hidden items."""
+        if self.search is None:
+            return
+        try:
+            self.search.read_some(self.elm, t, speed)
+            self._search_drops = 0
+        except TransportError as exc:
+            self._search_drops += 1
+            if self._search_drops >= ITEM_DROPS_MAX:
+                self._search_failed(exc)
+            raise
+        except Exception as exc:  # a fault in the search must not end the drive
+            self._search_failed(exc)
 
     def _answer_live(self) -> None:
         """Live questions from the PC, slotted in between passes."""
@@ -1051,6 +1095,8 @@ class Monitor:
             doc["key_on_no_start"] = battery.no_start(self.voltage_trace)
         if self.item_summary is not None:
             doc["item_watch"] = self.item_summary
+        if self.search_summary is not None:
+            doc["pid_search"] = self.search_summary
         doc["markers"] = list(self.markers)
         doc["segments_between_markers"] = report.segments_between(data, self.markers, self.speed_factor)
         durable.write_text(self.out / "report.json", report.to_json(doc))

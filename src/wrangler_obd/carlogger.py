@@ -54,8 +54,8 @@ from glob import glob
 from pathlib import Path
 from typing import Callable
 
-from . import (__version__, battery, checks, drives, durable, economy, health, itemwatch, journal as journal_mod, report,
-               scan as scan_mod, survey as survey_mod, sync, vehicles)
+from . import (__version__, battery, checks, drives, durable, economy, health, itemwatch, journal as journal_mod, pidsearch,
+               report, scan as scan_mod, survey as survey_mod, sync, vehicles)
 from .elm327 import Elm327, ElmError
 from .monitor import SELF_TEST_S, SELF_TESTS_FILE, VOLTAGE_FILE, Monitor
 from .piupdate import GOOD_AFTER_S
@@ -137,6 +137,9 @@ DEFAULTS: dict = {
     #: Does nothing until the survey has found some items. See itemwatch.py.
     "item_watch": True,
     "item_watch_per_pass": 10,
+    #: Ask the car for every published PID, a few per pass, until all have been tried (pidsearch.py).
+    #: Only the Trax has a list; does nothing in the Jeep.
+    "pid_search": True,
     #: Answer live questions from the PC during drives, between passes (``live.Mailbox``).
     "live_in_drive": True,
     #: Update the logger from the PC's copy when home, idle and every drive is sent (``piupdate.py``).
@@ -1081,9 +1084,14 @@ class CarLogger:
         except Exception as exc:  # a damaged item list must not cost the drive
             log.warning("hidden items not read this drive: %r", exc)
             items = None
+        try:
+            search = pidsearch.PidSearch.for_logger(cfg)
+        except Exception as exc:
+            log.warning("no PID search this drive: %r", exc)
+            search = None
         monitor = Monitor(elm, folder, notes=cfg.get("notes", ""), speed_factor=float(cfg.get("speed_factor") or 1.0),
                           tires=cfg.get("tires"), sync_every_s=float(cfg["sync_every_s"]),
-                          crank_focus=key_on, items=items, live=self.mailbox,
+                          crank_focus=key_on, items=items, search=search, live=self.mailbox,
                           ride_through_s=float(cfg.get("crank_ride_through_s") or 0) if key_on else 0.0,
                           drive_ride_through_s=float(cfg.get("drive_ride_through_s") or 0),
                           recover=self._recover_adapter, engine_on_rpm=float(cfg["engine_on_rpm"]))

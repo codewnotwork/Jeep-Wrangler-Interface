@@ -30,7 +30,7 @@ from ..transport import TransportError
 from . import decode, replay, rows as rows_mod
 
 #: Report parts the logger makes while it drives that ``build`` does not make yet.
-NOT_YET = ("item_watch",)
+NOT_YET = ("item_watch", "pid_search")
 #: No engine speed for less than this is one request that failed, not a gap in contact
 #: (the logger waits this long after a miss before it asks again).
 GAP_MIN_S = 0.2
