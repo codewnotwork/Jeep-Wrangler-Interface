@@ -367,6 +367,9 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("decode", help="fit the hidden data items in the Pi's drives against the known readings (no adapter needed)")
     p.add_argument("--data-dir", help="folder with the drives (default: Documents/jeep-data)")
     p.add_argument("--max-drives", type=int, default=30, help="look at this many of the most recent drives (default 30)")
+    p = sub.add_parser("from-journal", help="build a drive's log and report again from its journal and compare them with the Pi's own (no adapter needed)")
+    p.add_argument("folder", nargs="+", help="a drive's folder, as it arrived from the Pi")
+    p.add_argument("--write", action="store_true", help="also write the built files into a 'from-journal' folder inside the drive's folder")
     p = sub.add_parser("bench", help="desk test bench: answer an OBD gauge as the Jeep's engine computer and log what it asks (never on the truck)")
     p.add_argument("--board", help="the bench Feather's COM port (default: find it)")
     p.add_argument("--out", help="folder for requests.csv and summary.md (default: Documents/jeep-data/bench-<date>)")
@@ -390,7 +393,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--count", type=int, default=0, help="stop after this many recordings (default: until Ctrl+C)")
     p.add_argument("--keep", action="store_true", help="also keep every recording as capture-NNNN.sr")
     _lcd_channels(p)
-    p = sub.add_parser("clear", help="clear trouble codes and turn off the check engine light")
+    p = sub.add_parser("clear", help="clear trouble codes and turn off the check engine light. Erases the freeze frame, "
+                                      "readiness and Mode 06 results: save a report first")
     p.add_argument("--yes", action="store_true", help="skip the confirmation prompt")
     p = sub.add_parser("log", help="record PIDs to a CSV file")
     p.add_argument("--out", required=True, help="CSV file to write")
@@ -417,6 +421,10 @@ def main(argv: list[str] | None = None) -> int:
         from . import decoder
 
         return decoder.main((["--data-dir", args.data_dir] if args.data_dir else []) + ["--max-drives", str(args.max_drives)])
+    if args.command == "from-journal":
+        from .desk import compare
+
+        return compare.main(list(args.folder) + (["--write"] if args.write else []))
     if args.command in ("lcd-decode", "lcd-watch"):
         from .bench import lcd
 

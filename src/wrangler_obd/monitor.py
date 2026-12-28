@@ -634,6 +634,10 @@ class Monitor:
         finally:
             self.elm.fast = False
             self.saving = True
+            notes = getattr(self.elm, "journal", None)
+            if notes is not None:
+                # What follows in the journal is the read at the end of the recording, not the drive.
+                notes.event("logger", what="saving", elapsed=round(self.clock(), 3))
             if self._codes_csv is not None:
                 self._codes_csv.close()
                 self._codes_csv = None

@@ -17,9 +17,14 @@ ROOT = Path(__file__).parent.parent
 SRC = ROOT / "src" / "wrangler_obd"
 DOCS = ["AGENTS.md", "README.md", "docs/bench.md", "docs/raspberry-pi.md"]
 
-#: AGENTS.md is read into every AI session, so it costs something on every task. A line belongs there only
-#: when the program can't say it and an agent does worse without it. Raise this only with evidence of that.
-AGENTS_MAX_BYTES = 3600
+#: AGENTS.md is read into every AI session. A line belongs there only when the program can't say it and an
+#: agent does worse without it. Test runs with and without the text (12/2026), agents that kept to the rule:
+#:   ask before SSH to the Pi           0 of 3 without, 3 of 3 with
+#:   the report gives no verdict        1 of 3 without, 3 of 3 with
+#: Kept for caution, not proven (someone could be hurt or the truck damaged; agents did it right without the text):
+#:   no screen while driving, scan and pedal parked with the engine off, the bench Feather never on the truck
+#: Raise this only with evidence like that.
+AGENTS_MAX_BYTES = 900
 
 
 def _read(name):

@@ -486,8 +486,19 @@ class _Always(TypedDict):
     onboard_tests: Annotated[list[OnboardTest], Doc("the PCM's own test results (Mode 06), misfire counts included")]
 
 
+class BuiltFrom(TypedDict):
+    file: Annotated[str, Doc("the journal's file")]
+    journal: Annotated[int | None, Doc("version of the journal's format")]
+    drive_id: Annotated[str | None, Doc("the Pi's name for the drive")]
+    logger_version: Annotated[str | None, Doc("version of the logger that recorded it")]
+    logger_build: Annotated[str | None, Doc("build of the logger that recorded it")]
+
+
 class Report(_Always, total=False):
     """report.json and idle-report.json."""
+
+    built_from: Annotated[BuiltFrom, Doc("given when the PC built this report from the drive's journal")]
+    not_built_from_the_journal_yet: Annotated[list[str], Doc("parts such a report leaves out: missing here, not 'none'")]
 
     vehicle_data_read_at: Annotated[str | None, Doc("when codes, readiness and Mode 06 were read, and whether at the start or the end")]
     recovered_after_power_loss: Annotated[bool, Doc("true: power was cut during the drive, so this was built from the log alone")]
@@ -534,6 +545,13 @@ class PiHealth(TypedDict):
     warnings: Annotated[int, Doc("warnings and errors the logger wrote during the drive")]
 
 
+class JournalInfo(TypedDict, total=False):
+    lines: Annotated[int, Doc("lines in it")]
+    bytes: Annotated[int, Doc("size before it was packed", "bytes")]
+    error: Annotated[str | None, Doc("why it is not whole; null: nothing went wrong")]
+    file: Annotated[str | None, Doc("its file; null: none was saved")]
+
+
 class PiDrive(TypedDict, total=False):
     drive_id: Annotated[str, Doc("the Pi's name for the drive")]
     kind: Annotated[str, Doc("given when it is not a drive: a no start, a survey")]
@@ -553,6 +571,7 @@ class PiDrive(TypedDict, total=False):
     logger_version: Annotated[str, Doc("version of the logger")]
     pi: Annotated[str, Doc("the Pi's name")]
     pi_health: Annotated[PiHealth | None, Doc("how the Pi itself did; null: no health log")]
+    journal: Annotated[JournalInfo, Doc("the drive's journal; not there when it was off or the drive was recovered")]
 
 
 # -- the other files, and columns that need a word -----------------------------------------------------
@@ -560,6 +579,10 @@ class PiDrive(TypedDict, total=False):
 FILES: dict[str, str] = {
     "report.md": "the report for reading; start here",
     "report.json": "the same data for a program; `wrangler-obd explain` lists its fields",
+    "journal.jsonl.gz": "Pi drives only: every request to the adapter and its raw reply, with the time (journal.py reads it). Use it "
+                        "when a formula is in doubt. journal.jsonl: power was cut",
+    "from-journal/": "log.csv and the report built again from the journal by `wrangler-obd from-journal --write`. The Pi's own files "
+                     "stay the ones to read until the owner says otherwise",
     "log.csv": "every sample, metric. Speeds are raw (no tire correction). A blank cell was not read on that pass",
     "pi-drive.json": "Pi drives only: how the recording went and why it ended",
     "pi-health.jsonl": "Pi drives only: the Pi's temperature, power flags, adapter resets, restarts and messages",
