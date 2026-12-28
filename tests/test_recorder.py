@@ -1,5 +1,6 @@
 """The recorder (``wrangler_obd.recorder``): one list of questions, one loop, one gate."""
 
+import dataclasses
 import threading
 
 import pytest
@@ -15,7 +16,7 @@ from wrangler_obd.transport import TransportError
 JEEP = cars.load("jeep")
 
 
-def recording(tmp_path, vehicle, seconds, transport=None, after=(), prepare=None, **settings):
+def recording(tmp_path, vehicle, seconds, transport=None, after=(), prepare=None, car=JEEP, **settings):
     """Record ``vehicle`` for at most ``seconds``. ``after``: (seconds, what to do) pairs.
     Returns (why it ended, the recorder, the journal's lines, the folder)."""
     elm = Elm327(transport or SimulatedTransport(vehicle))
@@ -23,9 +24,9 @@ def recording(tmp_path, vehicle, seconds, transport=None, after=(), prepare=None
     notes.source = "simulator"
     elm.journal = notes
     tmp_path.mkdir(parents=True, exist_ok=True)
-    notes.open(tmp_path / journal.FILE, drive_id="test", kind="key on", vehicle="jeep", recorder=recorder.VERSION)
+    notes.open(tmp_path / journal.FILE, drive_id="test", kind="key on", vehicle=car.key, recorder=recorder.VERSION)
     elm.connect()
-    rec = recorder.Recorder(elm, JEEP, **settings)
+    rec = recorder.Recorder(elm, car, **settings)
     if prepare:
         prepare(rec)
     stop = threading.Event()
@@ -435,18 +436,40 @@ def test_questions_from_the_pc_are_answered_during_a_recording_and_cannot_write(
     assert len(after) > 3 and all("41" in (x.get("rx") or "") for x in after[:3])
 
 
-def test_a_car_the_recorder_has_not_been_tried_on_keeps_the_old_logger(tmp_path):
-    from wrangler_obd import cars, vehicles
+def test_both_cars_are_recorded_by_the_recorder_and_a_car_whose_file_says_no_keeps_the_old_logger(tmp_path, monkeypatch):
+    from wrangler_obd import vehicles
 
-    assert cars.load("jeep").recorder and not cars.load("trax").recorder
+    assert cars.load("jeep").recorder and cars.load("trax").recorder
     lg, _ = key_on_logger(tmp_path, KeyOnVehicle(start_at=999))
     assert lg._recorder_wanted()
-    before = vehicles.current().key
-    vehicles.use("trax")
-    try:
-        assert not lg._recorder_wanted()
-    finally:
-        vehicles.use(before)
+    vehicles.use("trax")  # (put back after every test)
+    assert lg._recorder_wanted()
+    real = cars.load
+    monkeypatch.setattr(cars, "load", lambda key: dataclasses.replace(real(key), recorder=False))
+    assert not lg._recorder_wanted()
+
+
+def test_a_trax_is_recorded_with_its_own_questions_and_the_pc_makes_its_drive(tmp_path):
+    from wrangler_obd import vehicles
+
+    vehicles.use("trax")  # the simulator answers as a Trax; put back after every test
+    reason, rec, lines, folder = recording(tmp_path, KeyOnVehicle(start_at=2.0), 8, car=cars.load("trax"))
+    assert reason == recorder.STOPPED and rec.engine_ran and rec.ready
+    asked = sent(lines)
+    for cmd in asked:
+        live.check(cmd)  # read-only, as on the Jeep
+    # Its transmission computer and its tire module, not the Jeep's addresses.
+    assert {"ATSH7E2", "ATSH241"} <= set(asked) and "ATSH7E1" not in asked and not any(a.startswith("22B010") for a in asked)
+    assert events(lines, "begun")[0]["car"] == "trax"
+
+    vehicles.use(None)  # the PC builds by the journal's own car, whichever app is open
+    drive = build.from_folder(folder)
+    doc = drive.report
+    assert "Trax" in doc["vehicle"]["description"] and doc["data_source"] == "simulator"
+    assert {"trans_temp", "tire_fl"} <= {m["key"] for m in doc["manufacturer_readings"]}
+    assert doc["cranking"]["cranking_min_v"] < 10.8 and doc["trouble_codes"]["stored"][0]["code"] == "P0456"
+    header = drive.files["log.csv"].splitlines()[0]
+    assert "x_trans_temp" in header and "x_tire_fl" in header and doc["log"]["samples"] > 20
 
 
 def test_a_journal_the_pc_cannot_build_from_is_kept_and_says_so(tmp_path, pc, monkeypatch):  # noqa: F811

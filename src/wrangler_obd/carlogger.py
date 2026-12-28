@@ -1117,7 +1117,7 @@ class CarLogger:
             return False
         try:
             if not cars.load(vehicles.current().key).recorder:
-                return False  # not tried on this car yet (its file says)
+                return False  # its file says no
         except Exception as exc:  # noqa: BLE001 - a car file that can't be read: the old logger needs none
             log.warning("no car file for the recorder: %r", exc)
             return False

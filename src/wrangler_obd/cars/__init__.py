@@ -92,7 +92,7 @@ class Car:
     modules: tuple[Module, ...] = ()
     scan_tool_modules: dict[int, str] = field(default_factory=dict)
     readings: tuple[Reading, ...] = ()
-    recorder: bool = False  #: the in-car program records this car with ``recorder.py`` (tried on it)
+    recorder: bool = False  #: the in-car program records this car with ``recorder.py``
 
     def readings_for(self, module: int, service: int, item: int) -> list[Reading]:
         """The readings carried by one answer (several can share an item)."""
