@@ -116,6 +116,7 @@ class Recorder:
         #: Called with "ready", "running" or "engine off" when that changes (the status light).
         self.tell: Callable[[str], None] | None = None
         self.rpm: float | None = None        #: the last engine speed read
+        self.speed: float | None = None      #: the last road speed read, km/h; None: not read, or the last try failed
         self.engine_ran = False
         self.ready = False                   #: every start-up question has been asked: fine to crank
         self.asked = 0
@@ -211,12 +212,16 @@ class Recorder:
     def _engine_speed(self, keys: list[str]) -> None:
         """Ask for standard readings. One of them being the engine speed, note what it says."""
         missing: list[str] = []
+        if "speed" in keys:
+            self.speed = None  # until the answer says
         if len(keys) == 1:
             reading = self.elm.read_pid(keys[0])
             got = {} if reading is None else {keys[0]: reading}
         else:
             got = self.elm.read_group(keys, self._suffix)
             missing = [k for k in keys if k not in got]
+        if got.get("speed") is not None:
+            self.speed = got["speed"].value
         if "rpm" in keys:
             rpm = got.get("rpm")
             self._heard_rpm(None if rpm is None else rpm.value)
@@ -374,6 +379,11 @@ class Recorder:
             pass
         else:
             q.gap = ()
+
+    @property
+    def heard_at(self) -> float:
+        """When the car last answered with its engine speed, on ``clock``."""
+        return self._heard
 
     @property
     def seconds(self) -> float:

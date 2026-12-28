@@ -54,8 +54,8 @@ from glob import glob
 from pathlib import Path
 from typing import Callable
 
-from . import (__version__, battery, checks, drives, durable, economy, health, itemwatch, journal as journal_mod, report,
-               scan as scan_mod, survey as survey_mod, sync, vehicles)
+from . import (__version__, battery, checks, drives, durable, economy, health, itemwatch, journal as journal_mod, pidsearch,
+               report, scan as scan_mod, survey as survey_mod, sync, vehicles)
 from . import cars, recorder  # at the top, so a copy of the logger that lacks them is not installed
 from .elm327 import Elm327, ElmError
 from .monitor import ITEM_DROPS_MAX, SELF_TEST_S, SELF_TESTS_FILE, VOLTAGE_FILE, Monitor
@@ -140,6 +140,9 @@ DEFAULTS: dict = {
     #: Does nothing until the survey has found some items. See itemwatch.py.
     "item_watch": True,
     "item_watch_per_pass": 10,
+    #: Ask the car for every published PID, a few per pass, until all have been tried (pidsearch.py).
+    #: Only the Trax has a list; does nothing in the Jeep.
+    "pid_search": True,
     #: Answer live questions from the PC during drives, between passes (``live.Mailbox``).
     "live_in_drive": True,
     #: Update the logger from the PC's copy when home, idle and every drive is sent (``piupdate.py``).
@@ -1173,7 +1176,7 @@ class CarLogger:
         self.state = "key on: reading codes before the start (wait for blink code 13)"
         self.led.show("solid")
         log.info("recording %s with the recorder", drive_id)
-        rec, reason, fault, items, item_summary = None, None, None, None, None
+        rec, reason, fault, items, search = None, None, None, None, None
         try:
             rec = self.recorder = recorder.Recorder(
                 elm, cars.load(vehicles.current().key), notes=notes, engine_on_rpm=float(cfg["engine_on_rpm"]),
@@ -1194,6 +1197,7 @@ class CarLogger:
 
             rec.tell = tell
             items = self._add_hidden_items(rec)
+            search = self._add_pid_search(rec, folder)
             self._add_live_questions(rec)
             reason = rec.run(_Either(self.quit, self.power_lost))
         except Exception as exc:  # noqa: BLE001 - the recorder's own code: the old logger is the way back
@@ -1204,11 +1208,13 @@ class CarLogger:
             self.recorder = None
         try:
             self.state = "saving the drive"
-            if items is not None:
-                try:
-                    item_summary = {**items.finish(), **({"error": items.gave_up} if items.gave_up else {})}
-                except Exception as exc:  # noqa: BLE001
-                    item_summary = {"error": repr(exc)}
+            extras = {}
+            for name, extra in (("item_watch", items), ("pid_search", search)):
+                if extra is not None:
+                    try:
+                        extras[name] = {**extra.finish(), **({"error": extra.gave_up} if extra.gave_up else {})}
+                    except Exception as exc:  # noqa: BLE001
+                        extras[name] = {"error": repr(exc)}
             if self.power_lost.is_set():
                 reason = KEY_OFF_POWER
             elif self.quit.is_set():
@@ -1258,8 +1264,7 @@ class CarLogger:
                 meta["continues"] = continues
             if journal_info is not None:
                 meta["journal"] = journal_info
-            if item_summary is not None:
-                meta["item_watch"] = item_summary
+            meta.update(extras)
             self.health.end()
             meta["pi_health"] = health.summary(folder)
             final = self.store.finish(folder, meta)
@@ -1284,26 +1289,61 @@ class CarLogger:
         except Exception as exc:  # noqa: BLE001 - a damaged item list must not cost the drive
             log.warning("hidden items not read this drive: %r", exc)
             return None
-        items.gave_up, drops = None, [0]
+        # Not while a start is watched for; about once a pass of the old logger while the engine runs.
+        self._add_extra(rec, "hidden items", items, lambda r: items.read_some(r.elm, r.seconds),
+                        recorder.pace(None, 5.0, recorder.PASS_S))
+        return items
+
+    def _add_pid_search(self, rec: "recorder.Recorder", folder: Path):
+        """The search for published PIDs (``pidsearch.py``; the Trax only), a few after each pass."""
+        try:
+            search = pidsearch.PidSearch.for_logger(self.cfg)
+            if search is None:
+                return None
+            search.start(folder)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("no PID search this drive: %r", exc)
+            return None
+        last = {"asked": rec.heard_at, "on_card": time.monotonic()}
+
+        def read(r: "recorder.Recorder") -> None:
+            # It takes silence for "not there" at its next turn, so that comes only once the car has
+            # answered in between: at key off everything is silent.
+            if r.heard_at <= last["asked"]:
+                return
+            last["asked"] = r.clock()
+            try:
+                search.read_some(r.elm, r.seconds, r.speed)
+            finally:
+                if time.monotonic() - last["on_card"] >= journal_mod.SYNC_S:
+                    last["on_card"] = time.monotonic()
+                    search.flush(to_disk=True)
+
+        self._add_extra(rec, "PID search", search, read, recorder.pace(None, 1.0, recorder.PASS_S))
+        return search
+
+    @staticmethod
+    def _add_extra(rec: "recorder.Recorder", name: str, extra, read: Callable, paces: dict) -> None:
+        """``read`` as one more question. It is dropped, and ``extra.gave_up`` says why, when it has a
+        fault of its own or keeps silencing the adapter: the drive matters more."""
+        extra.gave_up, drops = None, [0]
 
         def ask(r: "recorder.Recorder") -> None:
             try:
-                items.read_some(r.elm, r.seconds)
+                read(r)
                 drops[0] = 0
             except (TransportError, OSError) as exc:
                 drops[0] += 1
-                if drops[0] >= ITEM_DROPS_MAX:  # one of them keeps silencing the adapter: the drive matters more
-                    items.gave_up, question.done = repr(exc), True
+                if drops[0] >= ITEM_DROPS_MAX:
+                    extra.gave_up, question.done = repr(exc), True
                 raise
             except ElmError:
                 raise
-            except Exception as exc:  # noqa: BLE001 - a fault in the item watch must not end the drive
-                log.warning("hidden items stopped: %r", exc)
-                items.gave_up, question.done = repr(exc), True
+            except Exception as exc:  # noqa: BLE001
+                log.warning("%s stopped: %r", name, exc)
+                extra.gave_up, question.done = repr(exc), True
 
-        # Not while a start is watched for; about once a pass of the old logger while the engine runs.
-        question = rec.add("hidden items", ask, recorder.pace(None, 5.0, recorder.PASS_S))
-        return items
+        question = rec.add(name, ask, paces)
 
     def _add_live_questions(self, rec: "recorder.Recorder") -> None:
         """Questions the PC sends during a drive (``live.Mailbox``), answered in between."""
@@ -1338,9 +1378,14 @@ class CarLogger:
         except Exception as exc:  # a damaged item list must not cost the drive
             log.warning("hidden items not read this drive: %r", exc)
             items = None
+        try:
+            search = pidsearch.PidSearch.for_logger(cfg)
+        except Exception as exc:
+            log.warning("no PID search this drive: %r", exc)
+            search = None
         monitor = Monitor(elm, folder, notes=cfg.get("notes", ""), speed_factor=float(cfg.get("speed_factor") or 1.0),
                           tires=cfg.get("tires"), sync_every_s=float(cfg["sync_every_s"]),
-                          crank_focus=key_on, items=items, live=self.mailbox,
+                          crank_focus=key_on, items=items, search=search, live=self.mailbox,
                           ride_through_s=float(cfg.get("crank_ride_through_s") or 0) if key_on else 0.0,
                           drive_ride_through_s=float(cfg.get("drive_ride_through_s") or 0),
                           recover=self._recover_adapter, engine_on_rpm=float(cfg["engine_on_rpm"]))

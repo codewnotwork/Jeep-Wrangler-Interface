@@ -325,6 +325,8 @@ print(elm.read_dtcs())
 - `piupdate.py`: the Pi updating its own logger from the PC
 - `durable.py`: writing files so that a power cut can't leave them empty or half written
 - `itemwatch.py`: on the Pi, reads a few of the engine computer's unlabeled items on every pass (`items.csv`)
+- `pidsearch.py`: on the Trax's Pi, asks the car for every published PID, a few per pass, and lists which ones answer (`pid-search.md`)
+- `pidlist_trax.py`: those PIDs, with where each is listed
 - `decoder.py`: on the PC, matches those items against the known readings (`wrangler-obd decode`)
 - `health.py`: how the Pi itself did during a drive (`pi-health.jsonl`)
 - `journal.py`: every request to the adapter and its reply as they were, per drive (`journal.jsonl.gz`)

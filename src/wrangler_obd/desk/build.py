@@ -32,7 +32,7 @@ from . import decode, replay, rows as rows_mod
 
 #: Report parts the logger makes while it drives that ``build`` does not make yet.
 ITEMS_FILE = "items.csv"  #: what ``decoder.py`` reads
-NOT_YET = ("item_watch",)
+NOT_YET = ("item_watch", "pid_search")
 #: No engine speed for less than this is one request that failed, not a gap in contact
 #: (the logger waits this long after a miss before it asks again).
 GAP_MIN_S = 0.2
@@ -390,16 +390,18 @@ def from_folder(folder: Path) -> Drive:
     except (OSError, ValueError):
         markers = []
     drive = build(journal.read(found), markers if isinstance(markers, list) else [])
-    # What the Pi noted about the hidden items it read comes with the drive.
+    # What the Pi noted about the hidden items and the PID search comes with the drive.
     for name in ("pi-drive.json", "meta.json"):
         try:
-            items = json.loads((folder / name).read_text(encoding="utf-8")).get("item_watch")
+            meta = json.loads((folder / name).read_text(encoding="utf-8"))
+            noted = {part: meta[part] for part in NOT_YET if meta.get(part)}
+            whole = bool(meta.get("recorder"))  # it notes all it did: what is not there was not done on this drive
         except (OSError, ValueError, AttributeError):
             continue
-        if items:
-            doc = {**drive.report, "item_watch": items}
+        if noted or whole:
+            doc = {**drive.report, **noted}
             doc["not_built_from_the_journal_yet"] = [x for x in doc.get("not_built_from_the_journal_yet") or []
-                                                     if x != "item_watch"]
+                                                     if x not in noted and not whole]
             files = {**drive.files, "report.json": report.to_json(doc), "report.md": report.to_markdown(doc)}
             return Drive(drive.header, drive.car, drive.rows, doc, files)
     return drive

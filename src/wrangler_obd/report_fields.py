@@ -440,6 +440,22 @@ class ItemWatch(TypedDict, total=False):
     error: Annotated[str, Doc("why the watch stopped early")]
 
 
+class PidSearch(TypedDict, total=False):
+    file: Annotated[str, Doc("every request of this drive: elapsed_s (same text as that row of log.csv; in a recorder's "
+                             "drive the moment it was asked), module, request, result, raw")]
+    requests: Annotated[int, Doc("requests sent on this drive")]
+    answers: Annotated[int, Doc("of those, answered with data")]
+    errors: Annotated[int, Doc("requests that failed")]
+    entries: Annotated[int, Doc("published PIDs to try, counted once per computer asked")]
+    answering: Annotated[int, Doc("answered at least once, all drives together, like the counts below")]
+    refused: Annotated[int, Doc("the computer said it does not have it")]
+    no_answer: Annotated[int, Doc("silent while the same computer answered others")]
+    computer_silent: Annotated[int, Doc("that computer never answered anything")]
+    left: Annotated[int, Doc("not asked often enough yet: the next drive carries on")]
+    finished: Annotated[bool, Doc("nothing left to try. Those that answered are then read in turn")]
+    error: Annotated[str, Doc("why the search stopped early")]
+
+
 class Marker(TypedDict):
     t: Annotated[float, Doc("when", "s")]
     text: Annotated[str, Doc("the owner's note of what they changed, or the logger's own note of lost contact")]
@@ -524,6 +540,7 @@ class Report(_Always, total=False):
     self_tests: Annotated[SelfTests, Doc("Mode 06 and readiness read again during the drive")]
     key_on_no_start: Annotated[NoStart, Doc("given when the engine never ran; every voltage reading is in voltage.csv")]
     item_watch: Annotated[ItemWatch, Doc("the unlabeled items read on this drive")]
+    pid_search: Annotated[PidSearch, Doc("Trax: published PIDs tried on this car, see pid-search.md")]
     markers: Annotated[list[Marker], Doc("notes with a time")]
     segments_between_markers: Annotated[list[Segment], Doc("averages before and after each marker")]
 
@@ -565,6 +582,7 @@ class PiDrive(TypedDict, total=False):
         "runs from key on to key off, so it can hold more than one engine start and time with the engine off. Its codes were "
         "read during the recording, not after it")]
     item_watch: Annotated[ItemWatch, Doc("the unlabeled items the recorder read; the PC puts it in the report")]
+    pid_search: Annotated[PidSearch, Doc("Trax: the PIDs the recorder tried; the PC puts it in the report")]
     end_reason: Annotated[str, Doc(
         "why the recording ended. 'key off' can follow a dead engine: once rpm has read 0 for 2 s, a speed from before that is ignored. "
         "'carried on in the next recording': a recorder's journal was full (about 6 hours), and the same drive goes on in the "
@@ -602,9 +620,13 @@ FILES: dict[str, str] = {
     "self-tests.jsonl": "Mode 06 and readiness, read about every 10 minutes during the drive",
     "voltage.csv": "every voltage reading from key on until the engine ran",
     "items.csv": "answers of the engine computer's unlabeled items, for `wrangler-obd decode`. In a recorder's drive it also "
-                 "holds the module readings that are columns of log.csv",
+                 "holds the module readings that are columns of log.csv and the answers to the PID search",
     "report-not-built.txt": "a recorder's drive whose files the PC could not make from the journal, and why. The journal is "
                             "whole; the receiver tries again each time it starts",
+    "pid-search.md": "Trax: which published PIDs the car answers, all drives so far. Names and formulas come from lists for "
+                     "other cars and are unproven here",
+    "pid-search.csv": "the same for every PID tried: status, last raw answer, formula, where it is listed",
+    "pid-answers.csv": "every request of the PID search on this drive: answer, refused, silent or error, and the raw bytes",
     "markers.json": "notes with a time",
     "drive-notes.txt": "what the owner wrote about the drive",
     "all-drives.csv": "in the data folder: one row per recording, oldest first, US units. Blank: not measured or not read. "

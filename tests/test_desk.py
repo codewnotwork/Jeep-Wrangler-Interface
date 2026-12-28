@@ -10,7 +10,7 @@ from test_carlogger import logger_for
 from test_checks import KeyOnVehicle, _faulty_key_on, _key_on_logger
 from test_logger_faults import GlitchTransport
 
-from wrangler_obd import cars, extras, journal, pisetup, survey, vehicles
+from wrangler_obd import cars, extras, journal, pidsearch, pisetup, survey, vehicles
 from wrangler_obd.cli import main as cli_main
 from wrangler_obd.desk import build, compare, decode, replay
 from wrangler_obd.desk import rows as rows_mod
@@ -241,6 +241,24 @@ def test_a_drive_as_it_goes_in_the_car_is_built_the_same(tmp_path):
     assert {"snapshot", "fuel_system_status", "not_reported", "vehicle_data_read_at"} <= set(result["report"]["same"])
     assert drive.report["snapshot"] and "snapshot_source" not in drive.report
     assert "the truck stopped answering before the end" in drive.report["vehicle_data_read_at"]
+
+
+def test_the_pid_search_does_not_change_what_is_built(tmp_path, monkeypatch):
+    # It asks single computers for standard readings too: those are not the log's own.
+    monkeypatch.setattr(pidsearch, "STILL_S", 0.0)
+    vehicles.use("trax")
+    try:
+        lg, vehicle = logger_for(tmp_path)
+        elm = lg._connect()
+        threading.Timer(4, lambda: setattr(vehicle, "engine_off", True)).start()
+        folder = lg.record(elm)
+        rows = list(csv.DictReader(open(folder / pidsearch.ANSWERS, encoding="utf-8")))
+        assert {("7E0", "0101", "answer"), ("7E2", "0142", "answer")} <= {(r["module"], r["request"], r["result"]) for r in rows}
+        result, drive = checked(folder)
+        assert "pid_search" in result["report"]["expected"]
+        assert 0 < len(drive.rows.samples) - result["rows"]["rows"] <= 8
+    finally:
+        vehicles.use("jeep")
 
 
 def test_a_key_on_start_gives_the_same_crank(tmp_path):

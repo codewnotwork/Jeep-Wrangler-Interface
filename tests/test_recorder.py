@@ -491,6 +491,59 @@ def test_hidden_items_are_read_on_a_drive_and_the_pc_pairs_them_with_the_rows_it
     assert rpm["class"] == "match" and rpm["best"]["signal"] == "rpm" and rpm["best"]["formula"] == "AB / 4"
 
 
+def test_the_pid_search_goes_on_in_the_recorder_and_its_result_reaches_the_report(tmp_path, monkeypatch):
+    import csv
+
+    from wrangler_obd import pidsearch, vehicles
+
+    monkeypatch.setattr(pidsearch, "STILL_S", 0.0)
+    vehicles.use("trax")
+    try:
+        lg, key_off = key_on_logger(tmp_path, KeyOnVehicle(start_at=0.5))
+        elm = lg._connect()
+        threading.Timer(7, key_off.set).start()
+        folder = lg.record_journal(elm)
+    finally:
+        vehicles.use("jeep")
+    meta = json.loads((folder / "meta.json").read_text())
+    found = meta["pid_search"]
+    assert found["requests"] > 20 and found["answers"] > 0 and "error" not in found, found
+    with open(folder / pidsearch.ANSWERS, encoding="utf-8") as fh:
+        rows = list(csv.DictReader(fh))
+    assert len(rows) == found["requests"] and (folder / pidsearch.TABLE).exists() and (folder / pidsearch.RESULTS).exists()
+    asked = {(r["module"], r["request"], r["result"]) for r in rows}
+    assert {("7E0", "0101", "answer"), ("7E2", "0142", "answer")} <= asked
+    lines = list(journal.read(folder / journal.PACKED))
+    for ln in lines:
+        if "tx" in ln:
+            live.check(ln["tx"].strip())
+
+    assert "log.csv" in receiver.build_from_journal(folder)
+    doc = json.loads((folder / "report.json").read_text(encoding="utf-8"))
+    assert doc["pid_search"] == found and "pid_search" not in doc["not_built_from_the_journal_yet"]
+
+
+def test_silence_at_key_off_does_not_count_against_a_pid(tmp_path, monkeypatch):
+    from wrangler_obd import pidsearch, vehicles
+
+    counted = []
+    monkeypatch.setattr(pidsearch.PidSearch, "read_some", lambda self, elm, t, speed=None: counted.append((t, speed)))
+    vehicles.use("trax")
+    try:
+        lg, key_off = key_on_logger(tmp_path, StoppableVehicle())
+        elm = lg._connect()
+        threading.Timer(4, key_off.set).start()
+        folder = lg.record_journal(elm)
+    finally:
+        vehicles.use("jeep")
+    lines = list(journal.read(folder / journal.PACKED))
+    began = next(ln["t"] for ln in lines if ln.get("what") == "begun")
+    last = max(ln["t"] for ln in lines if ln.get("tx", "").startswith("010C") and "410C" in (ln.get("rx") or ""))
+    assert counted and all(speed is not None for _, speed in counted[1:])
+    # The recorder goes on asking for a while after the car went silent; the search has at most one more turn.
+    assert sum(began + t > last + 0.1 for t, _ in counted) <= 1
+
+
 def test_questions_from_the_pc_are_answered_during_a_recording_and_cannot_write(tmp_path):
     import os
     import tempfile
