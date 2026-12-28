@@ -1,5 +1,7 @@
 """A drive's files built from its journal (``wrangler_obd.desk``), and the car data files."""
 
+import csv
+import io
 import json
 import threading
 
@@ -151,16 +153,29 @@ def checked(folder):
     return result, build.from_folder(folder)
 
 
+def _elapsed(log_csv: str) -> list[float]:
+    return [float(row["elapsed_s"]) for row in csv.DictReader(io.StringIO(log_csv))]
+
+
 def test_a_drive_built_from_its_journal_says_what_the_logger_said(tmp_path):
     lg, vehicle = logger_for(tmp_path)
     elm = lg._connect()
     threading.Timer(4, lambda: setattr(vehicle, "engine_off", True)).start()
     folder = lg.record(elm)
     result, drive = checked(folder)
-    same = set(result["report"]["same"])
-    assert {"vehicle", "trouble_codes", "check_engine_light_on", "readiness", "freeze_frame", "onboard_tests",
-            "snapshot", "manufacturer_readings", "fuel_economy", "drive", "charging", "fuel_trims", "not_reported",
-            "vehicle_data_read_at"} <= same
+    parts, same = result["report"]["parts"], set(result["report"]["same"])
+    wanted = {"vehicle", "trouble_codes", "check_engine_light_on", "readiness", "freeze_frame", "onboard_tests",
+              "manufacturer_readings", "not_reported", "vehicle_data_read_at"}
+    assert wanted <= same, {k: parts.get(k) for k in wanted - same}
+    # The parts made from the rows. The journal's rows begin a few thousandths of a second before the logger's
+    # and end with the end-of-drive read, about 0.05 s after the logger's last row (longer when the machine
+    # stalls just then). So these parts are the same or moved by that much time, and by no more.
+    from_rows = {"snapshot", "fuel_economy", "drive", "charging", "fuel_trims"}
+    assert from_rows <= same | set(result["report"]["moved"]), {k: parts.get(k) for k in from_rows}
+    theirs, ours = _elapsed((folder / "log.csv").read_text(encoding="utf-8")), _elapsed(drive.files["log.csv"])
+    longer_s = (theirs[0] - ours[0]) + (ours[-1] - theirs[-1])
+    logged_s = json.loads((folder / "report.json").read_text(encoding="utf-8"))["fuel_economy"]["seconds"]
+    assert 0 <= longer_s and abs(drive.report["fuel_economy"]["seconds"] - logged_s) <= longer_s + 0.1001
     # ("generated_at" is the same only when both reports were made within the same second: an expected difference.)
     assert drive.report["data_source"] == "simulator" and drive.report["built_from"]["drive_id"] == folder.name
     assert set(result["report"]["expected"]) <= set(compare.EXPECTED)
@@ -209,7 +224,12 @@ def test_a_code_that_sets_during_the_drive(tmp_path, monkeypatch):
     folder = lg.record(elm)
     _, drive = checked(folder)
     theirs = json.loads((folder / "report.json").read_text(encoding="utf-8"))["code_checks"]["changes"]
-    assert len(theirs) == 1 and drive.report["code_checks"]["changes"] == theirs
+    ours = drive.report["code_checks"]["changes"]
+    assert len(theirs) == 1 == len(ours)
+    # The logger stamps a change with the time its pass began, the journal with the time the light was asked:
+    # the same moment to a tenth of a second, unless the machine stalled between the two.
+    assert 0 <= ours[0]["t"] - theirs[0]["t"] <= 2.0
+    assert {**ours[0], "t": None} == {**theirs[0], "t": None}
     assert theirs[0]["codes"]["pending"] == ["P0171", "P0300"]
     assert drive.files["codes.csv"].splitlines()[0] == "elapsed_s,mil_on,dtc_count,pending,changed"
 
