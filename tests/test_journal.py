@@ -268,8 +268,10 @@ def test_a_drive_carries_its_journal_to_the_pc(tmp_path, pc):  # noqa: F811
     events = [d for d in got if "ev" in d]
     assert events[0] == {"t": events[0]["t"], "ev": "adapter", "what": "opened", "transport": "SimulatedTransport"}
     assert any(d["ev"] == "power" and d["outside"] is True for d in events)
-    began, ended = [d for d in events if d["ev"] == "logger"]
+    began, saving, ended = [d for d in events if d["ev"] == "logger"]
     assert began["what"] == "recording" and ended["what"] == "ended" and ended["reason"] == "engine off"
+    # The read at the end of the recording (codes, self-tests) comes after "saving".
+    assert saving["what"] == "saving" and [d["tx"] for d in got if "tx" in d and d["t"] >= saving["t"]].count("03\r") == 1
     # The recording's own clock can be lined up with the journal's: the first row of log.csv is a
     # request for the engine speed at that moment.
     zero = began["t"] - began["elapsed"]
