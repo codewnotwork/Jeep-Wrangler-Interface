@@ -12,6 +12,8 @@ from __future__ import annotations
 import statistics
 from typing import Mapping, Sequence
 
+from .report import SIMULATED
+
 PEDAL_PIDS = ["pedal_d", "pedal_e", "throttle_commanded", "throttle", "throttle_relative", "rpm", "speed"]
 BIN = 5.0  #: pedal travel per row of the table, in percent
 
@@ -56,6 +58,8 @@ def pedal_map(samples: Sequence[Mapping[str, float]]) -> dict:
 
 def to_markdown(m: dict, notes: str = "") -> str:
     out = ["# Pedal map", ""]
+    if m.get("data_source") == "simulator":
+        out += [f"> **{SIMULATED}**", ""]
     if notes:
         out += [notes, ""]
     if "curve" not in m:
