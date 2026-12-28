@@ -207,6 +207,7 @@ def _run(cmd: list[str], timeout: float = 5.0) -> str | None:
 
 MIN_PLAUSIBLE_TIME = 1_765_000_000  #: Dec 2025: a clock reading earlier than this was never set
 POWER_UNKNOWN_S = 30                #: the board not answering this long: the power may have been back unseen
+POWER_OFF_AGAIN_S = 60              #: still running this long after asking for the shutdown: ask again
 CLOCK_TRUST_GAP_S = 60              #: the board's clock must be this far ahead before it replaces the Pi's
 
 
@@ -795,6 +796,10 @@ class Led:
 # -- the logger -------------------------------------------------------------------
 
 
+def _ask_for_shutdown() -> None:
+    subprocess.run(["systemctl", "poweroff"], check=True, capture_output=True, text=True, timeout=30)
+
+
 class CarLogger:
     def __init__(self, cfg: dict, open_elm: Callable[[], Elm327] | None = None, power=None,
                  uploader: sync.Uploader | None = None, poweroff: Callable[[], None] | None = None) -> None:
@@ -804,7 +809,7 @@ class CarLogger:
         self.power = power or power_board(cfg.get("power", "none"))
         self.uploader = uploader or sync.Uploader(cfg.get("token", ""), cfg.get("pc_hosts") or [],
                                                   int(cfg["receiver_port"]), int(cfg["discovery_port"]))
-        self.poweroff = poweroff or (lambda: subprocess.run(["systemctl", "poweroff"], check=False))
+        self.poweroff = poweroff or _ask_for_shutdown
         self.led = Led(bool(cfg.get("led")))
         self.health = health.HealthLog(Path(cfg["data_dir"]), lambda: self.power.details())
         #: Every exchange with the adapter, as it was (``journal.py``); None when it is turned off.
@@ -835,7 +840,7 @@ class CarLogger:
         #: Drives that could not be sent for a reason of their own (a file that can't be read), and why.
         self.unsendable: dict[str, str] = {}
         self.restart_requested = False    #: quitting so systemd starts the updated version
-        self.powered_off = False
+        self._asked_off_at: float | None = None  #: when the shutdown was last asked for
 
     # -- connecting ---------------------------------------------------------
 
@@ -1624,7 +1629,7 @@ class CarLogger:
     # -- power ------------------------------------------------------------------
 
     def _power_loop(self) -> None:
-        while not self.quit.is_set() and not self.powered_off:
+        while not self.quit.is_set():
             self.check_power(time.monotonic(), self.power.external())
             if self.quit.wait(1):
                 return
@@ -1657,6 +1662,7 @@ class CarLogger:
                 self.power_lost.clear()
                 self.power_lost_at = None
                 self.power_off_since = None
+                self._asked_off_at = None
             return
         if (external is False and not self.power_lost.is_set()
                 and now - self._off_since >= float(cfg["power_off_confirm_s"])):
@@ -1667,11 +1673,22 @@ class CarLogger:
             self.last_upload = {}
             self.kick.set()
         if self.power_lost.is_set() and self.ready_to_power_off(now):
-            log.info("shutting down")
-            self.powered_off = True
-            self.quit.set()
-            self.kick.set()
+            self._shut_down(now)
+
+    def _shut_down(self, now: float) -> None:
+        """Ask for the shutdown, and keep running until systemd stops this program as part of it.
+
+        Ending here instead takes the request down too: when a service's program ends, systemd ends
+        everything the program had started, ``systemctl`` included, and then starts the logger again."""
+        if self._asked_off_at is not None and now - self._asked_off_at < POWER_OFF_AGAIN_S:
+            return
+        self._asked_off_at = now
+        log.info("shutting down")
+        try:
             self.poweroff()
+        except (OSError, subprocess.SubprocessError) as exc:
+            said = (getattr(exc, "stderr", None) or "").strip()
+            log.warning("the shutdown request failed, trying again in %d s: %s %s", POWER_OFF_AGAIN_S, exc, said)
 
     def ready_to_power_off(self, now: float) -> bool:
         lost = self.power_lost_at if self.power_lost_at is not None else now
