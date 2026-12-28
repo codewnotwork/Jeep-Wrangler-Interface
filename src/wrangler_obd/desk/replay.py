@@ -15,12 +15,15 @@ one at or before ``at``.
 from __future__ import annotations
 
 import bisect
+import re
 from typing import Iterable
 
 from .. import cars
 from ..elm327 import PROTOCOLS, Elm327
 from ..transport import TransportError
 
+#: The lists of what a car has: which readings (01), which of its own tests (06), which facts (09).
+_WHAT_IT_HAS = re.compile(r"(01|06|09)[02468ACE]0$")
 _OK = "OK\r\r>"
 _NO_DATA = "NO DATA\r\r>"
 
@@ -95,6 +98,10 @@ class Recorded:
         """The reply (None: the adapter itself was silent), or False when nothing was recorded."""
         times, replies = self._by_key.get(key, ((), ()))
         i = bisect.bisect_right(times, at) - 1 if newest else bisect.bisect_left(times, at) + nth
+        if not newest and i >= len(times) and times and _WHAT_IT_HAS.match(key[2]):
+            # What the car says it has does not change, and the logger asks once: in the car that is
+            # while it waits for the engine, a moment before the recording begins.
+            i = len(times) - 1
         return replies[i] if 0 <= i < len(times) else False
 
     def protocol_code(self) -> str:

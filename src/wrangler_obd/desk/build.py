@@ -217,14 +217,17 @@ def _self_tests(facts: list[dict], recorded: replay.Recorded, rows: rows_mod.Row
             else:
                 at = looked if looked is not None and f["t"] - looked <= SELF_TEST_GAP_S else f["t"]
                 reads.append([at, done, looks])
-    out = []
+    out, starts = [], [t for t, _ in rows.samples]
     for at, last, _ in reads:
+        # Stamped as the logger stamps it: with the time of the row it was read in, and the clock when it was done.
+        i = bisect.bisect_right(starts, at) - 1
+        row_t = starts[i] if i >= 0 and at - starts[i] <= SELF_TEST_GAP_S else at
         try:
-            reading = report.self_test_reading(recorded.adapter(at), at - rows.zero)
+            reading = report.self_test_reading(recorded.adapter(at), row_t - rows.zero)
         except (ElmError, TransportError):
             continue
         if reading is not None:
-            out.append({**reading, "read_at": _iso(rows.wall(at)), "took_s": round(last - at, 1)})
+            out.append({**reading, "read_at": _iso(rows.wall(last)), "took_s": round(last - at, 1)})
     return out
 
 

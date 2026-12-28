@@ -8,11 +8,13 @@ import threading
 import pytest
 from test_carlogger import logger_for
 from test_checks import KeyOnVehicle, _faulty_key_on, _key_on_logger
+from test_logger_faults import GlitchTransport
 
 from wrangler_obd import cars, extras, journal, pisetup, survey, vehicles
 from wrangler_obd.cli import main as cli_main
 from wrangler_obd.desk import build, compare, decode, replay
 from wrangler_obd.desk import rows as rows_mod
+from wrangler_obd.elm327 import Elm327
 from wrangler_obd.transport import TransportError
 
 JEEP = cars.load("jeep")
@@ -160,6 +162,20 @@ def test_recorded_answers_are_found_by_request_module_and_time():
         rec.adapter(36.0).monitor_status()                   # the adapter itself was silent then
 
 
+def test_what_the_car_has_is_found_when_it_was_asked_before_the_recording_began():
+    # In the car the logger asks which readings there are while it waits for the engine, and never again.
+    rec = replay.Recorded([
+        {"journal": 1, "t": 0.0, "vehicle": "jeep"},
+        ex(1.0, "0100", "4100BFBEB992"), ex(1.2, "010C", "410C0AAC"),
+        {"t": 2.0, "ev": "logger", "what": "recording", "elapsed": 0.0},
+        ex(3.0, "0105", "41055A"),
+    ], JEEP)
+    after = rec.adapter(2.0)
+    assert {0x0C, 0x05} <= after.supported_pids()
+    assert after.read_pid("coolant_temp").value == 50
+    assert after.read_pid("rpm") is None  # a reading from before is not a reading: only the lists stand
+
+
 # -- whole drives, against what the logger in the car wrote ---------------------------------------------
 
 
@@ -206,6 +222,25 @@ def test_a_drive_built_from_its_journal_says_what_the_logger_said(tmp_path):
     assert {p.name: p.read_bytes() for p in folder.iterdir() if p.is_file()} == before
     assert {"log.csv", "report.json", "report.md"} <= {p.name for p in (folder / "from-journal").iterdir()}
     assert json.loads((folder / "from-journal" / "report.json").read_text(encoding="utf-8")) == drive.report
+
+
+def test_a_drive_as_it_goes_in_the_car_is_built_the_same(tmp_path):
+    """The lists asked before the recording begins, and a car that is silent from key off on: the
+    report is then made from the read at the start, here as on the Pi."""
+    lg, vehicle = logger_for(tmp_path, drive_ride_through_s=1, key_off_probe_s=0.5)
+    transport = GlitchTransport(vehicle)
+    lg.open_elm = lambda: Elm327(transport)
+    elm = lg._connect()
+    elm.supported_pids()
+    threading.Timer(4, lambda: transport.bad.extend(["CAN ERROR"] * 9999)).start()
+    folder = lg.record(elm)
+    lines = list(journal.read(journal.find(folder)))
+    began = next(ln["t"] for ln in lines if ln.get("ev") == "logger" and ln.get("what") == "recording")
+    assert not [ln for ln in lines if ln.get("tx", "").startswith("0100") and ln["t"] > began]
+    result, drive = checked(folder)
+    assert {"snapshot", "fuel_system_status", "not_reported", "vehicle_data_read_at"} <= set(result["report"]["same"])
+    assert drive.report["snapshot"] and "snapshot_source" not in drive.report
+    assert "the truck stopped answering before the end" in drive.report["vehicle_data_read_at"]
 
 
 def test_a_key_on_start_gives_the_same_crank(tmp_path):
