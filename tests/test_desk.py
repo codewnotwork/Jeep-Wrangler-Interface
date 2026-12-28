@@ -160,7 +160,8 @@ def test_a_drive_built_from_its_journal_says_what_the_logger_said(tmp_path):
     same = set(result["report"]["same"])
     assert {"vehicle", "trouble_codes", "check_engine_light_on", "readiness", "freeze_frame", "onboard_tests",
             "snapshot", "manufacturer_readings", "fuel_economy", "drive", "charging", "fuel_trims", "not_reported",
-            "vehicle_data_read_at", "generated_at"} <= same
+            "vehicle_data_read_at"} <= same
+    # ("generated_at" is the same only when both reports were made within the same second: an expected difference.)
     assert drive.report["data_source"] == "simulator" and drive.report["built_from"]["drive_id"] == folder.name
     assert set(result["report"]["expected"]) <= set(compare.EXPECTED)
     # The rows of the logger are all there; the start-up and end-of-drive reads are rows too.
