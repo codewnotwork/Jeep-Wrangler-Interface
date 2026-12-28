@@ -291,6 +291,15 @@ class Recorder:
 
     def step(self) -> bool:
         """Ask the next question that is due. False when none is."""
+        if self.elm.lost_settings:
+            # The adapter said it restarted on its own (a voltage dip): it is on its default
+            # settings whatever it answers now, so it is set up again first.
+            self._note("recorder", what="adapter reset itself")
+            try:
+                self.recover(self.elm)
+                self._woke.clear()
+            except ElmError as exc:
+                log.info("adapter not set up again yet: %s", exc)
         now = self.clock()
         q = self._next(now)
         if q is None:

@@ -457,3 +457,36 @@ def test_a_journal_the_pc_cannot_build_from_is_kept_and_says_so(tmp_path, pc, mo
     assert receiver.build_waiting(data) == 1 and receiver.build_waiting(data) == 0
     assert (received / "report.md").exists() and not (received / receiver.NOT_BUILT_FILE).exists()
     assert "jeep drive" in (data / "all-drives.csv").read_text(encoding="utf-8")
+
+
+def test_an_adapter_that_says_it_reset_is_set_up_again_before_the_next_question(tmp_path):
+    transport = SimulatedTransport(KeyOnVehicle(start_at=0.2))
+    real, seen = transport._handle, {"requests": 0, "set_up": 0}
+
+    def handle(cmd):
+        if cmd == "ATZ":
+            seen["set_up"] += 1
+        elif not cmd.startswith("AT"):
+            seen["requests"] += 1
+            if seen["requests"] == 60:  # once, and the next request is answered as if nothing had happened
+                transport.echo = transport.spaces = True
+                return "LV RESET"
+        return real(cmd)
+
+    transport._handle = handle
+    elm = Elm327(transport)
+    elm.connect()
+    before = seen["set_up"]
+    notes = journal.Journal()
+    notes.source = "simulator"
+    (tmp_path / "d").mkdir()
+    notes.open(tmp_path / "d" / journal.FILE)
+    elm.journal = notes
+    rec = recorder.Recorder(elm, JEEP, notes=notes)
+    stop = threading.Event()
+    threading.Timer(2.5, stop.set).start()
+    assert rec.run(stop) == recorder.STOPPED and seen["requests"] > 100
+    notes.close()
+    assert seen["set_up"] == before + 1 and not transport.echo and not transport.spaces and not elm.lost_settings
+    events = [x.get("what") for x in journal.read(tmp_path / "d" / journal.FILE) if x.get("ev") == "recorder"]
+    assert events.count("adapter reset itself") == 1
