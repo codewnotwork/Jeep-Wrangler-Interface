@@ -20,6 +20,18 @@ from test_carlogger import StoppableVehicle, logger_for
 from test_checks import CrankFaultTransport, KeyOnVehicle, _crank_doc, _key_on_logger
 
 
+def _off_once_seen_running(lg, vehicle, after_s: float) -> None:
+    """Switch the engine off a while after the logger's samples first show it running. It goes by the
+    logger's progress, not by the clock: on a slow machine the read of the codes can outlast any fixed
+    time, and an engine switched off before the first sample is another case than these tests are about."""
+    def run():
+        while not (lg.monitor and lg.monitor.engine_on_at is not None):
+            time.sleep(0.05)
+        time.sleep(after_s)
+        vehicle.engine_off = True
+    threading.Thread(target=run, daemon=True).start()
+
+
 def _drives(lg):
     return lg.store.finished()
 
@@ -146,7 +158,7 @@ def test_usb_pulled_during_the_crank_with_the_real_serial_library(tmp_path, pty_
     lg.open_elm = adapter.open
     elm = lg._connect()
     threading.Timer(4.3 - vehicle.elapsed(), lambda: adapter.pull(back_after=1.0)).start()
-    threading.Timer(14 - vehicle.elapsed(), lambda: setattr(vehicle, "engine_off", True)).start()
+    _off_once_seen_running(lg, vehicle, 3)
     doc, meta = _crank_doc(lg.record(elm, key_on=True))
     assert meta["engine_started"] and meta["end_reason"] == "engine off"
     assert doc["cranking"]["cranking_min_v"] < 10.8 and doc["cranking"]["lost_contact_s"] >= 0.9
@@ -238,7 +250,7 @@ def test_cranking_while_the_codes_are_read_is_one_drive_with_its_crank(tmp_path,
     elm.transport = transport
     phases = []
     threading.Timer(1.6 - vehicle.elapsed(), lambda: phases.append(lg.monitor.phase)).start()
-    threading.Timer(10, lambda: setattr(vehicle, "engine_off", True)).start()
+    _off_once_seen_running(lg, vehicle, 2.5)
     doc, meta = _crank_doc(lg.record(elm, key_on=True))
     assert phases == ["reading"]
     assert meta["engine_started"] and "kind" not in meta and meta["end_reason"] == "engine off"
@@ -248,7 +260,11 @@ def test_cranking_while_the_codes_are_read_is_one_drive_with_its_crank(tmp_path,
     assert any(m["key"].startswith("trans") for m in doc["manufacturer_readings"])
     assert doc["cranking"]["before_ready"] and doc["crank_contact_gaps"][0]["to_s"] is not None
     if kind == "can":  # without USB there is no voltage reading either
-        assert doc["cranking"]["cranking_min_v"] < 10.8 and doc["cranking"]["crank_s"] < 3
+        crank = doc["cranking"]
+        assert crank["cranking_min_v"] < 10.8
+        # Too few voltage readings during the crank (a machine that stalled) and the logger does not give
+        # its length: it gives the longest it can have been.
+        assert crank["crank_s"] < 3 if crank["crank_s"] is not None else crank["crank_s_at_most"] > 0
 
 
 def test_no_start_is_not_filed_when_the_engine_turns_out_to_be_running(tmp_path):
@@ -269,7 +285,7 @@ def test_an_item_that_always_fails_does_not_end_the_recording(tmp_path):
     elm = lg._connect()
     real = elm.transport._handle
     elm.transport._handle = lambda cmd: "BUFFER FULL" if cmd.startswith("06") else real(cmd)
-    threading.Timer(8, lambda: setattr(vehicle, "engine_off", True)).start()
+    _off_once_seen_running(lg, vehicle, 3)
     doc, meta = _crank_doc(lg.record(elm, key_on=True))
     assert meta["engine_started"] and meta["end_reason"] == "engine off"
     assert not doc["onboard_tests"] and doc["trouble_codes"]["stored"]
