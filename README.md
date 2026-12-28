@@ -316,6 +316,8 @@ print(elm.read_dtcs())
 - `decoder.py`: on the PC, matches those items against the known readings (`wrangler-obd decode`)
 - `health.py`: how the Pi itself did during a drive (`pi-health.jsonl`)
 - `journal.py`: every request to the adapter and its reply as they were, per drive (`journal.jsonl.gz`)
+- `desk/`: on the PC, a drive's `log.csv` and report built again from its journal, and compared with the Pi's own (`wrangler-obd from-journal`)
+- `cars/`: one data file per car (`jeep.json`, `trax.json`): modules, addresses and manufacturer readings with their formulas, read by `desk/`
 - `sync.py`, `receiver.py`: sending drives from the Pi, and the receiver on the PC
 - `pisetup.py`, `pi/`: installing the logger on the Pi from the app
 
