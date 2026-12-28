@@ -54,7 +54,8 @@ from glob import glob
 from pathlib import Path
 from typing import Callable
 
-from . import __version__, battery, checks, drives, durable, economy, health, itemwatch, report, scan as scan_mod, survey as survey_mod, sync, vehicles
+from . import (__version__, battery, checks, drives, durable, economy, health, itemwatch, journal as journal_mod, report,
+               scan as scan_mod, survey as survey_mod, sync, vehicles)
 from .elm327 import Elm327, ElmError
 from .monitor import SELF_TEST_S, SELF_TESTS_FILE, VOLTAGE_FILE, Monitor
 from .piupdate import GOOD_AFTER_S
@@ -142,6 +143,10 @@ DEFAULTS: dict = {
     "auto_update": True,
     "update_every_s": 300,
     "item_watch_modules": [],    #: request addresses to read, e.g. ["7E0"]; empty means every module found
+    #: Keep every request to the adapter and its reply as they were, in the drive's folder
+    #: (journal.jsonl.gz), so the PC can work the drive out again from them. See journal.py.
+    "journal": True,
+    "journal_max_mb": 64,        #: per drive
     "trans_hunt_ranges": [["trans", "21", "00", "FF"], ["trans", "22", "0400", "04FF"],
                           ["engine", "21", "00", "FF"]],
 }
@@ -802,6 +807,13 @@ class CarLogger:
         self.poweroff = poweroff or (lambda: subprocess.run(["systemctl", "poweroff"], check=False))
         self.led = Led(bool(cfg.get("led")))
         self.health = health.HealthLog(Path(cfg["data_dir"]), lambda: self.power.details())
+        #: Every exchange with the adapter, as it was (``journal.py``); None when it is turned off.
+        self.journal: journal_mod.Journal | None = None
+        if cfg.get("journal"):
+            self.journal = journal_mod.Journal(
+                min_free_mb=float(cfg.get("min_free_mb") or 0),
+                max_bytes=int(float(cfg.get("journal_max_mb") or 64) * 1024 * 1024))
+        self._power_noted: object = "not yet"  #: the outside power as last written to the journal
         self.quit = threading.Event()
         self.power_lost = threading.Event()
         self.idle = threading.Event()     #: set while no drive is being recorded or saved
@@ -841,6 +853,7 @@ class CarLogger:
         except (TransportError, ElmError, OSError) as exc:
             self.state = f"waiting for the adapter: {exc}"
             return None
+        self._journal_adapter(elm, "opened")
         try:
             elm.connect()
             return elm
@@ -961,8 +974,54 @@ class CarLogger:
         except Exception:
             pass
         elm.transport = fresh.transport
+        self._journal_adapter(elm, "reopened")
         elm.reinit()
         self.health.event(health.ADAPTER_REOPENED)
+
+    # -- the journal ---------------------------------------------------------
+    # Extra, all of it: none of these may raise, and a drive is recorded the same without them.
+
+    def _journal_adapter(self, elm: Elm327, what: str) -> None:
+        """Have ``elm`` note its exchanges in the journal, and note which adapter it is."""
+        if self.journal is None:
+            return
+        try:
+            kind = type(elm.transport).__name__
+            self.journal.source = "simulator" if kind.startswith("Simulated") else "truck"
+            elm.journal = self.journal
+            self.journal.event("adapter", what=what, transport=kind)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("journal: %r", exc)
+
+    def _journal_begin(self, folder: Path, drive_id: str, kind: str, **about) -> None:
+        if self.journal is None:
+            return
+        try:
+            self.journal.open(folder / journal_mod.FILE, drive_id=drive_id, kind=kind,
+                              vehicle=vehicles.current().key, logger_version=__version__,
+                              logger_build=installed_build().get("build"), pi=socket.gethostname(), **about)
+            self._power_noted = "not yet"  # so the drive's own journal says how the power stood
+        except Exception as exc:  # noqa: BLE001
+            log.warning("journal: %r", exc)
+
+    def _journal_end(self, folder: Path, reason: str | None) -> dict | None:
+        """Close the drive's journal and compress it. Returns what was written, for ``meta.json``."""
+        if self.journal is None:
+            return None
+        try:
+            if self.journal.recording:
+                # What this logger made of the drive, for comparing with what the PC makes of the journal.
+                self.journal.event("logger", what="ended", reason=reason)
+            summary = self.journal.close()
+            packed = journal_mod.pack(folder)
+            return {**summary, "file": packed.name if packed else None}
+        except Exception as exc:  # noqa: BLE001
+            log.warning("journal: %r", exc)
+            return {"error": repr(exc)}
+
+    def _journal_event(self, kind: str, **fields) -> None:
+        if self.journal is not None:
+            self.journal.event(kind, **fields)
 
     def _rpm(self, elm: Elm327) -> float | None:
         """Engine speed, or None when the truck does not answer (key off)."""
@@ -1025,6 +1084,7 @@ class CarLogger:
                           recover=self._recover_adapter, engine_on_rpm=float(cfg["engine_on_rpm"]))
         self.idle.clear()
         self.health.begin(folder)
+        self._journal_begin(folder, drive_id, "drive", started_at_key_on=key_on)
         self.monitor = monitor
         self.state = "key on: reading codes before the start (wait for blink code 13)" if key_on else "recording a drive"
         self.led.show("solid" if key_on else "heartbeat")
@@ -1073,6 +1133,7 @@ class CarLogger:
             self.state = "saving the drive"
             monitor.stop()
             monitor.join(180)
+            journal_info = self._journal_end(folder, reason)
             if monitor.fault is not None and not isinstance(monitor.fault, OSError):  # not a full or bad card
                 self._update_broke()
             elif monitor.count and not monitor.running and (monitor.error is None or monitor.lost_contact is not None):
@@ -1102,12 +1163,16 @@ class CarLogger:
             }
             if not started:
                 meta["kind"] = sync.NO_START
+            if journal_info is not None:
+                meta["journal"] = journal_info
             self.health.end()
             meta["pi_health"] = health.summary(folder)
             final = self.store.finish(folder, meta)
             log.info("saved %s (%s)", final.name, reason)
             return final
         finally:
+            if self.journal is not None:
+                self.journal.close()  # when something above went wrong before it was closed
             self.health.end()
             self.monitor = None
             self.led.recording(False)
@@ -1277,6 +1342,7 @@ class CarLogger:
         self.state = "full data survey (no normal log this drive)"
         self.led.recording(True)
         log.info("survey drive %s", drive_id)
+        self._journal_begin(folder, drive_id, "survey")
         on_rpm = float(self.cfg["engine_on_rpm"])
         try:
             job = survey_mod.Survey(
@@ -1298,10 +1364,15 @@ class CarLogger:
                 "clock_synced_at_start": synced, "error": None, "recovered": False,
                 "logger_version": __version__, "pi": socket.gethostname(),
             }
+            journal_info = self._journal_end(folder, reason)
+            if journal_info is not None:
+                meta["journal"] = journal_info
             final = self.store.finish(folder, meta)
             log.info("saved survey drive %s (%s)", final.name, reason)
             return final
         finally:
+            if self.journal is not None:
+                self.journal.close()
             self.led.recording(False)
             self.idle.set()
             self.kick.set()
@@ -1559,6 +1630,9 @@ class CarLogger:
     def check_power(self, now: float, external: bool | None) -> None:
         """One look at the outside power. Separate from the loop so it can be tested step by step."""
         cfg = self.cfg
+        if external != self._power_noted:
+            self._power_noted = external
+            self._journal_event("power", outside=external)  # True, False, or None: the board didn't say
         if external is None:
             # The board didn't answer this time: that says nothing either way. Only when it goes on
             # for a while could the power have come back unseen, and the count starts over.

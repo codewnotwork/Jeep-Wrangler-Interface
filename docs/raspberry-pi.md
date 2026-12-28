@@ -191,6 +191,13 @@ normal logging carries on after it.
   temperature and low-voltage flags every 30 seconds, adapter resets, restarts of the logger and
   the logger's messages. `pi-drive.json` has the summary (`pi_health`).
 
+- Journal: each drive also brings `journal.jsonl.gz`, every request the Pi sent to the adapter and
+  the reply exactly as it came back, with the time. It is kept beside the usual files and changes
+  nothing about them. It adds about 4 MB per hour of driving on the Pi while recording and about a
+  tenth of that once the drive is saved (estimates, not yet measured on the truck). It stops by itself at 64 MB or
+  when the card has less than `min_free_mb` free, and a fault in it never stops a recording. To turn
+  it off, set `"journal": false` in `/etc/wrangler-logger.json`.
+
 ## A PC that sleeps (Wake-on-LAN)
 
 The receiver can run on a PC that sleeps between drives. When the Pi has drives waiting and no

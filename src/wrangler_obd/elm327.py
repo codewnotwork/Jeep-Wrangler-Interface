@@ -252,8 +252,35 @@ class Elm327:
         #: When True, PID reads tell the adapter to stop waiting after one
         #: reply instead of waiting out its timeout, which is much faster.
         self.fast = False
+        #: When set (``journal.Journal``), every byte to and from the adapter is noted there as it
+        #: was, before anything is made of it. The in-car logger sets it; it never raises.
+        self.journal = None
 
     # -- low level -------------------------------------------------------
+
+    def _send(self, data: bytes) -> None:
+        journal = self.journal
+        try:
+            self.transport.write(data)
+        except BaseException as exc:
+            if journal is not None:
+                journal.sent(data, error=exc)
+            raise
+        if journal is not None:
+            journal.sent(data)
+
+    def _receive(self, timeout: float, read=None) -> bytes:
+        """Everything up to the adapter's prompt (or, with ``read``, whatever that returns)."""
+        journal = self.journal
+        try:
+            raw = (read or self.transport.read_until_prompt)(timeout)
+        except BaseException as exc:
+            if journal is not None:
+                journal.received(None, error=exc)
+            raise
+        if journal is not None:
+            journal.received(raw)
+        return raw
 
     def stop(self) -> None:
         """Ask a running job to stop: the next command raises ``Cancelled`` (once)."""
@@ -264,13 +291,13 @@ class Elm327:
         if self._stop_requested:
             self._stop_requested = False
             raise Cancelled()
-        self.transport.write((cmd + "\r").encode("ascii"))
-        reply = self._reply_text(self.transport.read_until_prompt(timeout or self.timeout), cmd)
+        self._send((cmd + "\r").encode("ascii"))
+        reply = self._reply_text(self._receive(timeout or self.timeout), cmd)
         if not reply:
             # A prompt with nothing before it is left over from something earlier (a cable
             # glitch, a cancelled command): the answer to this command is still on its way.
             try:
-                reply = self._reply_text(self.transport.read_until_prompt(min(timeout or self.timeout, STRAY_WAIT_S)), cmd)
+                reply = self._reply_text(self._receive(min(timeout or self.timeout, STRAY_WAIT_S)), cmd)
             except TransportError:
                 pass
         return reply
@@ -739,11 +766,11 @@ class Elm327:
             return None
         self.command("ATH1")
         try:
-            self.transport.write(b"ATMA\r")
-            raw = read_for(seconds)
-            self.transport.write(b"\r")  # any character stops monitoring
+            self._send(b"ATMA\r")
+            raw = self._receive(seconds, read_for)
+            self._send(b"\r")  # any character stops monitoring
             try:
-                raw += self.transport.read_until_prompt(3.0)
+                raw += self._receive(3.0)
             except TransportError:
                 pass
         finally:

@@ -228,6 +228,13 @@ ended. `"recovered": true` means power was cut mid-drive, so the report was buil
 the log alone, without codes, readiness or a vehicle snapshot. `drive-notes.txt`, when there, is
 what the owner wrote about that drive.
 
+`journal.jsonl.gz` (drives from late 12/2026 on, once the Pi had this version; `journal.jsonl` when power was cut) is every
+request the Pi sent to the adapter and the reply exactly as it came back, one JSON line each, with
+the time (`journal.py` describes the lines and reads them: `journal.read(path)`). `log.csv` holds
+values after their formulas; the journal holds what the truck said, so a reading can be worked out
+again when a formula is in doubt. Its header says `"source": "truck"` or `"simulator"`. `journal`
+in `pi-drive.json` says how many lines it has and, in `error`, why it is not whole when it isn't.
+
 Start with two tables in the data folder. `all-drives.csv` has one row per recording, oldest
 first, in US units: mpg and `mpg_from`, trims, voltages, codes and how it ended. A blank cell was
 not measured or not read; "none" under the codes means read and empty (in drives from before
