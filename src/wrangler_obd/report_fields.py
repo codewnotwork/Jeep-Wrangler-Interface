@@ -566,7 +566,9 @@ class PiDrive(TypedDict, total=False):
         "read during the recording, not after it")]
     item_watch: Annotated[ItemWatch, Doc("the unlabeled items the recorder read; the PC puts it in the report")]
     end_reason: Annotated[str, Doc(
-        "why the recording ended. 'key off' can follow a dead engine: once rpm has read 0 for 2 s, a speed from before that is ignored")]
+        "why the recording ended. 'key off' can follow a dead engine: once rpm has read 0 for 2 s, a speed from before that is ignored. "
+        "'carried on in the next recording': a recorder's journal was full (about 6 hours), and the same drive goes on in the "
+        "next folder with a few seconds between them")]
     started_at_key_on: Annotated[bool, Doc("the recording began with the engine off")]
     engine_started: Annotated[bool, Doc("the engine ran")]
     clock_synced_at_start: Annotated[bool | None, Doc("the Pi knew the right time when the drive began")]
@@ -577,6 +579,8 @@ class PiDrive(TypedDict, total=False):
     logger_version: Annotated[str, Doc("version of the logger")]
     pi: Annotated[str, Doc("the Pi's name")]
     pi_health: Annotated[PiHealth | None, Doc("how the Pi itself did; null: no health log")]
+    continues: Annotated[str, Doc(
+        "given when this recording carries on from another whose journal was full: that one's drive_id. The two are one drive")]
     journal: Annotated[JournalInfo, Doc("the drive's journal; not there when it was off or the drive was recovered")]
 
 

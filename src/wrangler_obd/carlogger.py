@@ -69,6 +69,8 @@ KEY_OFF_POWER = "key off (power went off)"
 CRANK_LOST = "lost contact during the crank"
 NOT_STARTED = "key on, but the engine was not started"
 KEY_OFF_QUIET = "key off (truck went quiet)"
+#: A recorder's recording that ended only because its journal was full: the drive goes on in the next one.
+CARRIED_ON = "carried on in the next recording (the journal reached its size limit)"
 #: Up to this last speed (a second or two old) a truck can have been rolling to a stop: about 9 mph.
 KEY_OFF_MAX_KMH = 15.0
 SURVEY_ARMED = "session.armed"
@@ -850,6 +852,9 @@ class CarLogger:
         self.idle = threading.Event()     #: set while no drive is being recorded or saved
         self.idle.set()
         self._key_on_kept = False         #: this key on already has its record (``_keep_no_start``)
+        self._carry_on = False            #: a recording ended with the key on: begin the next without waiting
+        self._continues: str | None = None  #: the recording the next one carries on from (its journal was full)
+        self._journal_trouble = False     #: the journal stopped mid-recording: the old logger until key off
         self.kick = threading.Event()     #: wakes the uploader early
         self.upload_lock = threading.Lock()
         self.monitor: Monitor | None = None
@@ -1067,11 +1072,13 @@ class CarLogger:
     def _wait_and_record(self, elm: Elm327) -> None:
         self.state = "waiting for the key"
         quiet_since = time.monotonic()
-        self._key_on_kept = False
+        self._key_on_kept = self._journal_trouble = False
+        self._continues = None
         while not self.quit.is_set() and not self.power_lost.is_set():
             rpm = self._rpm(elm)
             if rpm is None:
                 self._key_on_kept = False  # key off: the next key on is a new one
+                self._journal_trouble = False
             if rpm is not None and rpm >= float(self.cfg["engine_on_rpm"]):
                 if self._survey_wanted():
                     self.survey(elm)
@@ -1094,6 +1101,9 @@ class CarLogger:
                 self.state = "waiting for the key"
             elif time.monotonic() - quiet_since > 120:
                 return  # reconnect now and then: a long wait may mean the adapter went to sleep
+            if self._carry_on:
+                self._carry_on = False  # a recording ended with the key still on: the next begins now
+                continue
             self.quit.wait(2)
 
     # -- the recorder: the journal is the drive, and the PC makes the rest of it ------------------------
@@ -1113,7 +1123,7 @@ class CarLogger:
         """The recorder, unless it is switched off, the car's file doesn't allow it, there is no
         journal to write, or its own code failed ``RECORDER_TRIES`` times on this build: then the
         logger below records as it always has."""
-        if self.cfg.get("recorder") != "new" or self.journal is None:
+        if self.cfg.get("recorder") != "new" or self.journal is None or self._journal_trouble:
             return False
         try:
             if not cars.load(vehicles.current().key).recorder:
@@ -1143,9 +1153,11 @@ class CarLogger:
         cfg = self.cfg
         drive_id, folder = self.store.new()
         clock, synced = _Stopwatch(), clock_synced()
+        continues, self._continues = self._continues, None
         self._journal_begin(folder, drive_id, "key on", recorder=recorder.VERSION,
                             speed_factor=float(cfg.get("speed_factor") or 1.0), tires=cfg.get("tires"),
-                            engine_on_rpm=float(cfg["engine_on_rpm"]), notes=cfg.get("notes", ""))
+                            engine_on_rpm=float(cfg["engine_on_rpm"]), notes=cfg.get("notes", ""),
+                            **({"continues": continues} if continues else {}))
         notes = self.journal
         if notes is None or not notes.recording:
             log.warning("no journal for %s (%s): recording it with the old logger", drive_id, notes and notes.error)
@@ -1198,6 +1210,17 @@ class CarLogger:
                 reason = "logger stopped"
             elif reason == recorder.CAR_QUIET:
                 reason = KEY_OFF_QUIET
+            elif reason == recorder.JOURNAL_STOPPED:
+                # The key is still on. At its size limit the next recording begins at once, with a
+                # new journal. Stopped for anything else (the card, a write that failed), the old
+                # logger records until the key goes off: it needs no journal.
+                self._carry_on = True
+                if notes.error == journal_mod.AT_ITS_LIMIT:
+                    reason, self._continues = CARRIED_ON, drive_id
+                else:
+                    self._journal_trouble = True
+                    reason = f"the journal stopped ({notes.error}); the logger carries on without it"[:200]
+                log.warning("recording %s ends here: %s", drive_id, reason)
             journal_info = self._journal_end(folder, reason)
             ran = bool(rec and rec.engine_ran)
             duration = rec.seconds if rec else 0.0
@@ -1207,8 +1230,9 @@ class CarLogger:
                 # What is worth keeping, by the old logger's rules: any recording with a dip of the
                 # battery in it (a crank, a starter click); else a drive of ``min_drive_s``, or a key
                 # on without a start of ``no_start_min_s``, once per key on.
+                # A recording that carries on from a full journal is the end of that drive: kept, however short.
                 dipped = bool(battery.no_start(rec.watched)["dips"]) if rec.watched else False
-                keep = dipped or (duration >= float(cfg["min_drive_s"]) if ran else
+                keep = dipped or bool(continues) or (duration >= float(cfg["min_drive_s"]) if ran else
                                   not self._key_on_kept and duration >= float(cfg.get("no_start_min_s") or 0))
                 if not keep:
                     log.info("recording %s (%.0f s, engine %s) not kept", drive_id, duration,
@@ -1225,6 +1249,8 @@ class CarLogger:
             }
             if not ran:
                 meta["kind"] = sync.NO_START
+            if continues:
+                meta["continues"] = continues
             if journal_info is not None:
                 meta["journal"] = journal_info
             if item_summary is not None:

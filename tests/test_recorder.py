@@ -9,7 +9,7 @@ from test_checks import CrankFaultTransport, KeyOnVehicle
 
 from wrangler_obd import cars, journal, live, recorder
 from wrangler_obd.desk import build
-from wrangler_obd.elm327 import Elm327
+from wrangler_obd.elm327 import Elm327, ElmError
 from wrangler_obd.simulator import SimulatedTransport
 from wrangler_obd.transport import TransportError
 
@@ -305,6 +305,93 @@ def test_a_key_on_without_a_start_is_filed_as_one(tmp_path, pc):  # noqa: F811
     assert meta["kind"] == sync.NO_START and not meta["engine_started"]
     assert lg.upload_round()["sent"] == 1
     assert len(list(data.glob("* jeep no start"))) == 1
+
+
+def _wait_and_record_until(lg, elm, key_off, seconds=None, in_part=None):
+    """Run the logger's own loop. The key goes off after ``seconds``, or 0.7 s into recording number
+    ``in_part``. Returns the folders it saved."""
+    saved, finish, new = [], lg.store.finish, lg.store.new
+    begun, timers = [], []
+
+    def off():
+        key_off.set()
+        timers.append(threading.Timer(4, lg.quit.set))
+        timers[-1].start()
+
+    def finished(folder, meta):
+        saved.append(finish(folder, meta))
+        return saved[-1]
+
+    def started():
+        begun.append(1)
+        if len(begun) == in_part:
+            timers.append(threading.Timer(0.7, off))
+            timers[-1].start()
+        return new()
+
+    lg.store.finish, lg.store.new = finished, started
+    if seconds is not None:
+        timers.append(threading.Timer(seconds, off))
+        timers[-1].start()
+    try:
+        while not lg.quit.is_set():  # as the logger's own loop does: a car that stops answering is waited for
+            try:
+                lg._wait_and_record(elm)
+            except (ElmError, TransportError, OSError):
+                lg.quit.wait(0.2)
+    finally:
+        for t in timers:
+            t.cancel()
+    return saved
+
+
+def test_a_drive_longer_than_one_journal_holds_carries_on_in_the_next_recording(tmp_path, monkeypatch):
+    monkeypatch.setattr(journal, "SYNC_S", 0.2)  # the size is looked at when the file is forced onto the card
+    lg, key_off = key_on_logger(tmp_path, StoppableVehicle(), journal_max_mb=0.06, min_drive_s=1)
+    elm = lg._connect()
+    saved = _wait_and_record_until(lg, elm, key_off, in_part=3)  # the key goes off early in the third part
+    metas = [json.loads((f / "meta.json").read_text()) for f in saved]
+    assert len(saved) == 3 and all(m["recorder"] == recorder.VERSION and m["engine_started"] for m in metas)
+    assert all(m["end_reason"] == carlogger.CARRIED_ON for m in metas[:-1])
+    assert all(m["journal"]["error"] == journal.AT_ITS_LIMIT for m in metas[:-1])
+    assert metas[-1]["end_reason"] == carlogger.KEY_OFF_QUIET and metas[-1]["journal"]["error"] is None
+    # Each part says which one it carries on from, and the last part is kept however short it is.
+    assert "continues" not in metas[0] and metas[-1]["duration_s"] < 5
+    assert [m["continues"] for m in metas[1:]] == [m["drive_id"] for m in metas[:-1]]
+    # Nothing between the parts is lost: the engine speed is read without a break of more than a second
+    # from the first part's first reading to the last part's last, and every part builds on the PC.
+    times = []
+    for folder in saved:
+        lines = list(journal.read(folder / journal.PACKED))
+        times += [ln["t"] for ln in lines if ln.get("tx", "").startswith("010C") and "410C" in (ln.get("rx") or "")]
+        drive = build.from_folder(folder)
+        assert len(drive.rows.samples) > 3
+        if folder != saved[-1]:  # (the key went off 0.7 s into the last part: too soon for the codes)
+            assert drive.report["vehicle"]["vin"] and drive.report["trouble_codes"]["stored"]
+    times = sorted(set(times))
+    assert max(b - a for a, b in zip(times, times[1:])) < 1.0, max(b - a for a, b in zip(times, times[1:]))
+
+
+def test_a_journal_that_stops_for_any_other_reason_hands_the_rest_of_the_drive_to_the_old_logger(tmp_path):
+    lg, key_off = key_on_logger(tmp_path, StoppableVehicle(), min_drive_s=1)
+    elm = lg._connect()
+    broke = []
+
+    def break_it():  # the card stops taking writes in the middle of the drive
+        lg.journal._fail(OSError(28, "No space left on device"))
+        broke.append(True)
+    stop = threading.Timer(3, break_it)
+    stop.start()
+    real_open = lg.journal.open
+    lg.journal.open = lambda *a, **k: False if broke else real_open(*a, **k)
+    saved = _wait_and_record_until(lg, elm, key_off, seconds=8)
+    metas = [json.loads((f / "meta.json").read_text()) for f in saved]
+    assert len(saved) == 2
+    assert metas[0]["recorder"] == recorder.VERSION and "No space left" in metas[0]["end_reason"]
+    assert "recorder" not in metas[1] and metas[1]["samples"] > 5  # the logger as it always was: rows of its own
+    assert (saved[1] / "log.csv").exists() and (saved[1] / "report.json").exists()
+    lg._wait_and_record(elm)  # the next wait for the key begins (the test has stopped the logger: it returns at once)
+    assert lg._recorder_wanted()  # and the next key on is the recorder's again
 
 
 def test_the_old_logger_takes_over_when_the_recorder_itself_fails_twice(tmp_path, monkeypatch):

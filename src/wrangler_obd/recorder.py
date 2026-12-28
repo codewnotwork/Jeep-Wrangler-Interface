@@ -49,6 +49,9 @@ SETTLE_S = 10.0             #: the engine has to have run this long before a rea
 
 #: Why a recording ended.
 STOPPED, CAR_QUIET, ADAPTER_GONE = "stopped", "the car stopped answering", "the adapter stopped answering"
+#: The journal is all this recorder keeps. When it stops (its size limit, a full card, a write that
+#: failed), asking on would keep nothing: the recording ends and whoever runs it carries on.
+JOURNAL_STOPPED = "the journal stopped"
 
 
 class LeftOut(ElmError):
@@ -378,11 +381,16 @@ class Recorder:
         return self.clock() - self._began
 
     def run(self, stop: threading.Event) -> str:
-        """Ask until ``stop`` is set (anything with ``is_set()`` and ``wait(seconds)``), the car goes quiet for ``key_off_s`` or the adapter is gone
-        for ``adapter_gone_s``. Returns why it ended."""
+        """Ask until ``stop`` is set (anything with ``is_set()`` and ``wait(seconds)``), the car goes quiet
+        for ``key_off_s``, the adapter is gone for ``adapter_gone_s``, or the journal it was writing
+        stops. Returns why it ended."""
         self._note("recorder", what="begun", version=VERSION, car=self.car.key)
         reason = STOPPED
+        kept = self.notes is not None and getattr(self.notes, "recording", False)
         while not stop.is_set():
+            if kept and not self.notes.recording:
+                reason = JOURNAL_STOPPED
+                break
             try:
                 busy = self.step()
             except (TransportError, OSError) as exc:

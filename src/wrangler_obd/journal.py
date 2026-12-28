@@ -48,6 +48,8 @@ KEEP_LINES = 400       #: lines from before a file is open that are kept for it
 SYNC_S = 5.0           #: how often the file is forced onto the card
 CLOCK_S = 30.0         #: how often the wall clock is noted
 MAX_BYTES = 64 * 1024 * 1024  #: per journal: something that repeats all day must not fill the card
+#: Why a journal stopped at ``MAX_BYTES``. A recorder's recording then carries on in a new one.
+AT_ITS_LIMIT = "stopped: the journal reached its size limit"
 
 log = logging.getLogger(__name__)
 
@@ -189,7 +191,7 @@ class Journal:
         if now - self._synced >= SYNC_S:
             self._sync(now)
             if self.bytes >= self.max_bytes:
-                self._stop("stopped: the journal reached its size limit")
+                self._stop(AT_ITS_LIMIT)
             elif self.min_free_mb and self._path is not None and self._free_mb(self._path.parent) < self.min_free_mb:
                 self._stop("stopped: the card is nearly full")
 
