@@ -1077,13 +1077,24 @@ $("pi-stop").onclick = () => api("/api/stop", {}).then(poll);
 $("pi-wake-use").onclick = (e) => { e.preventDefault(); $("pi-wake").value = $("pi-wake-mac").textContent; };
 $("rcv-start").onclick = () => api("/api/pi/receiver", {}).then(() => setTimeout(pollPi, 1500)).catch(e => { $("pi-err").textContent = e.message; });
 $("rcv-auto").onchange = () => api("/api/pi/autostart", { on: $("rcv-auto").checked }).then(() => setTimeout(pollPi, 1500)).catch(e => { $("pi-err").textContent = e.message; });
-// The setup form as last used for this car (saved by the app in the car's folder). Before that was
-// kept there it was in the browser's storage, which only ever held the Jeep's.
+// The Pi's name or address as last typed for this car, kept without waiting for an install. A cookie
+// because the browser's storage is per port, and which car's app gets which port changes.
+const piHostCookie = () => `pi_host_${state.app.vehicle}`;
+function typedPiHost() {
+  const c = document.cookie.split("; ").find(x => x.startsWith(piHostCookie() + "="));
+  try { return c ? decodeURIComponent(c.slice(c.indexOf("=") + 1)) : ""; } catch (e) { return ""; }
+}
+$("pi-host").oninput = () => {
+  const v = $("pi-host").value.trim();
+  if (state) document.cookie = `${piHostCookie()}=${encodeURIComponent(v)}; max-age=${v ? 34560000 : 0}; path=/; SameSite=Strict`;
+};
+// The setup form: the name last typed, then what this car's last install used (saved by the app in the
+// car's folder). Before that was kept there it was in the browser's storage, which only ever held the Jeep's.
 async function loadPiForm() {
   const a = state.app, r = await api("/api/pi").catch(() => null);
   const saved = (r && r.form) || {};
   for (const [id, key] of [["pi-host", "host"], ["pi-user", "user"], ["pi-power", "power"], ["pi-wake", "wake_mac"]]) {
-    let v = saved[key];
+    let v = (id === "pi-host" && typedPiHost()) || saved[key];
     if (v === undefined && a.vehicle === "jeep") { try { v = localStorage.getItem(id); } catch (e) {} }
     if (v) $(id).value = v;
     else if (id === "pi-host") $(id).value = `${a.pi_host}.local`;
