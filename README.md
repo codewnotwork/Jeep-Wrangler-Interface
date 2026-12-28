@@ -150,7 +150,7 @@ wrangler-obd --port /dev/ttyUSB0 pids         # PIDs your PCM supports
 wrangler-obd --tcp 192.168.0.10:35000 live    # live terminal dashboard
 wrangler-obd --port COM3 live --pids rpm,coolant_temp,ltft_b1,ltft_b2
 wrangler-obd --port /dev/rfcomm0 dtc          # stored, pending, permanent codes
-wrangler-obd --port /dev/ttyUSB0 clear        # clear codes (engine off, key on)
+wrangler-obd --port /dev/ttyUSB0 clear        # clear codes (engine off, key on); save a report first, this erases the evidence
 wrangler-obd --port /dev/ttyUSB0 log --out drive.csv --duration 600
 wrangler-obd --port COM3 freeze               # sensor values saved when a code set
 wrangler-obd --port COM3 readiness            # emissions monitors complete or not
@@ -227,29 +227,32 @@ reliable evidence when the two disagree.
 ### Transmission temperature and other manufacturer readings
 
 Every `report` also tries a short list of Chrysler-specific requests and includes any the
-truck answers under "Manufacturer readings": transmission fluid temperature (three known
-variants), engine oil temperature and pressure, knock sensors, injector pulse widths (raw
+truck answers under "Manufacturer readings": transmission fluid temperature (on this Jeep the
+engine computer has it, item `22 B010`, found 12/10/2026), engine oil temperature and pressure, knock sensors, injector pulse widths (raw
 counts: the published scale doesn't fit this engine), fuel mass and required fuel per
 cylinder, the odometer, torque converter slip, and finer manifold and barometric pressure.
 The identifiers come from the community OBDb signal sets
 [Jeep-Wrangler-JK](https://github.com/OBDb/Jeep-Wrangler-JK) and
 [Jeep-Wrangler](https://github.com/OBDb/Jeep-Wrangler) (CC BY-SA 4.0). Each reading sets how
-often a drive reads it: fuel mass for cylinder 1 about once a second (it is logged beside the
-mpg estimate, which is unchanged), the odometer rarely. Those sets span many engines and years and their test data shows a
+often a drive reads it: fuel mass for cylinder 1 on every pass (recorded drives
+add up their mpg from it), the odometer rarely. Those sets span many engines and years and their test data shows a
 2010 truck rejecting some of them, so each is marked unconfirmed until checked on this
 truck. The list is in `extras.py`.
 
-If none of the transmission variants answers, `scan` can find the reading on the truck
-itself by asking the transmission module for every item it has (read-only):
+The scale of the transmission temperature is provisional until a start after a cold soak confirms
+it. No separate transmission computer answers on this Jeep.
+
+To look for a reading that isn't in the list yet, `scan` asks the engine computer for a whole range of
+items (read-only; `--service 22` covers the large range and can take an hour):
 
 ```bash
-wrangler-obd --port COM3 scan --out cold.json --label "cold, sat overnight"
+wrangler-obd --port COM3 scan --module engine --out cold.json --label "cold, sat overnight"
 # drive 30 minutes, park, key on, engine off
-wrangler-obd --port COM3 scan --out hot.json --label "hot" --compare cold.json
+wrangler-obd --port COM3 scan --module engine --out hot.json --label "hot" --compare cold.json
 ```
 
 The second run prints the items that changed. The one that went from about ambient to
-operating temperature is the fluid temperature. Run scans parked, key on, engine off.
+operating temperature is a temperature; which one takes more than one drive to tell. Run scans parked, key on, engine off.
 
 ### Pedal map
 
@@ -263,9 +266,13 @@ against a throttle controller or a tune.
 
 ### Using an AI agent
 
-`AGENTS.md` is a playbook for Claude Code, Codex or a similar agent: setup, which command
-answers which question, and step-by-step procedures for an idle stumble, finding
-transmission temperature and measuring throttle response.
+`AGENTS.md` is what Claude Code, Codex or a similar agent reads first: only the rules the program can't enforce
+itself, kept short because it is read on every task. What a report's fields and files mean comes from the program itself:
+
+```bash
+wrangler-obd explain                    # every file and top-level field
+wrangler-obd explain charging           # one field, and everything inside it
+```
 
 ### Windows setup
 
@@ -308,15 +315,20 @@ print(elm.read_dtcs())
 - `troubleshoot.py`: idle/cruise segment finders used by the report (its fault-pattern rules are no longer used)
 - `alerts.py`: temperature-dependent voltage limits used by the segment math (its warnings are no longer shown)
 - `report.py`: diagnostic report (JSON + Markdown) and log statistics
+- `report_fields.py`: what every field in the saved reports means (`wrangler-obd explain`); the tests hold the reports to it
+- `checks.py`: per-drive numbers: fuel trims by bank, coast-down, transmission temperature
 - `simulator.py`: fake ELM327 + JK PCM that speaks the real text protocol
 - `logger.py`, `cli.py`: CSV logging and the `wrangler-obd` command
 - `carlogger.py`: the in-Jeep logger that runs on the Raspberry Pi
+- `live.py`: read-only questions to the car through the Pi, parked or during a drive
+- `survey.py`: maps which modules and data items the car answers
+- `piupdate.py`: the Pi updating its own logger from the PC
 - `durable.py`: writing files so that a power cut can't leave them empty or half written
 - `itemwatch.py`: on the Pi, reads a few of the engine computer's unlabeled items on every pass (`items.csv`)
 - `decoder.py`: on the PC, matches those items against the known readings (`wrangler-obd decode`)
 - `health.py`: how the Pi itself did during a drive (`pi-health.jsonl`)
 - `journal.py`: every request to the adapter and its reply as they were, per drive (`journal.jsonl.gz`)
-- `desk/`: on the PC, a drive's `log.csv` and report built again from its journal, and compared with the Pi's own (`wrangler-obd from-journal`)
+- `desk/`: on the PC, a drive's `log.csv` and report built again from its journal, and compared with the Pi's own (`wrangler-obd from-journal <drive-folder>`)
 - `cars/`: one data file per car (`jeep.json`, `trax.json`): modules, addresses and manufacturer readings with their formulas, read by `desk/`
 - `sync.py`, `receiver.py`: sending drives from the Pi, and the receiver on the PC
 - `pisetup.py`, `pi/`: installing the logger on the Pi from the app

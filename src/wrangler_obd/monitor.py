@@ -992,6 +992,7 @@ class Monitor:
             info = _filled_in(info, self.start_info)
         if info is None:
             doc = report.offline_report(summary, "log.csv", notes=self.notes, fuel_economy=mpg)
+            doc["data_source"] = report.data_source(self.elm)
         else:
             if not info.get("snapshot") and self.start_info and self.start_info.get("snapshot"):
                 info = {**info, "snapshot": self.start_info["snapshot"]}

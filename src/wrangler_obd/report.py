@@ -136,6 +136,15 @@ def _codes(codes: list[str] | None) -> list[dict] | None:
     return None if codes is None else [{"code": c, "description": dtc_mod.describe(c)} for c in codes]
 
 
+SIMULATED = ("SIMULATED DATA. Every number here was made up by this program's simulator. "
+             "It is not a reading from the car and says nothing about it.")
+
+
+def data_source(elm: Elm327) -> str:
+    """"simulator" when the adapter is this program's own simulator, otherwise "vehicle"."""
+    return "simulator" if getattr(elm.transport, "simulated", False) else "vehicle"
+
+
 def read_vehicle(elm: Elm327, manufacturer: list | None = None, ask: "Callable[[Callable], object] | None" = None) -> dict:
     """Ask the truck for everything that is read once: codes, readiness, Mode 06, snapshot.
 
@@ -162,6 +171,7 @@ def read_vehicle(elm: Elm327, manufacturer: list | None = None, ask: "Callable[[
     info["dtcs"] = DtcReport(info.pop("stored"), info.pop("pending"), info.pop("permanent"),
                              mil_on=(info["status"] or {}).get("mil_on"))
     info["protocol"], info["adapter"] = elm.protocol, elm.version
+    info["data_source"] = data_source(elm)
     info["manufacturer"] = manufacturer if manufacturer is not None else extras.probe(elm)
     return info
 
@@ -197,6 +207,7 @@ def assemble_report(
 
     report = {
         "schema": SCHEMA,
+        "data_source": info.get("data_source"),
         "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "tool_version": __version__,
         "units": "metric (°C, km/h, kPa, g/s, km)",
@@ -240,6 +251,7 @@ def offline_report(log_summary: dict, log_file: str, notes: str = "", fuel_econo
     """A report built from a recording alone, for when the truck can no longer be asked."""
     doc = {
         "schema": SCHEMA,
+        "data_source": None,  # not known from the log alone; a caller that still has the adapter fills it in
         "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "tool_version": __version__,
         "units": "metric (°C, km/h, kPa, g/s, km)",
@@ -428,6 +440,7 @@ def to_markdown(report: dict) -> str:
     out = [
         "# Diagnostic report",
         "",
+        *([f"> **{SIMULATED}**", ""] if report.get("data_source") == "simulator" else []),
         f"> {LLM_PROMPT}",
         "",
         f"- Vehicle: {v['description']}",
