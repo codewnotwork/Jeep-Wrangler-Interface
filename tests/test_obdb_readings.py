@@ -14,9 +14,17 @@ def test_converter_slip_is_signed():
     slip = _get(extras.EXTRAS, "tc_slip")
     assert slip.decode([0x01, 0xC1]) == 449          # the 12/15 sample
     assert slip.decode([0xFF, 0x38]) == -200
-    trax = _get(extras.TRAX, "input_speed")
-    assert trax.decode([0xFF, 0xFC]) == -1.0          # signed, / 4
+    assert _get(extras.TRAX, "tc_slip").decode([0xFF, 0xF8]) == -1.0
     assert _get(extras.EXTRAS, "odometer").decode([0x80, 0x00]) is not None  # unsigned stays unsigned
+
+
+def test_trax_input_speed_and_slip_add_up_to_the_engine_speed():
+    """Raw answers of the 12/28 idle (read a moment apart): engine speed, input speed, slip."""
+    speed, slip = _get(extras.TRAX, "input_speed"), _get(extras.TRAX, "tc_slip")
+    for engine, turbine, slipping in ((914.25, "1950", "02CF"), (746.0, "1463", "02A1"), (750.25, "1518", "02AA"),
+                                      (732.0, "1546", "01D9"), (736.5, "15BD", "014C")):
+        assert abs(engine - speed.decode(bytes.fromhex(turbine)) - slip.decode(bytes.fromhex(slipping))) < 15
+    assert speed.decode([0xAF, 0xC8]) == 5625  # above 4,096 rpm it does not turn negative
 
 
 def test_jeep_values_from_the_12_15_drive():
