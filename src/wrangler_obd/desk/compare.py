@@ -32,7 +32,10 @@ EXPECTED = {
     "data_source": "only in a report built from a journal (until the logger writes it too)",
     "not_built_from_the_journal_yet": "only in a report built from a journal",
     **{name: "not built from the journal yet" for name in build_mod.NOT_YET},
+    "readings_failed": "the same requests, with the reason in this code's words",
 }
+#: Parts timed by the request that failed, where the logger has the start of its pass.
+TIMED = ("contact_gaps", "crank_contact_gaps", "contact_lost_at_s", "cranking", "self_tests", "markers", "key_on_no_start")
 #: Parts made from the rows: with the rows cut differently their numbers move a little.
 FROM_ROWS = ("log", "fuel_economy", "drive", "charging", "fuel_trims", "coast_down", "trans_temp_b010",
              "segments_between_markers", "sampling", "snapshot")
@@ -106,7 +109,9 @@ def report(folder: Path, drive: build_mod.Drive | None = None) -> dict:
             parts[name] = {"result": "same"}
             continue
         shifts = [r for r in (_relative(a, b) for _, a, b in diffs) if r is not None]
-        part = {"result": "expected" if name in EXPECTED else "moved" if name in FROM_ROWS else "different",
+        part = {"result": "expected" if name in EXPECTED else "moved" if name in FROM_ROWS or (
+                    name in TIMED and shifts and len(shifts) == len(diffs) and max(abs(a - b) for _, a, b in diffs) <= 1.0)
+                else "different",
                 "differences": len(diffs), "examples": [{"where": w, "logger": a, "journal": b} for w, a, b in diffs[:5]]}
         if shifts:
             part["largest_shift_pct"] = round(100 * max(shifts), 3)

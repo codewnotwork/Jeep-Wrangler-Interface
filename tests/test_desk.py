@@ -5,7 +5,7 @@ import threading
 
 import pytest
 from test_carlogger import logger_for
-from test_checks import KeyOnVehicle, _key_on_logger
+from test_checks import KeyOnVehicle, _faulty_key_on, _key_on_logger
 
 from wrangler_obd import cars, extras, journal, pisetup, survey, vehicles
 from wrangler_obd.cli import main as cli_main
@@ -211,6 +211,71 @@ def test_a_code_that_sets_during_the_drive(tmp_path, monkeypatch):
     assert len(theirs) == 1 and drive.report["code_checks"]["changes"] == theirs
     assert theirs[0]["codes"]["pending"] == ["P0171", "P0300"]
     assert drive.files["codes.csv"].splitlines()[0] == "elapsed_s,mil_on,dtc_count,pending,changed"
+
+
+def test_a_crank_that_cost_the_cars_answers_gives_the_same_gaps(tmp_path):
+    lg, elm, _ = _faulty_key_on(tmp_path, "can", 2.0, run_s=8)
+    folder = lg.record(elm, key_on=True)
+    result, drive = checked(folder)
+    theirs = json.loads((folder / "report.json").read_text(encoding="utf-8"))
+    mine = drive.report
+    assert mine["cranking"] == theirs["cranking"] and mine["cranking"]["lost_contact_s"] >= 1
+    assert len(mine["crank_contact_gaps"]) == len(theirs["crank_contact_gaps"]) == 1
+    for name in ("from_s", "to_s"):
+        assert mine["crank_contact_gaps"][0][name] == pytest.approx(theirs["crank_contact_gaps"][0][name], abs=0.3)
+    assert "contact_gaps" not in mine and "contact_lost_at_s" not in mine
+
+
+def test_a_crank_that_never_gets_an_answer_back(tmp_path):
+    lg, elm, _ = _faulty_key_on(tmp_path, "can", 999, crank_ride_through_s=2)
+    folder = lg.record(elm, key_on=True)
+    theirs = json.loads((folder / "report.json").read_text(encoding="utf-8"))
+    mine = build.from_folder(folder).report
+    assert mine["crank_contact_gaps"][-1]["to_s"] is None and theirs["crank_contact_gaps"][-1]["to_s"] is None
+    assert mine["cranking"]["cranking_min_v"] == theirs["cranking"]["cranking_min_v"] < 10.8
+
+
+def test_a_request_that_always_fails_is_named_and_the_rest_is_read(tmp_path):
+    vehicle = KeyOnVehicle(start_at=2.5)
+    lg = _key_on_logger(tmp_path, vehicle)
+    elm = lg._connect()
+    real = elm.transport._handle
+    elm.transport._handle = lambda cmd: "BUFFER FULL" if cmd.startswith("06") else real(cmd)
+    threading.Timer(6, lambda: setattr(vehicle, "engine_off", True)).start()
+    folder = lg.record(elm, key_on=True)
+    result, drive = checked(folder)
+    (failed,) = drive.report["readings_failed"]
+    assert failed["key"] == "0600" and failed["failures"] >= 2 and "BUFFER" in failed["error"].upper()
+    assert not drive.report["onboard_tests"] and drive.report["trouble_codes"]["stored"]
+    assert "contact_gaps" not in drive.report
+
+
+def test_the_self_tests_read_again_during_a_drive(tmp_path, monkeypatch):
+    monkeypatch.setattr("wrangler_obd.monitor.SELF_TEST_S", 2.0)
+    monkeypatch.setattr("wrangler_obd.desk.build.SELF_TEST_S", 2.0)
+    lg, vehicle = logger_for(tmp_path)
+    elm = lg._connect()
+    threading.Timer(7, lambda: setattr(vehicle, "engine_off", True)).start()
+    folder = lg.record(elm)
+    result, drive = checked(folder)
+    assert "self_tests" in result["report"]["same"] and "onboard_tests" in result["report"]["same"]
+    tests = drive.report["self_tests"]
+    assert len(tests["readings"]) >= 2 and tests["read_at"][0] == "start" and tests["read_at"][-1] == "end"
+    assert any(row["mid"] == "A3" for row in tests["changed"])  # the misfire count went up during the drive
+
+
+def test_gaps_and_failed_requests_are_told_apart():
+    def rpm(t, text="410C0AAC"):
+        return ex(t, "010C1", text)
+
+    found = build._contact(facts(
+        rpm(10.0), ex(10.1, "0105", "CAN ERROR"), rpm(10.15),            # one request failed, the car was there
+        rpm(20.0, "CAN ERROR"), ex(20.5, "ATRV", "10.4V"), rpm(21.0, "NO DATA"), rpm(22.0),   # a gap of 2 s
+        rpm(30.0), {"t": 31.0, "tx": "010C1\r", "err": "the adapter did not answer", "ms": 5000},
+    ), zero=10.0, key_on=False)
+    assert found["gaps"] == [{"from_s": 10.0, "to_s": 12.0}] and found["crank_gaps"] == []
+    assert found["lost_at"] == 21.0
+    assert list(found["failed"]) == ["coolant_temp"] and found["failed"]["coolant_temp"]["failures"] == 1
 
 
 def test_a_journal_cut_off_by_a_power_loss_still_gives_a_report(tmp_path):

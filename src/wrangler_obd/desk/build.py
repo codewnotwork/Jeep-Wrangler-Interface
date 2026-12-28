@@ -22,13 +22,20 @@ from typing import Iterable
 
 from .. import battery, cars, checks, drives, economy, extras, journal, report, vehicles
 from ..elm327 import ElmError
-from ..monitor import CODE_CHECK_S, VOLTAGE_FILE, _filled_in
+from ..monitor import CODE_CHECK_S, SELF_TEST_S, VOLTAGE_FILE, _filled_in
 from ..pids import PIDS
+
+_BY_NUMBER = {p.pid: p for p in PIDS.values()}
 from ..transport import TransportError
 from . import decode, replay, rows as rows_mod
 
 #: Report parts the logger makes while it drives that ``build`` does not make yet.
-NOT_YET = ("readings_failed", "item_watch", "self_tests", "contact_gaps", "crank_contact_gaps", "contact_lost_at_s")
+NOT_YET = ("item_watch",)
+#: No engine speed for less than this is one request that failed, not a gap in contact
+#: (the logger waits this long after a miss before it asks again).
+GAP_MIN_S = 0.2
+#: Requests of one Mode 06 read are no further apart than this.
+SELF_TEST_GAP_S = 5.0
 
 #: The end-of-drive read counts as one when the car's last word on its codes is this fresh.
 END_READ_S = 60.0
@@ -74,7 +81,7 @@ def _sampling(facts: list[dict], data: list) -> dict:
     steps = [b - a for (a, v), (b, _) in zip(data, data[1:]) if v.get("rpm", 0) >= battery.RUNNING_RPM and b > a]
     length = data[-1][0] - data[0][0] if data else 0.0
     return {"readings_per_request": statistics.mode(together) if together else 1,
-            "group_failures": sum(f["kind"] == "cut" and "left_out" in f for f in facts),
+            "group_failures": sum(f["kind"] in ("cut", "error") and len(_asked(f)) > 1 for f in facts),
             "rows_per_s": round(len(data) / length, 2) if length > 0 else None,
             "median_row_s_running": round(statistics.median(steps), 3) if steps else None}
 
@@ -118,6 +125,107 @@ def _code_checks(facts: list[dict], recorded: replay.Recorded, zero: float) -> t
     return {"every_s": CODE_CHECK_S, "checks": max(0, len(looks) - 1), "changes": changes}, table
 
 
+def _asked(fact: dict) -> list[str]:
+    """The standard readings a request asked for ([] when it is another kind of request)."""
+    tx = fact.get("tx", "")
+    if not tx.startswith("01"):
+        return []
+    body = tx[2:-1] if len(tx) % 2 else tx[2:]
+    return [_BY_NUMBER[n].key for n in bytes.fromhex(body) if n in _BY_NUMBER]
+
+
+def _contact(facts: list[dict], zero: float, key_on: bool) -> dict:
+    """Where the car or the adapter stopped answering, and which requests failed on their own.
+
+    A stretch begins at a request that got an error, no reply from the adapter, or a damaged or
+    missing answer to the engine speed. It ends at the next engine speed reading. Shorter than
+    ``GAP_MIN_S`` it is requests that failed while the car answered others (``failed``); longer,
+    it is a gap in contact: during the first start at key on (``crank_gaps``) or later
+    (``gaps``). One that never ends is ``lost_at`` (a key off looks like this too)."""
+    out: dict = {"gaps": [], "crank_gaps": [], "lost_at": None, "failed": {}, "spans": []}
+    stretch: list[dict] = []
+    ran = False
+
+    def close(until: float | None) -> None:
+        began = stretch[0]["t"]
+        if until is not None and until - began < GAP_MIN_S:
+            for f in stretch:
+                asked = _asked(f)
+                if f["kind"] == "silent" or len(asked) > 1:
+                    continue  # a group that failed is read one by one, and counted with the sampling
+                key = asked[0] if asked else f["tx"]
+                seen = out["failed"].setdefault(key, {"key": key, "failures": 0, "first_s": round(f["t"] - zero, 1)})
+                seen["failures"] += 1
+                seen["last_s"], seen["error"] = round(f["t"] - zero, 1), f.get("why") or f["kind"]
+            return
+        first_start = key_on and not ran
+        if until is None and not first_start:
+            out["lost_at"] = round(began - zero, 1)
+            return
+        gap = {"from_s": round(began - zero, 1), "to_s": None if until is None else round(until - zero, 1)}
+        out["crank_gaps" if first_start else "gaps"].append(gap)
+        if first_start and until is not None:
+            out["spans"].append((began - zero, until - zero))
+
+    for f in facts:
+        kind = f["kind"]
+        if kind == "reading" and f["values"].get("rpm") is not None:
+            if stretch:
+                close(f["t"])
+                stretch = []
+            ran = ran or f["values"]["rpm"] > battery.RUNNING_RPM
+        elif kind in ("error", "silent") and not f.get("tx", "").startswith(("AT", "ST")):
+            stretch.append(f)
+        elif kind in ("cut", "no_data") and "rpm" in _asked(f):
+            stretch.append(f)
+        elif stretch and kind == "cut":
+            stretch.append(f)
+    if stretch:
+        close(None)
+    return out
+
+
+def _crank(trace: list, spans: list[tuple[float, float]]) -> dict | None:
+    """``battery.crank_from_trace``, told of the gaps in contact during the crank as the logger's watch is."""
+    watch, asked, spans = battery.CrankWatch(), False, sorted(spans)
+    for t, rpm, volts in trace:
+        while spans and spans[0][1] <= t:
+            began, until = spans.pop(0)
+            watch.lost(began, until - began)
+        asked = asked or rpm is not None  # until then the codes were being read
+        if watch.done and rpm is not None and rpm <= battery.STOPPED_RPM:
+            watch.again(t)
+        watch.feed(t, rpm, volts, asked)
+    if trace and not watch.done:
+        watch.finish(trace[-1][0])
+    return watch.result
+
+
+def _self_tests(facts: list[dict], recorded: replay.Recorded, rows: rows_mod.Rows, after: float, before: float) -> list[dict]:
+    """Each read of the car's own test results (Mode 06) and readiness between two times."""
+    reads: list[list[float]] = []   # [the look at the light just before, last request, how many looks so far]
+    looked, looks = None, 0
+    for f in facts:
+        if f.get("tx") == "0101":
+            looked, looks = f["t"], looks + 1  # each read begins with a look at the light and the readiness
+        elif f.get("tx", "").startswith("06") and after < f["t"] < before:
+            done = f["t"] + f.get("ms", 0) / 1000
+            if reads and f["t"] - reads[-1][1] <= SELF_TEST_GAP_S and reads[-1][2] == looks:
+                reads[-1][1] = done
+            else:
+                at = looked if looked is not None and f["t"] - looked <= SELF_TEST_GAP_S else f["t"]
+                reads.append([at, done, looks])
+    out = []
+    for at, last, _ in reads:
+        try:
+            reading = report.self_test_reading(recorded.adapter(at), at - rows.zero)
+        except (ElmError, TransportError):
+            continue
+        if reading is not None:
+            out.append({**reading, "read_at": _iso(rows.wall(at)), "took_s": round(last - at, 1)})
+    return out
+
+
 def _csv(head: list[str], table: list[list]) -> str:
     return "".join(",".join(str(c) for c in row) + "\r\n" for row in [head] + table)
 
@@ -152,10 +260,17 @@ def _build(lines: list[dict], header: dict, car: cars.Car, markers: list[dict]) 
     first = _vehicle_info(recorded.adapter(start), None)
     last = _vehicle_info(recorded.adapter(end, newest=True), (first or {}).get("manufacturer"))
     status_at = [f["t"] for f in facts if f["kind"] == "status"]
-    # One look at the codes in the whole journal is the start-up read, however short the drive was.
-    fresh = len(status_at) > 1 and end - status_at[-1] <= END_READ_S
+    saving = next((e["t"] for e in recorded.events if e.get("ev") == "logger" and e.get("what") == "saving"), None)
+    if saving is not None:
+        # The logger said where its read at the end begins: a look at the codes after that is it.
+        fresh = bool(status_at) and status_at[-1] >= saving
+    else:
+        # One look at the codes in the whole journal is the start-up read, however short the drive was.
+        fresh = len(status_at) > 1 and end - status_at[-1] <= END_READ_S
     info, when, read_t = first, "start of recording (the truck stopped answering before the end)", status_at[:1]
+    end_read = False
     if last is not None and last.get("status") is not None and fresh:
+        end_read = bool(last.get("tests"))
         info, when, read_t = (_filled_in(last, first) if first else last), "end of recording", status_at[-1:]
     summary = report.summarize_log(data, data[-1][0] - data[0][0] if data else 0.0)
     mpg = economy.summarize(data, speed_factor)
@@ -186,9 +301,29 @@ def _build(lines: list[dict], header: dict, car: cars.Car, markers: list[dict]) 
     doc["code_checks"], code_table = _code_checks(facts, recorded, zero)
     doc["drive"] = drives.drive_summary(data, speed_factor)
     trace = [(t - zero, rpm, volts) for t, rpm, volts in rows.voltage] if key_on else []
-    doc["cranking"] = battery.crank_from_trace(trace) if trace else None
+    contact = _contact([f for f in facts if saving is None or f["t"] < saving], zero, key_on)
+    doc["cranking"] = _crank(trace, contact["spans"]) if trace else None
+    if contact["crank_gaps"]:
+        doc["crank_contact_gaps"] = contact["crank_gaps"]
+    if contact["gaps"]:
+        doc["contact_gaps"] = contact["gaps"]
+    if contact["lost_at"] is not None:
+        doc["contact_lost_at_s"] = contact["lost_at"]
+    if contact["failed"]:
+        names = {**{k: p.name for k, p in PIDS.items()}}
+        doc["readings_failed"] = [{"key": f["key"], "name": names.get(f["key"], f["key"]),
+                                   **{x: f[x] for x in ("failures", "first_s", "last_s", "error")}}
+                                  for f in contact["failed"].values()]
     doc["drive"]["cranking_min_v"] = (doc["cranking"] or {}).get("cranking_min_v")
     checks.add_to_report(doc, data, speed_factor)
+    # The first read of the self-tests is the start-up read's, and after "saving" comes the end's.
+    tests = _self_tests(facts, recorded, rows, start, end + 1 if saving is None else saving)
+    if first and first.get("tests"):
+        tests = tests[1:]
+    if saving is None and end_read:
+        tests = tests[:-1]
+    if tests:
+        report.add_self_tests(doc, tests, SELF_TEST_S, first, end_read)
     if key_on and not any(v.get("rpm", 0) > battery.RUNNING_RPM for _, v in data):
         doc["key_on_no_start"] = battery.no_start(trace)
         ended = next((e for e in reversed(recorded.events) if e.get("ev") == "logger" and e.get("what") == "ended"), {})
