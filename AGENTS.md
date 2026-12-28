@@ -235,6 +235,14 @@ values after their formulas; the journal holds what the truck said, so a reading
 again when a formula is in doubt. Its header says `"source": "vehicle"` or `"simulator"`. `journal`
 in `pi-drive.json` says how many lines it has and, in `error`, why it is not whole when it isn't.
 
+`wrangler-obd from-journal "<drive folder>"` builds `log.csv` and the report again from that journal
+alone and compares them with the Pi's own: how many of the values in `log.csv` it found in the journal
+(all of them, if the journal is whole), and which parts of the report are the same, moved a little,
+or different. `--write` puts the built files in a `from-journal` folder inside the drive's folder;
+the Pi's files are never changed. The Pi's files stay the ones to read until the owner says the
+journal-built ones take over. A report built this way says so (`built_from`), names what it does
+not work out yet (`not_built_from_the_journal_yet`), and carries the journal's `data_source`.
+
 Start with two tables in the data folder. `all-drives.csv` has one row per recording, oldest
 first, in US units: mpg and `mpg_from`, trims, voltages, codes and how it ended. A blank cell was
 not measured or not read; "none" under the codes means read and empty (in drives from before
