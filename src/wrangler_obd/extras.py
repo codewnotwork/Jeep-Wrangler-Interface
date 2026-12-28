@@ -149,8 +149,11 @@ TRAX = [
     Extra("trans_temp", "Transmission fluid temperature (22 1940)", _TRAX_TRANS, 0x22, 0x1940,
           0, 1, 1, -40, "°C", -40, 160),
     Extra("gear", "Current gear", _TRAX_TRANS, 0x22, 0x199A, 0, 1, 1, 0, "gear", 0, 10),
+    # Raw / 8, not the listed / 4: on the 12/28 idle engine speed less raw / 8 is the converter slip
+    # (22 1991) in all 335 readings, 0.2 rpm apart on average; / 4 is 688 rpm off. Not signed: as a
+    # signed number raw / 8 would turn negative above 4,096 rpm (inferred, not seen above 955 rpm).
     Extra("input_speed", "Transmission input shaft speed", _TRAX_TRANS, 0x22, 0x1941,
-          0, 2, 0.25, 0, "rpm", -1000, 10000, signed=True),
+          0, 2, 0.125, 0, "rpm", 0, 8000),
     Extra("tc_slip", "Torque converter clutch slip", _TRAX_TRANS, 0x22, 0x1991,
           0, 2, 0.125, 0, "rpm", -3000, 3000, signed=True),
     Extra("boost", "Boost pressure, actual", ENGINE, 0x22, 0x20E3, 0, 2, 0.01, 0, "kPa", 0, 400),
