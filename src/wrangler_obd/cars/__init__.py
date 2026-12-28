@@ -92,6 +92,7 @@ class Car:
     modules: tuple[Module, ...] = ()
     scan_tool_modules: dict[int, str] = field(default_factory=dict)
     readings: tuple[Reading, ...] = ()
+    recorder: bool = False  #: the in-car program records this car with ``recorder.py`` (tried on it)
 
     def readings_for(self, module: int, service: int, item: int) -> list[Reading]:
         """The readings carried by one answer (several can share an item)."""
@@ -156,4 +157,5 @@ def load(key: str) -> Car:
         pi_host=doc["pi_host"], tire_in=float(doc["tire_in"]), can_protocol=str(bus["can_protocol"]),
         broadcast=_hex(bus["broadcast"]), engine=_hex(bus["engine"]), transmission=_hex(bus["transmission"]),
         wake=bus["wake"], wake_every_s=float(bus["wake_every_s"]), modules=modules,
-        scan_tool_modules={_hex(a): n for a, n in doc.get("scan_tool_modules", {}).items()}, readings=readings)
+        scan_tool_modules={_hex(a): n for a, n in doc.get("scan_tool_modules", {}).items()}, readings=readings,
+        recorder=bool(doc.get("recorder")))

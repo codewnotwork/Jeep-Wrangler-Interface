@@ -243,6 +243,18 @@ the Pi's files are never changed. The Pi's files stay the ones to read until the
 journal-built ones take over. A report built this way says so (`built_from`), names what it does
 not work out yet (`not_built_from_the_journal_yet`), and carries the journal's `data_source`.
 
+A recording whose `pi-drive.json` has `"recorder": 1` was made by the recorder (`recorder.py`): the
+Pi kept the journal and nothing else, and the PC made `log.csv`, `report.md`, `report.json`,
+`voltage.csv`, `codes.csv` and `items.csv` from it when the drive arrived (the report's
+`built_from` says so). Such a recording runs from key on to key off, so it can hold more than one
+engine start, and time with the key on and the engine off. Its codes were read during the
+recording, not after it: the report says how many seconds before the end the last look was. A row
+of its `log.csv` begins at each engine speed reading, and `items.csv` also holds the readings that
+are columns of `log.csv`. If `report-not-built.txt` is in the folder, the PC could not make the
+files; the journal is whole, and `wrangler-obd from-journal "<drive folder>" --write` tries again
+(into the `from-journal` folder). The file of each car (`cars/`) says whether the recorder is used
+on it: the Jeep yes, the Trax not yet.
+
 Start with two tables in the data folder. `all-drives.csv` has one row per recording, oldest
 first, in US units: mpg and `mpg_from`, trims, voltages, codes and how it ended. A blank cell was
 not measured or not read; "none" under the codes means read and empty (in drives from before

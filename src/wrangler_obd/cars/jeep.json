@@ -8,6 +8,7 @@
  "drive_label": "jeep drive",
  "pi_host": "wrangler-pi",
  "tire_in": 32.1,
+ "recorder": true,
  "bus": {
   "can_protocol": "6",
   "broadcast": "7DF",

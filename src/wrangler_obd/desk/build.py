@@ -387,7 +387,7 @@ def from_folder(folder: Path) -> Drive:
     except (OSError, ValueError):
         markers = []
     drive = build(journal.read(found), markers if isinstance(markers, list) else [])
-    # The hidden items are read into items.csv on the Pi, and its note of them comes with the drive.
+    # What the Pi noted about the hidden items it read comes with the drive.
     for name in ("pi-drive.json", "meta.json"):
         try:
             items = json.loads((folder / name).read_text(encoding="utf-8")).get("item_watch")

@@ -411,3 +411,17 @@ def test_questions_from_the_pc_are_answered_during_a_recording_and_cannot_write(
     asked_at = next(t for t, tx in sent if tx == "22B010")
     after = [x for x in lines if x.get("tx", "").startswith("010C") and x["t"] > asked_at]
     assert len(after) > 3 and all("41" in (x.get("rx") or "") for x in after[:3])
+
+
+def test_a_car_the_recorder_has_not_been_tried_on_keeps_the_old_logger(tmp_path):
+    from wrangler_obd import cars, vehicles
+
+    assert cars.load("jeep").recorder and not cars.load("trax").recorder
+    lg, _ = key_on_logger(tmp_path, KeyOnVehicle(start_at=999))
+    assert lg._recorder_wanted()
+    before = vehicles.current().key
+    vehicles.use("trax")
+    try:
+        assert not lg._recorder_wanted()
+    finally:
+        vehicles.use(before)

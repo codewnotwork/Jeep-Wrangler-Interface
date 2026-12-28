@@ -1110,9 +1110,16 @@ class CarLogger:
         return seen if isinstance(seen, dict) and seen.get("build") == installed_build().get("build") else {}
 
     def _recorder_wanted(self) -> bool:
-        """The recorder, unless it is switched off, has no journal to write, or its own code failed
-        ``RECORDER_TRIES`` times on this build: then the logger below records as it always has."""
+        """The recorder, unless it is switched off, the car's file doesn't allow it, there is no
+        journal to write, or its own code failed ``RECORDER_TRIES`` times on this build: then the
+        logger below records as it always has."""
         if self.cfg.get("recorder") != "new" or self.journal is None:
+            return False
+        try:
+            if not cars.load(vehicles.current().key).recorder:
+                return False  # not tried on this car yet (its file says)
+        except Exception as exc:  # noqa: BLE001 - a car file that can't be read: the old logger needs none
+            log.warning("no car file for the recorder: %r", exc)
             return False
         return int(self._recorder_faults().get("faults") or 0) < self.RECORDER_TRIES
 
@@ -1154,7 +1161,10 @@ class CarLogger:
             rec = self.recorder = recorder.Recorder(
                 elm, cars.load(vehicles.current().key), notes=notes, engine_on_rpm=float(cfg["engine_on_rpm"]),
                 key_off_s=float(cfg.get("key_off_quiet_s") or 10.0),
-                adapter_gone_s=float(cfg.get("drive_ride_through_s") or 20.0), recover=self._recover_adapter)
+                adapter_gone_s=float(cfg.get("drive_ride_through_s") or 20.0),
+                # A start is watched for (engine speed and voltage as fast as they answer) this long
+                # after the key came on, as the old logger does.
+                crank_watch_s=float(cfg.get("crank_wait_s") or 600), recover=self._recover_adapter)
 
             def tell(what: str) -> None:
                 if what == "running":
