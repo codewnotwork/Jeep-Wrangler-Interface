@@ -2,6 +2,7 @@
 
 import dataclasses
 import threading
+import time
 
 import pytest
 from test_carlogger import StoppableVehicle
@@ -451,13 +452,15 @@ def test_hidden_items_are_read_on_a_drive_and_the_pc_pairs_them_with_the_rows_it
     from wrangler_obd import decoder
 
     class Truck(FastTruck):
-        """Its engine speed and road speed go up and down a step at a time, so an item read a few
-        milliseconds from its row (some are, on a clock twenty times too fast) is one step out."""
+        """Its engine speed and road speed go up and down a step at every second row, by the logger's
+        progress and not by the clock, so a slow computer sees the same drive (``answer`` below)."""
+
+        step = 0
 
         def values(self):
-            v, t = super().values(), self.elapsed()
+            v = super().values()
             if not self.engine_off:
-                up, fast = int(t / 1.5) % 22, int(t / 2.5) % 18
+                up, fast = self.step % 22, int(self.step * 0.6) % 18
                 v["rpm"] = 700.0 + 150 * (up if up <= 11 else 22 - up)
                 v["speed"] = 8.0 * (fast if fast <= 9 else 18 - fast)
             return v
@@ -468,11 +471,33 @@ def test_hidden_items_are_read_on_a_drive_and_the_pc_pairs_them_with_the_rows_it
     lg, _ = logger_for(tmp_path, 1, recorder="new", key_off_quiet_s=1.5, item_watch_per_pass=len(SIM_ITEMS))
     transport = SimulatedTransport(vehicle)
     real, off = transport._handle, threading.Event()
-    transport._handle = lambda cmd: "CAN ERROR" if off.is_set() and not cmd.startswith("AT") else real(cmd)
+    asked = []
+    rows = []  # when each question for the engine speed, where a row begins, was answered
+
+    def answer(cmd):
+        if off.is_set() and not cmd.startswith("AT"):
+            return "CAN ERROR"
+        asked.append(cmd)
+        if sum(c.startswith("22B012") for c in asked) == 40:
+            off.set()  # enough to work the item out from; the key goes off
+        if cmd.startswith("01") and "0C" in [cmd[i:i + 2] for i in range(2, len(cmd) - 1, 2)]:
+            if rows and len(rows) % 2 == 0:
+                # An item belongs to the row nearest in time. This wait puts everything asked so far
+                # nearer to the row before, and only then the step comes.
+                time.sleep(time.monotonic() - rows[-1] + 0.01)
+                vehicle.step += 1
+            rows.append(time.monotonic())
+        return real(cmd)
+
+    transport._handle = answer
     lg.open_elm = lambda: Elm327(transport)
     elm = lg._connect()
-    threading.Timer(5, off.set).start()
-    folder = lg.record_journal(elm)
+    give_up = threading.Timer(60, off.set)  # only if the item never comes
+    give_up.start()
+    try:
+        folder = lg.record_journal(elm)
+    finally:
+        give_up.cancel()
     meta = json.loads((folder / "meta.json").read_text())
     watch = meta["item_watch"]
     assert "error" not in watch, watch
