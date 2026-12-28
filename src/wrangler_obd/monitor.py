@@ -563,6 +563,8 @@ class Monitor:
                 self.elm.fast = True
                 self._self_test_due = self.clock() + SELF_TEST_S
                 while not self._stop.is_set():
+                    if self.elm.lost_settings:
+                        self._set_up_again()
                     tick, wall = self.clock(), time.time()
                     full_pass = self.count % SLOW_EVERY == 0
                     wanted = fast + (slow if full_pass else [])
@@ -904,6 +906,16 @@ class Monitor:
                 log.info("adapter not back yet: %s", again)
         self._stop.wait(0.2)
         return not self._stop.is_set()
+
+    def _set_up_again(self) -> None:
+        """The adapter said it restarted on its own, so it is on its default settings whatever it
+        answered since. (Left alone it stayed on them for the rest of the drive whenever the next
+        request happened to be answered.) Not back yet: the next pass tries again."""
+        try:
+            (self.recover or (lambda elm: elm.reinit()))(self.elm)
+            self._woke.clear()
+        except (ElmError, TransportError, OSError) as exc:
+            log.info("adapter not set up again yet: %s", exc)
 
     def _back_in_contact(self, tick: float) -> None:
         start, cranking = self._lost_at, self._awaiting_crank()

@@ -26,6 +26,7 @@ _NO_DATA = {"NODATA", "SEARCHING...", "OK"}
 _NOT_ANSWERED = {"STOPPED", "?"}
 #: What an adapter prints when it restarts on its own (low voltage), instead of an answer.
 _RESETS = ("LVRESET", "ELM327V")
+_RESET_ASKED_FOR = ("ATZ", "ATWS", "ATI")  #: these are answered with the adapter's name
 _ERRORS = ("UNABLETOCONNECT", "BUSERROR", "CANERROR", "BUSINIT:...ERROR", "FBERROR", "DATAERROR", "BUFFERFULL")
 
 #: Tried in order by ``connect(search=True)``: automatic, then each CAN variant. Normally only the
@@ -255,6 +256,10 @@ class Elm327:
         #: When set (``journal.Journal``), every byte to and from the adapter is noted there as it
         #: was, before anything is made of it. The in-car logger sets it; it never raises.
         self.journal = None
+        #: The adapter said it restarted on its own (a voltage dip): it is on its default settings
+        #: until ``reinit``. Whoever runs a recording looks at this between passes, because the
+        #: failed request itself is often just one reading left out of a pass.
+        self.lost_settings = False
 
     # -- low level -------------------------------------------------------
 
@@ -300,6 +305,9 @@ class Elm327:
                 reply = self._reply_text(self._receive(min(timeout or self.timeout, STRAY_WAIT_S)), cmd)
             except TransportError:
                 pass
+        if cmd.upper() not in _RESET_ASKED_FOR and any(
+                line.replace(" ", "").upper().startswith(_RESETS) for line in reply.split("\n")):
+            self.lost_settings = True
         return reply
 
     @staticmethod
@@ -377,6 +385,7 @@ class Elm327:
             reply = self.command(cmd)
             if "OK" not in reply:
                 raise ElmError(f"adapter rejected {cmd}: {reply!r}")
+        self.lost_settings = False
         # When searching, automatic comes first, then the CAN settings one by one: some adapters
         # give up on the automatic search with UNABLE TO CONNECT even though the
         # truck answers on a fixed setting.
@@ -434,6 +443,7 @@ class Elm327:
             reply = self.command(cmd)
             if "OK" not in reply:
                 raise ElmError(f"adapter rejected {cmd}: {reply!r}")
+        self.lost_settings = False
 
     def close(self) -> None:
         self.transport.close()

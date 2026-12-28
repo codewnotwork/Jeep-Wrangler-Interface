@@ -77,8 +77,11 @@ def rows(folder: Path, drive: build_mod.Drive | None = None) -> dict:
     cells = found = 0
     missing: list[dict] = []
     for i, row in enumerate(table):
+        # A row's readings were asked between its time and the next row's. Both clocks are written
+        # to the millisecond, so a reading in the very millisecond of the next row's time can be
+        # this row's last (it ran long, and the next began at once): the edges overlap by SLACK_S.
         lo = bisect.bisect_left(times, ticks[i] - SLACK_S)
-        hi = bisect.bisect_left(times, ticks[i + 1] - SLACK_S) if i + 1 < len(ticks) else len(times)
+        hi = bisect.bisect_right(times, ticks[i + 1] + SLACK_S) if i + 1 < len(ticks) else len(times)
         seen: dict[str, set[str]] = {}
         for f in readings[lo:hi]:
             for k, v in f["values"].items():
