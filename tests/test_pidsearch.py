@@ -164,6 +164,20 @@ def test_other_computers_wait_until_the_car_stands_still(tmp_path, trax):
     assert car.header == 0x7DF and car.cra is None  # the usual requests go out as before
 
 
+def test_a_short_stop_is_enough_when_many_already_answer(tmp_path, trax):
+    # Re-reading the ones that answered must not hold up those that wait for the car to stand still.
+    answers = {(0x7E0, f"22{i:04X}"): b"\x01" for i in range(0x9000, 0x9100)}
+    entries = [Entry(1, "7E0", request) for _, request in answers] + [Entry(2, "241", "224005")]
+    search, elm, car, clock, _ = make(tmp_path, entries, {**answers, (0x241, "224005"): b"\x05"})
+    run(search, elm, clock, 400, speed=50.0)
+    assert search.summary()["left"] == 1 and search._reading_again
+    before = {k: i["n"] for k, i in search.state["items"].items()}
+    run(search, elm, clock, 300, speed=50.0)
+    assert all(search.state["items"][k]["n"] > n for k, n in before.items())  # all of them in turn
+    run(search, elm, clock, 40, speed=0.0)
+    assert search.state["items"]["241 224005"]["ok"] >= 1
+
+
 def test_a_silent_computer_is_left_alone(tmp_path, trax):
     entries = [Entry(1, "7E7", f"22{i:04X}") for i in range(0x4000, 0x4030)] + [Entry(2, "7E0", "229999")]
     search, elm, car, clock, _ = make(tmp_path, entries)

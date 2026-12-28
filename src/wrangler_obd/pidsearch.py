@@ -55,6 +55,7 @@ SILENT_IN_A_ROW = 5    #: this many silent requests from a computer that never a
 MODULE_REST_S = 120.0  #: time until its next round
 MODULE_ROUNDS = 3      #: rounds before it counts as not there
 SAVE_EVERY_S = 60.0
+LOOK_AGAIN_S = 20.0    #: while re-reading what answered: how often to look for entries that can be asked by now
 NO_NAME = "(no name published)"
 UNNAMED = 9            #: order of the entries that have no name, after all others
 
@@ -156,6 +157,7 @@ class PidSearch:
         self.unsure: list[Entry] = []
         self._queue: list[Entry] = []
         self._reading_again = False  #: the queue holds only entries that answered: one per pass is enough
+        self._queued_at = 0.0
         self._file = self._csv = None
         self.last_save = 0.0
 
@@ -197,6 +199,8 @@ class PidSearch:
         elif self.still_since is None:
             self.still_since = now
         still = self.still_since is not None and now - self.still_since >= STILL_S
+        if self._reading_again and now - self._queued_at >= LOOK_AGAIN_S:
+            self._queue = []  # the car may have stopped since, or a silent computer's rest be over
         first = self._next(still)
         if first is not None:
             budget = 0.0 if self._reading_again else BUDGET_STILL_S if still else BUDGET_S
@@ -288,13 +292,13 @@ class PidSearch:
         """What the next walk goes through: the named entries, then all, then the ones that answered, over and over."""
         left = [e for e in self.entries if not self._done(e)]
         named = [e for e in left if e.order < UNNAMED]
-        self._reading_again = False
+        self._reading_again, self._queued_at = False, self.clock()
         if any(map(may, named)):
             return named
         if any(map(may, left)):
             return left
         self._reading_again = True
-        return [e for e in self.entries if self._answers(e)]
+        return sorted((e for e in self.entries if self._answers(e)), key=lambda e: self.asked_at.get(e.key, 0.0))
 
     def _answers(self, e: Entry) -> bool:
         i = self.state["items"].get(e.key)
