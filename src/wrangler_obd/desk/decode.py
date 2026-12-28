@@ -50,6 +50,13 @@ class Decoder:
     def __init__(self, car: cars.Car, protocol: str | None = None) -> None:
         self.car = car
         self.protocol = protocol or car.can_protocol
+        #: The recorder's journals: an answer to several readings that leaves some out counts once
+        #: the same request, asked again at once, left the same ones out (``recorder.Recorder``
+        #: does that), and from then on until that request is answered whole.
+        self.settled_gaps = False
+        self._gaps: dict[tuple[int, ...], tuple[str, ...]] = {}
+        self._gap_before: tuple | None = None   #: the gap in the answer to the request just before this one
+        self._gap_now: tuple | None = None
         self._reset()
 
     def _reset(self) -> None:
@@ -67,7 +74,9 @@ class Decoder:
         if "ev" in line:
             return [{**{k: v for k, v in line.items() if k != "t"}, "t": t, "kind": "event"}]
         if "journal" in line:
+            self.settled_gaps = bool(line.get("recorder"))
             return []
+        self._gap_before, self._gap_now = self._gap_now, None
         cmd = str(line.get("tx") or "").strip().upper()
         if not cmd:
             return []  # something the adapter sent without being asked: the answer it belongs to is gone
@@ -190,9 +199,18 @@ class Decoder:
                 values.setdefault(pid.key, None if pid.is_no_data(data) else pid.decode(data))
                 i += 1 + pid.nbytes
         missing = [p.key for p in pids.values() if p.key not in values]
+        asked = tuple(wanted)
         if missing:
+            gap = (asked, tuple(missing))
+            self._gap_now = gap
+            if self.settled_gaps and (self._gaps.get(asked) == gap[1] or self._gap_before == gap):
+                # The same ones twice running: that is how the car answers (some readings only
+                # while the engine runs), not bytes lost on the way.
+                self._gaps[asked] = gap[1]
+                return {"kind": "reading", "values": values, "asked_together": len(wanted), "left_out": missing}
             # Bytes lost on the way can look like this too, so none of it counts.
             return {"kind": "cut", "why": f"the answer left out {', '.join(missing)}", "left_out": missing}
+        self._gaps.pop(asked, None)
         return {"kind": "reading", "values": values, "asked_together": len(wanted)}
 
     def _codes(self, mode: int, positive: list[list[int]], cut: bool) -> dict:

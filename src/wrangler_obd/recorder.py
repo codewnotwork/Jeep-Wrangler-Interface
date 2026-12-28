@@ -45,6 +45,7 @@ FAILS_IN_A_ROW = 3
 REST_S = (30.0, 120.0, 600.0)
 WAKE_EVERY_S = 2.0
 WATCHED_MAX = 5000
+SETTLE_S = 10.0             #: the engine has to have run this long before a reading counts as one the car doesn't give
 
 #: Why a recording ended.
 STOPPED, CAR_QUIET, ADAPTER_GONE = "stopped", "the car stopped answering", "the adapter stopped answering"
@@ -74,6 +75,7 @@ class Question:
     rest_until: float = 0.0
     done: bool = False
     failing_since: float = 0.0
+    gap: tuple[str, ...] = ()       #: readings its answer has been leaving out while the engine is off
 
     def wanted(self, state: str, now: float) -> bool:
         if self.done or now < self.rest_until:
@@ -118,6 +120,7 @@ class Recorder:
         #: that runs the recorder can tell a key-on with a crank in it from one with nothing in it.
         self.watched: list[tuple[float, float | None, float]] = []
         self._began = self._watch_from = self._heard = clock()
+        self._run_from: float | None = None  #: since when the engine has been running
         self._adapter_lost: float | None = None
         self._woke: dict[int, float] = {}
         self._pulse_owed: list[Question] = []
@@ -204,17 +207,18 @@ class Recorder:
 
     def _engine_speed(self, keys: list[str]) -> None:
         """Ask for standard readings. One of them being the engine speed, note what it says."""
+        missing: list[str] = []
         if len(keys) == 1:
             reading = self.elm.read_pid(keys[0])
             got = {} if reading is None else {keys[0]: reading}
         else:
             got = self.elm.read_group(keys, self._suffix)
             missing = [k for k in keys if k not in got]
-            if missing:
-                raise LeftOut(missing)
         if "rpm" in keys:
             rpm = got.get("rpm")
             self._heard_rpm(None if rpm is None else rpm.value)
+        if missing:
+            raise LeftOut(missing)
 
     def _visit(self, visit: _Module) -> None:
         now, e = self.clock(), self.elm
@@ -256,11 +260,15 @@ class Recorder:
         self._heard = now
         if rpm >= self.engine_on_rpm:
             self.engine_ran = True
+            if not was_running or self._run_from is None:
+                self._run_from = now
             if not was_running:
                 self._tell("running")
-        elif was_running:
-            self._watch_from = now  # it stopped: a start from here on is watched for like the first
-            self._tell("engine off")
+        else:
+            self._run_from = None
+            if was_running:
+                self._watch_from = now  # it stopped: a start from here on is watched for like the first
+                self._tell("engine off")
 
     def _tell(self, what: str) -> None:
         if self.tell is not None:
@@ -308,16 +316,7 @@ class Recorder:
         try:
             q.ask(self)
         except LeftOut as exc:
-            # The car lists a reading and then doesn't give it. Bytes lost on the way can look like
-            # that too, so it is asked once more at once, and only the same gap twice takes the
-            # reading out of its group.
-            try:
-                q.ask(self)
-            except LeftOut as again:
-                if again.keys == exc.keys:
-                    self._regroup(q, exc.keys)
-            except ElmError:
-                pass
+            self._left_out(q, exc.keys)
         except ElmError as exc:
             if not q.fails:
                 q.failing_since = now
@@ -337,6 +336,7 @@ class Recorder:
             self._note("recorder", what="refused", question=q.key, why=str(exc)[:200])
         else:
             q.fails = q.rests = 0
+            q.gap = ()
             self._adapter_lost = None
         finally:
             q.asked_at = self.clock()
@@ -345,6 +345,32 @@ class Recorder:
             self._note("recorder", what="ready", seconds=round(self.clock() - self._began, 3))
             self._tell("ready")
         return True
+
+    def _left_out(self, q: Question, missing: list[str]) -> None:
+        """The car lists a reading and its answer doesn't have it. Bytes lost on the way can look
+        like that too, so the request is asked once more at once, and only the same gap twice counts.
+
+        With the engine off that is how some cars answer (readings that exist only while it runs):
+        the gap is remembered, and the same gap is then taken as it comes. Once the engine has
+        run for ``SETTLE_S`` it is a reading the car doesn't give: it is taken out of its group,
+        so the others come whole, and asked for on its own now and then."""
+        settled = self._run_from is not None and self.clock() - self._run_from >= SETTLE_S
+        if q.gap == tuple(missing) and not settled:
+            return
+        try:
+            q.ask(self)
+        except LeftOut as again:
+            if again.keys != missing:
+                return
+            if settled:
+                self._regroup(q, missing)
+            elif q.gap != tuple(missing):
+                q.gap = tuple(missing)
+                self._note("recorder", what="left out with the engine off", question=q.key, left_out=missing)
+        except ElmError:
+            pass
+        else:
+            q.gap = ()
 
     @property
     def seconds(self) -> float:

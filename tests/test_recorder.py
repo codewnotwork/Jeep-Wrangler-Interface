@@ -23,7 +23,7 @@ def recording(tmp_path, vehicle, seconds, transport=None, after=(), prepare=None
     notes.source = "simulator"
     elm.journal = notes
     tmp_path.mkdir(parents=True, exist_ok=True)
-    notes.open(tmp_path / journal.FILE, drive_id="test", kind="key on", vehicle="jeep")
+    notes.open(tmp_path / journal.FILE, drive_id="test", kind="key on", vehicle="jeep", recorder=recorder.VERSION)
     elm.connect()
     rec = recorder.Recorder(elm, JEEP, **settings)
     if prepare:
@@ -168,7 +168,9 @@ def test_a_question_that_keeps_failing_rests_and_the_rest_is_asked(tmp_path):
     assert sum(a.startswith("010C") for a in sent(lines)) > 20 and rec.ready
 
 
-def test_a_reading_the_car_lists_but_never_gives_leaves_its_group(tmp_path):
+def test_a_reading_the_car_lists_but_never_gives_leaves_its_group(tmp_path, monkeypatch):
+    monkeypatch.setattr(recorder, "SETTLE_S", 1.0)  # the engine has to have run a while first
+
     def forgetful(rec):
         real = rec.elm.read_group
 
@@ -179,13 +181,33 @@ def test_a_reading_the_car_lists_but_never_gives_leaves_its_group(tmp_path):
 
         rec.elm.read_group = read_group
 
-    reason, rec, lines, _ = recording(tmp_path, StoppableVehicle(), 3, prepare=forgetful)
+    reason, rec, lines, _ = recording(tmp_path, StoppableVehicle(), 4, prepare=forgetful)
     regrouped = events(lines, "regrouped")
     assert [e["left_out"] for e in regrouped] == [["speed"]] and "speed" not in regrouped[0]["group"]
+    assert regrouped[0]["t"] - lines[0]["t"] >= 1.0
     keys = [q.key for q in rec.questions if not q.done]
     assert "speed" in keys and not any("+speed" in k or "speed+" in k for k in keys)
     # The rest of its group is still asked as often as before.
     assert sum(a.startswith("01" + "".join(f"{recorder.PIDS[k].pid:02X}" for k in regrouped[0]["group"])) for a in sent(lines)) > 10
+
+
+def test_readings_the_car_gives_only_while_the_engine_runs_stay_in_their_groups(tmp_path):
+    # The simulated PCM, like some real ones, leaves readings such as the oxygen sensors out of its
+    # answers while the engine is off. That must not cost them for the rest of the drive.
+    reason, rec, lines, folder = recording(tmp_path, KeyOnVehicle(start_at=2.0), 6, crank_watch_s=1.0)
+    assert not events(lines, "regrouped") and rec.engine_ran
+    noted = events(lines, "left out with the engine off")
+    assert noted and any("o2_b1s1" in e["left_out"] for e in noted)
+    # Each such gap was checked once by asking again at once, not on every pass after that.
+    assert len(noted) == len({e["question"] for e in noted})
+    drive = build.build(lines)
+    rows = drive.rows.elapsed()
+    off = [v for t, v in rows if v.get("rpm") == 0 and "coolant_temp" in v]
+    running = [v for t, v in rows if v.get("rpm", 0) > 400]
+    # Engine off: what the car did give of those answers is in the rows (throttle came with the sensors left out).
+    assert off and any("throttle" in v and "o2_b1s1" not in v for v in off)
+    # Engine running: every row has the lot, the oxygen sensors too.
+    assert len(running) > 20 and sum("o2_b1s1" in v and "timing_advance" in v for v in running) >= len(running) - 2
 
 
 def test_what_is_asked_next():
