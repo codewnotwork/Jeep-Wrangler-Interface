@@ -137,6 +137,9 @@ class Decoder:
             return [{"kind": "cut", "why": "nothing whole came"} if cut else {"kind": "no_data"}]
         if refused and not positive:
             return [{"kind": "refused", "code": refused[0][2]}]
+        if mode == 0x01 and self.header != self.car.broadcast:
+            # Asked of one computer by the PID search: its own value, not the reading the log has a column for.
+            return [{"kind": "answer", "what": "one computer's reading", "messages": positive}]
         if mode == 0x01 and len(ident) == 1 and ident[0] == 0x01:
             return [self._status(positive, cut)]
         if mode == 0x01 and len(ident) == 1 and ident[0] in _SUPPORT_LISTS:
