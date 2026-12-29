@@ -149,7 +149,7 @@ DEFAULTS: dict = {
     #: Keep every request to the adapter and its reply as they were, in the drive's folder
     #: (journal.jsonl.gz), so the PC can work the drive out again from them. See journal.py.
     "journal": True,
-    "journal_max_mb": 64,        #: per drive
+    "journal_max_mb": 192,       #: per drive
     "trans_hunt_ranges": [["trans", "21", "00", "FF"], ["trans", "22", "0400", "04FF"],
                           ["engine", "21", "00", "FF"]],
 }
@@ -820,7 +820,7 @@ class CarLogger:
         if cfg.get("journal"):
             self.journal = journal_mod.Journal(
                 min_free_mb=float(cfg.get("min_free_mb") or 0),
-                max_bytes=int(float(cfg.get("journal_max_mb") or 64) * 1024 * 1024))
+                max_bytes=int(float(cfg.get("journal_max_mb") or 192) * 1024 * 1024))
         self._power_noted: object = "not yet"  #: the outside power as last written to the journal
         self.quit = threading.Event()
         self.power_lost = threading.Event()

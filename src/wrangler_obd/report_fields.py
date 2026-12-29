@@ -379,6 +379,9 @@ class Sampling(TypedDict, total=False):
     group_ms: Annotated[int, Doc("the same readings in one request", "ms")]
     last_failure: Annotated[LastFailure, Doc("the last grouped request that failed")]
     group_failures: Annotated[int, Doc("grouped requests that failed")]
+    frames_counted: Annotated[int, Doc("requests that told the adapter how many frames to wait for")]
+    frames_cut: Annotated[int, Doc("those whose answer was longer and had to be asked for again")]
+    slowed_at_s: Annotated[float, Doc("when requests failed so often that the drive went on at the slower pace", "s")]
     rows_per_s: Annotated[float | None, Doc("rows written per second, whole recording")]
     median_row_s_running: Annotated[float | None, Doc("time between rows, engine running", "s")]
 

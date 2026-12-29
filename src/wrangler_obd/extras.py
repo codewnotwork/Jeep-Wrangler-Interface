@@ -48,7 +48,8 @@ class Extra:
     signed: bool = False   #: two's complement (a slip that can go negative)
     #: Read on every Nth pass of a drive. Each read costs a request (plus a module switch),
     #: so only what is needed often (fuel mass, for mpg) is read often.
-    every: int = 20
+    #: At 4 to 6 passes a second: 5 is about once a second, SLOWLY about every 5 s, RARELY once a minute.
+    every: int = 5
     #: Where the module answers from, when not request + 8 (GM's tire module: 241 -> 641).
     reply: int | None = None
 
@@ -59,6 +60,8 @@ class Extra:
         value = raw * self.scale + self.offset
         return value if self.low <= value <= self.high else None
 
+
+SLOWLY, RARELY = 25, 300  #: ``Extra.every`` for temperatures, and for what hardly changes in a drive
 
 #: A module that was sent tester present this recently still answers its own items.
 WAKE_EVERY_S = 2.0
@@ -72,15 +75,15 @@ EXTRAS = [
     # °C like every reading (raw = °F x 64). A cold-soak key-on reading near the outside air
     # temperature confirms it (see checks.trans_temp).
     Extra("trans_temp_b010", "Transmission fluid temperature (22 B010, provisional scale)", ENGINE, 0x22, 0xB010,
-          0, 2, _F / 64, -32 * _F, "°C", -40, 160),
-    Extra("trans_temp", "Transmission fluid temperature", TRANSMISSION, 0x21, 0x30, 11, 1, 1, -50, "°C", -40, 160),
-    Extra("trans_temp_5c", "Transmission fluid temperature (variant 21 5C)", TRANSMISSION, 0x21, 0x5C, 4, 1, 1, -50, "°C", -40, 160),
-    Extra("trans_temp_04fe", "Transmission fluid temperature (variant 22 04FE)", TRANSMISSION, 0x22, 0x04FE, 0, 1, 1, -40, "°C", -40, 160),
-    Extra("oil_temp", "Engine oil temperature", ENGINE, 0x21, 0x2D, 7, 1, 1.8 * _F, (-83 - 32) * _F, "°C", -40, 160),
+          0, 2, _F / 64, -32 * _F, "°C", -40, 160, every=SLOWLY),
+    Extra("trans_temp", "Transmission fluid temperature", TRANSMISSION, 0x21, 0x30, 11, 1, 1, -50, "°C", -40, 160, every=SLOWLY),
+    Extra("trans_temp_5c", "Transmission fluid temperature (variant 21 5C)", TRANSMISSION, 0x21, 0x5C, 4, 1, 1, -50, "°C", -40, 160, every=SLOWLY),
+    Extra("trans_temp_04fe", "Transmission fluid temperature (variant 22 04FE)", TRANSMISSION, 0x22, 0x04FE, 0, 1, 1, -40, "°C", -40, 160, every=SLOWLY),
+    Extra("oil_temp", "Engine oil temperature", ENGINE, 0x21, 0x2D, 7, 1, 1.8 * _F, (-83 - 32) * _F, "°C", -40, 160, every=SLOWLY),
     # 22 0121, raw - 64 °C (Wrangler Forum, a 3.6L owner). On two drives here it began level with the
     # coolant (12/29: 39 °F with coolant 41 °F) and then trailed it, as oil does; not checked against a
     # thermometer. The owner saw it stop at 203 °F.
-    Extra("oil_temp_0121", "Engine oil temperature (22 0121)", ENGINE, 0x22, 0x0121, 0, 1, 1, -64, "°C", -40, 160),
+    Extra("oil_temp_0121", "Engine oil temperature (22 0121)", ENGINE, 0x22, 0x0121, 0, 1, 1, -64, "°C", -40, 160, every=SLOWLY),
     Extra("oil_pressure", "Engine oil pressure", ENGINE, 0x22, 0x022A, 0, 1, 0.58 * 6.894757, 0, "kPa", 0, 900),
     Extra("knock_sensor_1", "Knock sensor 1", ENGINE, 0x22, 0x01A9, 0, 2, 1 / 13107, 0, "V", 0, 5),
     Extra("knock_sensor_2", "Knock sensor 2", ENGINE, 0x22, 0x01AA, 0, 2, 1 / 13107, 0, "V", 0, 5),
@@ -133,14 +136,14 @@ EXTRAS = [
           0, 2, 1 / 64, 0, "mg", 0, 400),
     # Odometer (22 043B): raw x 8.192 miles, stored in km like every distance. 12/15: 33C5 = 108,569 mi
     # (not yet checked against the dash).
-    Extra("odometer", "Odometer", ENGINE, 0x22, 0x043B, 0, 2, 8.192 * 1.609344, 0, "km", 0, 900_000, every=200),
+    Extra("odometer", "Odometer", ENGINE, 0x22, 0x043B, 0, 2, 8.192 * 1.609344, 0, "km", 0, 900_000, every=RARELY),
     # Torque converter slip (22 B028), signed rpm. One sample 01C1 = 449 where the gearing gave about
     # 453 with the converter unlocked in overdrive. Answers after the wake-up, like B010.
     Extra("tc_slip", "Torque converter slip", ENGINE, 0x22, 0xB028, 0, 2, 1, 0, "rpm", -3000, 3000, signed=True),
     # Finer manifold and barometric pressure, raw / 5 kPa: 00BE = 38.0 where PID 0B read 37; 01E9 = 97.8
     # where PID 33 read 97.
     Extra("map_fine", "Manifold pressure, fine", ENGINE, 0x22, 0x0174, 0, 2, 0.2, 0, "kPa", 0, 255),
-    Extra("baro_fine", "Barometric pressure, fine", ENGINE, 0x22, 0x0109, 0, 2, 0.2, 0, "kPa", 50, 110, every=100),
+    Extra("baro_fine", "Barometric pressure, fine", ENGINE, 0x22, 0x0109, 0, 2, 0.2, 0, "kPa", 50, 110, every=RARELY),
 ]
 
 #: 2019 Chevrolet Trax 1.4T with the 6-speed automatic. GM puts the transmission computer at
@@ -151,7 +154,7 @@ _TRAX_TRANS, _TRAX_TIRES, _TRAX_TIRE_REPLY = 0x7E2, 0x241, 0x641
 _PSI = 6.894757  # kPa per psi
 TRAX = [
     Extra("trans_temp", "Transmission fluid temperature (22 1940)", _TRAX_TRANS, 0x22, 0x1940,
-          0, 1, 1, -40, "°C", -40, 160),
+          0, 1, 1, -40, "°C", -40, 160, every=SLOWLY),
     Extra("gear", "Current gear", _TRAX_TRANS, 0x22, 0x199A, 0, 1, 1, 0, "gear", 0, 10),
     # Raw / 8, not the listed / 4: on the 12/28 idle engine speed less raw / 8 is the converter slip
     # (22 1991) in all 335 readings, 0.2 rpm apart on average; / 4 is 688 rpm off. Not signed: as a
@@ -172,19 +175,19 @@ TRAX = [
     Extra("misfire_now_cyl2", "Misfires now, cylinder 2", ENGINE, 0x22, 0x1205, 0, 1, 1, 0, "count", 0, 255),
     Extra("misfire_now_cyl3", "Misfires now, cylinder 3", ENGINE, 0x22, 0x1207, 0, 1, 1, 0, "count", 0, 255),
     Extra("misfire_now_cyl4", "Misfires now, cylinder 4", ENGINE, 0x22, 0x1208, 0, 1, 1, 0, "count", 0, 255),
-    Extra("oil_temp", "Engine oil temperature, calculated", ENGINE, 0x22, 0x1154, 0, 1, 1, -40, "°C", -40, 160),
+    Extra("oil_temp", "Engine oil temperature, calculated", ENGINE, 0x22, 0x1154, 0, 1, 1, -40, "°C", -40, 160, every=SLOWLY),
     Extra("ac_pressure", "A/C high side pressure", ENGINE, 0x22, 0x1564, 0, 1, 2.02 * _PSI, 0, "kPa", 0, 3570),
     # x 0.6 - 21.6 psi; OBDb's test data has only engine-off values.
     Extra("oil_pressure", "Engine oil pressure", ENGINE, 0x22, 0x115C, 0, 1, 0.6 * _PSI, -21.6 * _PSI, "kPa", -20, 900),
     # Tire pressures from the tire module: asked at 241, it answers on 641 (not request + 8).
     Extra("tire_fl", "Tire pressure, front left", _TRAX_TIRES, 0x22, 0x5005, 0, 2, 1 / 16, 0, "kPa", 0, 500,
-          every=100, reply=_TRAX_TIRE_REPLY),
+          every=RARELY, reply=_TRAX_TIRE_REPLY),
     Extra("tire_fr", "Tire pressure, front right", _TRAX_TIRES, 0x22, 0x5006, 0, 2, 1 / 16, 0, "kPa", 0, 500,
-          every=100, reply=_TRAX_TIRE_REPLY),
+          every=RARELY, reply=_TRAX_TIRE_REPLY),
     Extra("tire_rr", "Tire pressure, rear right", _TRAX_TIRES, 0x22, 0x5007, 0, 2, 1 / 16, 0, "kPa", 0, 500,
-          every=100, reply=_TRAX_TIRE_REPLY),
+          every=RARELY, reply=_TRAX_TIRE_REPLY),
     Extra("tire_rl", "Tire pressure, rear left", _TRAX_TIRES, 0x22, 0x5008, 0, 2, 1 / 16, 0, "kPa", 0, 500,
-          every=100, reply=_TRAX_TIRE_REPLY),
+          every=RARELY, reply=_TRAX_TIRE_REPLY),
 ]
 
 _BY_VEHICLE = {"jeep": EXTRAS, "trax": TRAX}
@@ -201,8 +204,8 @@ def modules(entries: Sequence[Extra]) -> list[tuple[int, int | None]]:
 
 
 def due(entries: Sequence[Extra], count: int) -> list[Extra]:
-    """The entries to read on pass ``count`` of a drive."""
-    return [e for e in entries if count % max(1, e.every) == 0]
+    """The entries to read on pass ``count`` of a drive, spread out so that only the first pass gets them all."""
+    return [e for i, e in enumerate(entries) if count == 0 or (count + i) % max(1, e.every) == 0]
 
 
 def wake(elm: Elm327) -> None:

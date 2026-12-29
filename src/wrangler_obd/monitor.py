@@ -52,7 +52,8 @@ from .transport import TransportError
 
 SLOW_EVERY = 10      #: slow readings are read on every Nth pass
 LATER_TRIES = 20     #: a manufacturer reading that began with an impossible answer: given up after this many more
-EXTRAS_EVERY = 20    #: manufacturer extras: the usual pass interval (each one sets its own, ``Extra.every``)
+SLIPS, SLIP_S = 5, 60.0     #: this many failed requests within this time: the drive goes on at the old, slower pace
+CALM = 4                    #: ... with the manufacturer readings this many times less often
 BUFFER = 40000       #: samples kept in memory for the dashboard
 CODE_CHECK_S = 30.0  #: how often the check engine light, code count and pending codes are read
 MIN_INTERVAL_S = 0.05
@@ -221,6 +222,9 @@ class Monitor:
         self.faults = Faults()
         #: Six standard readings in one request, where the truck takes it.
         self.grouping = Grouping()
+        self._slips: deque[float] = deque(maxlen=SLIPS)
+        #: When requests began to fail so often that this drive went back to the slower pace; None: it didn't.
+        self.calm_at: float | None = None
         #: Manufacturer readings with only impossible answers so far, and how many more tries each gets.
         self._later: dict[str, int] = {}
         self._woke: dict[int, float] = {}  #: when each module was last sent tester present
@@ -507,6 +511,7 @@ class Monitor:
                     if not self._truck_answers():
                         raise
                 self.grouping.failed(group, tick, exc)
+                self._slip(tick)
                 left += group
                 continue
             except TransportError as exc:
@@ -540,6 +545,20 @@ class Monitor:
         if not self._truck_answers():
             raise exc
         self.faults.failed(key, t, exc)
+        self._slip(t)
+
+    def _slip(self, t: float) -> None:
+        """A request failed while the truck answers. Several in a short time: ask for less, more slowly."""
+        self._slips.append(t)
+        if self.calm_at is None and len(self._slips) == SLIPS and t - self._slips[0] <= SLIP_S:
+            self.calm_at = t
+            self.elm.count_frames = False
+            log.warning("%d requests failed within %.0f s: back to the slower pace", SLIPS, SLIP_S)
+
+    def _extras_due(self, found: list[extras.Extra]) -> list[extras.Extra]:
+        if self.calm_at is None:
+            return extras.due(found, self.count)
+        return extras.due(found, self.count // CALM) if self.count % CALM == 0 else []
 
     def _crank_only(self, tick: float) -> bool:
         """Read just rpm and the voltage now, so that the second or two of a crank is sampled densely."""
@@ -604,7 +623,7 @@ class Monitor:
                         wanted = ["rpm"]
                     try:
                         values = self._read_standard(wanted, tick)
-                        reading_now = extras.due(found, self.count) if found and not focus else []
+                        reading_now = [] if focus else self._extras_due(found)
                         if reading_now:
                             values.update(self._read_extras(reading_now))
                         if self._lost_at is not None:
@@ -1031,7 +1050,9 @@ class Monitor:
         """How the standard readings were asked for, and how often a row was written."""
         steps = [b - a for (a, v), (b, _) in zip(data, data[1:]) if v.get("rpm", 0) >= battery.RUNNING_RPM and b > a]
         middle = statistics.median(steps) if steps else None
-        return {**self.grouping.info, "group_failures": self.grouping.failures,
+        slower = {} if self.calm_at is None else {"slowed_at_s": round(self.calm_at, 1)}
+        return {**self.grouping.info, "group_failures": self.grouping.failures, **slower,
+                "frames_counted": self.elm.counted, "frames_cut": self.elm.count_misses,
                 "rows_per_s": round(self.count / self.recorded_s, 2) if self.recorded_s > 0 else None,
                 "median_row_s_running": None if middle is None else round(middle, 3)}
 

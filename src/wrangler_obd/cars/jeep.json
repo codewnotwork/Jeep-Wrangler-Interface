@@ -73,7 +73,7 @@
    "unit": "°C",
    "low": -40,
    "high": 160,
-   "every": 20,
+   "every": 25,
    "confirmed_by": "Cold soak 2026-12-15: 35 °F at key on, with intake air 37 °F and coolant 34 °F",
    "note": "Found on Bryan's 2010 (live session 2026-12-10): answers only after a wake-up (3E 01), tracks coolant with a lag. Both bytes / 64 = °F: 134 °F at the end of a long warm session (0x2162), 101 °F 7.5 min after a cold start (0x1943). Stored in °C like every reading (raw = °F x 64). The name still says provisional because the reports use it as a column name."
   },
@@ -90,7 +90,7 @@
    "unit": "°C",
    "low": -40,
    "high": 160,
-   "every": 20,
+   "every": 25,
    "confirmed_by": null
   },
   {
@@ -106,7 +106,7 @@
    "unit": "°C",
    "low": -40,
    "high": 160,
-   "every": 20,
+   "every": 25,
    "confirmed_by": null
   },
   {
@@ -122,7 +122,7 @@
    "unit": "°C",
    "low": -40,
    "high": 160,
-   "every": 20,
+   "every": 25,
    "confirmed_by": null
   },
   {
@@ -138,7 +138,7 @@
    "unit": "°C",
    "low": -40,
    "high": 160,
-   "every": 20,
+   "every": 25,
    "confirmed_by": null
   },
   {
@@ -154,7 +154,7 @@
    "unit": "°C",
    "low": -40,
    "high": 160,
-   "every": 20,
+   "every": 25,
    "confirmed_by": null,
    "note": "Wrangler Forum, a 3.6L owner. On two drives of this Jeep it began level with the coolant (12/29: 39 °F with coolant 41 °F) and then trailed it, as oil does; not checked against a thermometer. That owner saw it stop at 203 °F."
   },
@@ -171,7 +171,7 @@
    "unit": "kPa",
    "low": 0,
    "high": 900,
-   "every": 20,
+   "every": 5,
    "confirmed_by": null
   },
   {
@@ -187,7 +187,7 @@
    "unit": "V",
    "low": 0,
    "high": 5,
-   "every": 20,
+   "every": 5,
    "confirmed_by": null
   },
   {
@@ -203,7 +203,7 @@
    "unit": "V",
    "low": 0,
    "high": 5,
-   "every": 20,
+   "every": 5,
    "confirmed_by": null
   },
   {
@@ -219,7 +219,7 @@
    "unit": "°",
    "low": 0,
    "high": 30,
-   "every": 20,
+   "every": 5,
    "confirmed_by": null
   },
   {
@@ -235,7 +235,7 @@
    "unit": "kPa",
    "low": 0,
    "high": 3570,
-   "every": 20,
+   "every": 5,
    "confirmed_by": null
   },
   {
@@ -251,7 +251,7 @@
    "unit": "count",
    "low": 0,
    "high": 65535,
-   "every": 20,
+   "every": 5,
    "confirmed_by": null,
    "note": "Injector pulse width (22 0234-0237 in OBDb, cylinders 1-4; 0238/0239 look like 5 and 6, inferred). The set says 4 bytes and /1000 ms; the truck sends 2 bytes (12/15: 0245 023F 023F 023E) and /1000 would be 0.58 ms at fast idle, too short to be real. The true scale is unknown, so the raw count is logged."
   },
@@ -268,7 +268,7 @@
    "unit": "count",
    "low": 0,
    "high": 65535,
-   "every": 20,
+   "every": 5,
    "confirmed_by": null
   },
   {
@@ -284,7 +284,7 @@
    "unit": "count",
    "low": 0,
    "high": 65535,
-   "every": 20,
+   "every": 5,
    "confirmed_by": null
   },
   {
@@ -300,7 +300,7 @@
    "unit": "count",
    "low": 0,
    "high": 65535,
-   "every": 20,
+   "every": 5,
    "confirmed_by": null
   },
   {
@@ -316,7 +316,7 @@
    "unit": "count",
    "low": 0,
    "high": 65535,
-   "every": 20,
+   "every": 5,
    "confirmed_by": null
   },
   {
@@ -332,7 +332,7 @@
    "unit": "count",
    "low": 0,
    "high": 65535,
-   "every": 20,
+   "every": 5,
    "confirmed_by": null
   },
   {
@@ -365,7 +365,7 @@
    "unit": "mg",
    "low": 0,
    "high": 400,
-   "every": 20,
+   "every": 5,
    "confirmed_by": null
   },
   {
@@ -381,7 +381,7 @@
    "unit": "mg",
    "low": 0,
    "high": 400,
-   "every": 20,
+   "every": 5,
    "confirmed_by": null
   },
   {
@@ -397,7 +397,7 @@
    "unit": "mg",
    "low": 0,
    "high": 400,
-   "every": 20,
+   "every": 5,
    "confirmed_by": null
   },
   {
@@ -413,7 +413,7 @@
    "unit": "mg",
    "low": 0,
    "high": 400,
-   "every": 20,
+   "every": 5,
    "confirmed_by": null
   },
   {
@@ -429,7 +429,7 @@
    "unit": "mg",
    "low": 0,
    "high": 400,
-   "every": 20,
+   "every": 5,
    "confirmed_by": null
   },
   {
@@ -445,7 +445,7 @@
    "unit": "mg",
    "low": 0,
    "high": 400,
-   "every": 20,
+   "every": 5,
    "confirmed_by": null,
    "note": "Required fuel charge, cylinders 1-6 (22 02B2-02B7), raw / 64, same unit: 0378-037B = 13.9 on 12/15."
   },
@@ -462,7 +462,7 @@
    "unit": "mg",
    "low": 0,
    "high": 400,
-   "every": 20,
+   "every": 5,
    "confirmed_by": null
   },
   {
@@ -478,7 +478,7 @@
    "unit": "mg",
    "low": 0,
    "high": 400,
-   "every": 20,
+   "every": 5,
    "confirmed_by": null
   },
   {
@@ -494,7 +494,7 @@
    "unit": "mg",
    "low": 0,
    "high": 400,
-   "every": 20,
+   "every": 5,
    "confirmed_by": null
   },
   {
@@ -510,7 +510,7 @@
    "unit": "mg",
    "low": 0,
    "high": 400,
-   "every": 20,
+   "every": 5,
    "confirmed_by": null
   },
   {
@@ -526,7 +526,7 @@
    "unit": "mg",
    "low": 0,
    "high": 400,
-   "every": 20,
+   "every": 5,
    "confirmed_by": null
   },
   {
@@ -542,7 +542,7 @@
    "unit": "km",
    "low": 0,
    "high": 900000,
-   "every": 200,
+   "every": 300,
    "confirmed_by": null,
    "note": "Odometer (22 043B): raw x 8.192 miles, stored in km like every distance. 12/15: 33C5 = 108,569 mi (not yet checked against the dash)."
   },
@@ -560,7 +560,7 @@
    "unit": "rpm",
    "low": -3000,
    "high": 3000,
-   "every": 20,
+   "every": 5,
    "confirmed_by": null,
    "note": "Torque converter slip (22 B028), signed rpm. One sample 01C1 = 449 where the gearing gave about 453 with the converter unlocked in overdrive. Answers after the wake-up, like B010."
   },
@@ -577,7 +577,7 @@
    "unit": "kPa",
    "low": 0,
    "high": 255,
-   "every": 20,
+   "every": 5,
    "confirmed_by": null,
    "note": "Finer manifold and barometric pressure, raw / 5 kPa: 00BE = 38.0 where PID 0B read 37; 01E9 = 97.8 where PID 33 read 97."
   },
@@ -594,7 +594,7 @@
    "unit": "kPa",
    "low": 50,
    "high": 110,
-   "every": 100,
+   "every": 300,
    "confirmed_by": null
   }
  ]

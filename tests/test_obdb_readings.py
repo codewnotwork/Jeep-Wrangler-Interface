@@ -2,6 +2,8 @@
 
 import json
 
+from collections import Counter
+
 from wrangler_obd import Elm327, SimulatedTransport, SimulatedVehicle, extras, vehicles
 from wrangler_obd.monitor import Monitor
 
@@ -49,11 +51,11 @@ def test_every_new_entry_is_unconfirmed():
 
 def test_fuel_mass_is_read_often_and_the_odometer_rarely():
     found = extras.EXTRAS
-    on_4 = {e.key for e in extras.due(found, 4)}
-    assert "fuel_mass_cyl1" in on_4 and "fuel_mass_cyl2" not in on_4 and "odometer" not in on_4
-    assert "fuel_mass_cyl1" in {e.key for e in extras.due(found, 1)}
-    assert {"fuel_mass_cyl2", "map_fine"} <= {e.key for e in extras.due(found, 20)}
-    assert "odometer" in {e.key for e in extras.due(found, 200)}
+    reads = Counter(e.key for n in range(1, 301) for e in extras.due(found, n))
+    assert reads["fuel_mass_cyl1"] == 300 and reads["fuel_mass_cyl2"] == reads["map_fine"] == 60
+    assert reads["trans_temp_b010"] == reads["oil_temp_0121"] == 12 and reads["odometer"] == 1
+    assert max(len(extras.due(found, n)) for n in range(1, 300)) <= 9   # spread out
+    assert extras.due(found, 0) == found                                    # even a short drive has them all
 
 
 def _sim():

@@ -54,7 +54,7 @@
    "unit": "°C",
    "low": -40,
    "high": 160,
-   "every": 20,
+   "every": 25,
    "confirmed_by": null
   },
   {
@@ -70,7 +70,7 @@
    "unit": "gear",
    "low": 0,
    "high": 10,
-   "every": 20,
+   "every": 5,
    "confirmed_by": null
   },
   {
@@ -86,7 +86,7 @@
    "unit": "rpm",
    "low": 0,
    "high": 8000,
-   "every": 20,
+   "every": 5,
    "confirmed_by": null
   },
   {
@@ -103,7 +103,7 @@
    "unit": "rpm",
    "low": -3000,
    "high": 3000,
-   "every": 20,
+   "every": 5,
    "confirmed_by": null
   },
   {
@@ -119,7 +119,7 @@
    "unit": "kPa",
    "low": 0,
    "high": 400,
-   "every": 20,
+   "every": 5,
    "confirmed_by": null
   },
   {
@@ -135,7 +135,7 @@
    "unit": "°",
    "low": 0,
    "high": 115,
-   "every": 20,
+   "every": 5,
    "confirmed_by": null
   },
   {
@@ -151,7 +151,7 @@
    "unit": "count",
    "low": 0,
    "high": 65535,
-   "every": 20,
+   "every": 5,
    "confirmed_by": null
   },
   {
@@ -167,7 +167,7 @@
    "unit": "count",
    "low": 0,
    "high": 65535,
-   "every": 20,
+   "every": 5,
    "confirmed_by": null
   },
   {
@@ -183,7 +183,7 @@
    "unit": "count",
    "low": 0,
    "high": 65535,
-   "every": 20,
+   "every": 5,
    "confirmed_by": null
   },
   {
@@ -199,7 +199,7 @@
    "unit": "count",
    "low": 0,
    "high": 65535,
-   "every": 20,
+   "every": 5,
    "confirmed_by": null,
    "note": "Listed for cylinder 4, but not in the 2019 test data."
   },
@@ -216,7 +216,7 @@
    "unit": "count",
    "low": 0,
    "high": 255,
-   "every": 20,
+   "every": 5,
    "confirmed_by": null,
    "note": "Current misfires: cylinders 1 and 2 really are swapped in the list (1206 is cylinder 1)."
   },
@@ -233,7 +233,7 @@
    "unit": "count",
    "low": 0,
    "high": 255,
-   "every": 20,
+   "every": 5,
    "confirmed_by": null
   },
   {
@@ -249,7 +249,7 @@
    "unit": "count",
    "low": 0,
    "high": 255,
-   "every": 20,
+   "every": 5,
    "confirmed_by": null
   },
   {
@@ -265,7 +265,7 @@
    "unit": "count",
    "low": 0,
    "high": 255,
-   "every": 20,
+   "every": 5,
    "confirmed_by": null
   },
   {
@@ -281,7 +281,7 @@
    "unit": "°C",
    "low": -40,
    "high": 160,
-   "every": 20,
+   "every": 25,
    "confirmed_by": null
   },
   {
@@ -297,7 +297,7 @@
    "unit": "kPa",
    "low": 0,
    "high": 3570,
-   "every": 20,
+   "every": 5,
    "confirmed_by": null
   },
   {
@@ -313,7 +313,7 @@
    "unit": "kPa",
    "low": -20,
    "high": 900,
-   "every": 20,
+   "every": 5,
    "confirmed_by": null,
    "note": "x 0.6 - 21.6 psi; OBDb's test data has only engine-off values."
   },
@@ -330,7 +330,7 @@
    "unit": "kPa",
    "low": 0,
    "high": 500,
-   "every": 100,
+   "every": 300,
    "reply": "641",
    "confirmed_by": null,
    "note": "Tire pressures from the tire module: asked at 241, it answers on 641 (not request + 8)."
@@ -348,7 +348,7 @@
    "unit": "kPa",
    "low": 0,
    "high": 500,
-   "every": 100,
+   "every": 300,
    "reply": "641",
    "confirmed_by": null
   },
@@ -365,7 +365,7 @@
    "unit": "kPa",
    "low": 0,
    "high": 500,
-   "every": 100,
+   "every": 300,
    "reply": "641",
    "confirmed_by": null
   },
@@ -382,7 +382,7 @@
    "unit": "kPa",
    "low": 0,
    "high": 500,
-   "every": 100,
+   "every": 300,
    "reply": "641",
    "confirmed_by": null
   }
