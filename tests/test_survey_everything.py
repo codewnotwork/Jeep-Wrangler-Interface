@@ -1,0 +1,209 @@
+"""The survey asks every address and item there is, and its report counts what it did not ask."""
+
+import json
+
+import pytest
+
+from wrangler_obd import extras, survey
+from wrangler_obd.elm327 import Elm327, ElmError
+from wrangler_obd.simulator import SimulatedTransport
+from test_survey import ParkedVehicle
+
+
+class FullJeep(SimulatedTransport):
+    """A truck with an item alone in a block the test items miss, a tire module at 600 that answers on
+    504, a 29-bit module, and traffic on the second pair of pins. Everything here is made up."""
+
+    def __init__(self):
+        super().__init__(ParkedVehicle())
+        self.sent = []
+        self.second = False
+        self.lose = {"225577"}       # its first answer gets lost
+        self.gone_from = None
+
+    def read_for(self, seconds):
+        return b"0F1 11 22\r" if self.second else b""
+
+    def _handle(self, cmd):
+        self.sent.append((self.protocol, self.header, cmd))
+        if cmd.startswith("STP"):
+            self.second = True
+            return "OK"
+        if cmd == "ATZ":
+            self.second = False
+        if cmd in ("ATCP18",):
+            return "OK"
+        if self.protocol == "7" and not cmd.startswith("AT"):
+            return "18DAF1400462F19041" if self.header == 0xDA40F1 and cmd == "22F190" else "NO DATA"
+        if self.header == 0x600 and not cmd.startswith("AT"):
+            return "5040361" + cmd[2:4] + "23" if cmd in ("2120", "2121", "2122", "2123", "2124") and self.headers else "NO DATA"
+        if self.header == 0x7E0:
+            if self.gone_from and cmd.startswith("22") and cmd[2:6] >= self.gone_from:
+                self.dead = True
+            if getattr(self, "dead", False) and not cmd.startswith("AT"):
+                return "NO DATA"
+            if cmd[:6] in self.lose:
+                self.lose.remove(cmd[:6])
+                return "NO DATA"
+            if cmd[:6] == "225577" and len(cmd) <= 7:
+                return self._reply([0x62, 0x55, 0x77, 0x01, 0x02])
+            if cmd.startswith("22") and len(cmd) in (10, 14):
+                data = [0x62]
+                for i in range(2, len(cmd), 4):
+                    data += [*bytes.fromhex(cmd[i:i + 4]), 0x12, 0x34]
+                return self._reply(data)
+        return super()._handle(cmd)
+
+
+def jeep_state(**more):
+    """As the Pi has it: engine computer mapped by the second version, the sweep nearly done."""
+    state = {**survey.new_state(), "schema": "wrangler-survey/2", "stage": "map", "sweep_mode": "all",
+             "bus": {"ids": {}}, "sweep_next": survey.SWEEP_LAST + 1}
+    del state["places"]
+    state["modules"]["7E0"] = {
+        "resp": "7E8", "found_by": [], "ident": {}, "dtcs": {}, "refused": {}, "notes": [],
+        "items": {"22:0200": "0002", "22:9E20": "1234", "22:0234": "0245"},
+        "next": {"21": 256, "22": 512}, "done": {"ident": True, "21": True, "22": True},
+        "b22": {"probe": 256, "live": [0x02, 0x9E]}}
+    return {**state, **more}
+
+
+def run(tmp_path, transport, state, until=lambda job: job.state["stage"] == "watch"):
+    path = tmp_path / "state.json"
+    path.write_text(json.dumps(state))
+    elm = Elm327(transport)
+    elm.connect()
+    folder = tmp_path / "d"
+    folder.mkdir(exist_ok=True)
+    holder = {}
+    job = holder["job"] = survey.Survey(elm, path, folder, keep_going=lambda: not until(holder["job"]), listen_s=0.1)
+    reason = job.run(lambda ctx: True)
+    return json.loads(path.read_text()), folder, reason
+
+
+@pytest.fixture
+def quick(monkeypatch):
+    monkeypatch.setattr(survey, "RECHECK_GAP_S", 0.0)
+    monkeypatch.setattr(survey, "LAST_22", 0x9FFF)
+
+
+def test_a_finished_jeep_survey_asks_everything_it_passed_over(tmp_path, quick):
+    truck = FullJeep()
+    state, folder, _ = run(tmp_path, truck, jeep_state())
+    engine = state["modules"]["7E0"]
+    assert engine["items"]["22:5577"] == "0102"     # alone in its block, and its first answer was lost
+    assert engine["items"]["22:9E20"] == "1234" and all(engine["done"].values())
+    asked = {c[2:6] for _, h, c in truck.sent if h == 0x7E0 and c.startswith("22")}
+    assert {f"{i:04X}" for i in range(0xA000) if i >> 8 not in (0x02, 0x9E)} <= asked
+    # Tire pressures: found at 600, answering on 504, and then mapped like any other module.
+    assert "2120 23" in state["recheck"]["600"] and state["modules"]["600"]["resp"] == "504"
+    places = state["places"]
+    assert places["long"]["found"] == {"18DAF140": ["40 22F190 0462F19041"]}
+    assert places["second"]["heard"]["125000"]["frames"] == 1
+    assert places["together"]["items_per_request"] == 3
+    assert places["standard"]["asked"] == 512
+    report = (folder / "report.md").read_text(encoding="utf-8")
+    assert "| 7E0 service 22 | 40,960 | 40,960 | 0 |" in report and "Diagnostic sessions" in report
+    # The adapter is back on the truck's own network and address.
+    assert truck.protocol == "6" and truck.header == 0x7DF and not truck.second and not truck.headers
+
+
+def test_nothing_but_reading_is_sent(tmp_path, quick):
+    truck = FullJeep()
+    run(tmp_path, truck, jeep_state())
+    services = {c[:2] for _, _, c in truck.sent if c and not c.startswith(("AT", "ST"))}
+    assert services <= {"01", "09", "18", "19", "1A", "21", "22", "3E"}
+
+
+def test_the_report_counts_what_was_never_asked():
+    rows = {r["where"]: r for r in survey.coverage(survey.migrate_v2(jeep_state(sweep_next=0x5D8)))}
+    assert rows["Module addresses (11-bit)"]["of"] - rows["Module addresses (11-bit)"]["asked"] == 0x800 - 0x5D8
+    engine = rows["7E0 service 22"]
+    assert engine["asked"] == 2 * 256 + 254 * 4 and engine["note"] == "2 of 256 blocks read in full"
+    assert rows["7E0 service 1A"]["asked"] == 32
+    assert rows["29-bit addresses"]["asked"] == 0
+
+
+def test_a_module_that_goes_quiet_is_not_counted_as_asked(tmp_path, quick):
+    truck = FullJeep()
+    truck.gone_from = "3010"
+    places = {p: {"result": "done"} for p in survey.OTHER_PLACES}
+    state = survey.migrate_v2(jeep_state())
+    state["places"], state["recheck"] = places, {f"{a:03X}": "done" for a in survey.RECHECK}
+    state, _, reason = run(tmp_path, truck, state)
+    assert "stopped answering" in reason
+    b = state["modules"]["7E0"]["b22"]
+    assert b["live"][state["modules"]["7E0"]["next"]["22"] // 256] == 0x30   # this block is asked again next time
+
+
+def test_refused_items_are_asked_once_more(tmp_path, quick):
+    state = survey.migrate_v2(jeep_state())
+    state["modules"]["7E0"]["refused"] = {"22:B010": "22", "22:0777": "22"}
+    state["modules"]["7E0"]["done"].update({"22": True, "1A": True})
+    state["places"], state["recheck"] = ({p: {"result": "done"} for p in survey.OTHER_PLACES},
+                                         {f"{a:03X}": "done" for a in survey.RECHECK})
+    state, _, _ = run(tmp_path, FullJeep(), state)
+    mod = state["modules"]["7E0"]
+    assert mod["refused"] == {"22:0777": "22"} and "22:B010" in mod["items"]
+
+
+def test_a_module_that_takes_no_service_22_is_left_alone():
+    state = jeep_state()
+    m = survey._module(state, 0x784, 0x785)
+    m["done"] = {"ident": True, "21": True, "22": True}
+    m["notes"] = [survey.NO_22]
+    assert survey.migrate_v2(state)["modules"]["784"]["done"]["22"] is True
+
+
+def test_an_adapter_without_a_second_network(tmp_path, quick):
+    class Plain(FullJeep):
+        def _handle(self, cmd):
+            return "?" if cmd.startswith("STP") else super()._handle(cmd)
+
+    state = survey.migrate_v2(jeep_state())
+    state["modules"] = {}
+    state["recheck"] = {f"{a:03X}": "done" for a in survey.RECHECK}
+    state, _, _ = run(tmp_path, Plain(), state)
+    assert state["stage"] == "watch" and "second" in state["places"]
+
+
+# -- readings ---------------------------------------------------------------------
+
+
+def test_engine_oil_temperature_from_the_two_drives():
+    oil = next(e for e in extras.EXTRAS if e.key == "oil_temp_0121")
+    assert round(oil.decode([0x44]) * 1.8 + 32) == 39 and round(oil.decode([0x98]) * 1.8 + 32) == 190
+    assert oil.decode([0xFF]) is None
+
+
+class LateTransmission(SimulatedTransport):
+    """22 B010 gives FF40 (1,023 °F) on its first answers, as the Jeep did at key on 12/29."""
+
+    def __init__(self, bad):
+        super().__init__(ParkedVehicle())
+        self.bad, self.asked = bad, 0
+
+    def _handle(self, cmd):
+        if cmd.startswith("22B010") and self.header == 0x7E0:
+            self.asked += 1
+            if self.asked <= self.bad:
+                return self._reply([0x62, 0xB0, 0x10, 0xFF, 0x40])
+        return super()._handle(cmd)
+
+
+@pytest.mark.parametrize("bad, seen", [(3, True), (10_000, False)])
+def test_a_reading_that_starts_impossible_is_asked_again(tmp_path, monkeypatch, bad, seen):
+    from wrangler_obd import monitor
+
+    monkeypatch.setattr(monitor, "LATER_TRIES", 5)
+    monkeypatch.setattr(extras, "due", lambda entries, count: list(entries))
+    truck = LateTransmission(bad)
+    elm = Elm327(truck)
+    elm.connect()
+    mon = monitor.Monitor(elm, tmp_path / "m")
+    fast, slow, found = mon._setup()
+    assert "trans_temp_b010" in {e.key for e in found}
+    got = [mon._read_extras(found) for _ in range(12)]
+    assert any("x_trans_temp_b010" in v for v in got) is seen
+    if not seen:
+        assert truck.asked == 1 + 5   # once at the start, five more, then left alone

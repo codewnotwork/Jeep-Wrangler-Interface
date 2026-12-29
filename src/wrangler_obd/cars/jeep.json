@@ -142,6 +142,23 @@
    "confirmed_by": null
   },
   {
+   "key": "oil_temp_0121",
+   "name": "Engine oil temperature (22 0121)",
+   "module": "7E0",
+   "service": "22",
+   "item": "0121",
+   "byte": 0,
+   "bytes": 1,
+   "scale": 1,
+   "offset": -64,
+   "unit": "°C",
+   "low": -40,
+   "high": 160,
+   "every": 20,
+   "confirmed_by": null,
+   "note": "Wrangler Forum, a 3.6L owner. On two drives of this Jeep it began level with the coolant (12/29: 39 °F with coolant 41 °F) and then trailed it, as oil does; not checked against a thermometer. That owner saw it stop at 203 °F."
+  },
+  {
    "key": "oil_pressure",
    "name": "Engine oil pressure",
    "module": "7E0",

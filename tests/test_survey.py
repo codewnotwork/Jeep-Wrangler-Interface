@@ -130,7 +130,7 @@ def test_progress_text_counts_items_asked():
     m["next"]["22"] = 256
     m["items"] = {"21:01": "00"}
     text = survey.progress_text(state)
-    assert "addresses 64/2048" in text and "items asked 1,536/1,792" in text and "1 answered" in text
+    assert "addresses 64/2048" in text and "items asked 1,536/66,816" in text and "1 answered" in text
 
 
 def test_first_version_survey_is_carried_forward(tmp_path, monkeypatch):

@@ -154,7 +154,9 @@ for "Ready" (the Pi picks it up at its next check-in, within about a minute). Th
 engine and let it idle in Park. (By hand: `ssh <user>@<pi address> sudo systemctl start
 wrangler-survey-once`.) The survey runs
 while the truck sits still and stops by itself when the mapping is done or the truck moves;
-normal logging carries on after it.
+normal logging carries on after it. It remembers where it got to, so it can take several idles.
+Its report has a table, "What has been asked", with every range of addresses and items: how many
+there are, how many were asked, how many never were, and how many answered.
 
 ## Day to day
 

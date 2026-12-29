@@ -77,6 +77,10 @@ EXTRAS = [
     Extra("trans_temp_5c", "Transmission fluid temperature (variant 21 5C)", TRANSMISSION, 0x21, 0x5C, 4, 1, 1, -50, "°C", -40, 160),
     Extra("trans_temp_04fe", "Transmission fluid temperature (variant 22 04FE)", TRANSMISSION, 0x22, 0x04FE, 0, 1, 1, -40, "°C", -40, 160),
     Extra("oil_temp", "Engine oil temperature", ENGINE, 0x21, 0x2D, 7, 1, 1.8 * _F, (-83 - 32) * _F, "°C", -40, 160),
+    # 22 0121, raw - 64 °C (Wrangler Forum, a 3.6L owner). On two drives here it began level with the
+    # coolant (12/29: 39 °F with coolant 41 °F) and then trailed it, as oil does; not checked against a
+    # thermometer. The owner saw it stop at 203 °F.
+    Extra("oil_temp_0121", "Engine oil temperature (22 0121)", ENGINE, 0x22, 0x0121, 0, 1, 1, -64, "°C", -40, 160),
     Extra("oil_pressure", "Engine oil pressure", ENGINE, 0x22, 0x022A, 0, 1, 0.58 * 6.894757, 0, "kPa", 0, 900),
     Extra("knock_sensor_1", "Knock sensor 1", ENGINE, 0x22, 0x01A9, 0, 2, 1 / 13107, 0, "V", 0, 5),
     Extra("knock_sensor_2", "Knock sensor 2", ENGINE, 0x22, 0x01AA, 0, 2, 1 / 13107, 0, "V", 0, 5),
@@ -210,7 +214,8 @@ def wake(elm: Elm327) -> None:
         pass
 
 
-def _probe_module(elm: Elm327, module: int, reply: int | None, wanted: list[Extra], failed: Counter) -> list[dict]:
+def _probe_module(elm: Elm327, module: int, reply: int | None, wanted: list[Extra], failed: Counter,
+                  later: list[str]) -> list[dict]:
     """``failed`` counts each item's errors over the tries: one that failed twice is passed over,
     so it doesn't cost the module's other readings."""
     found = []
@@ -225,6 +230,8 @@ def _probe_module(elm: Elm327, module: int, reply: int | None, wanted: list[Extr
                 failed[e.key] += 1
                 raise
             value = e.decode(data) if data is not None else None
+            if data is not None and value is None and e.key not in later:
+                later.append(e.key)
             if value is not None:
                 found.append({
                     "key": e.key, "name": e.name, "value": round(value, 2), "unit": e.unit,
@@ -234,17 +241,20 @@ def _probe_module(elm: Elm327, module: int, reply: int | None, wanted: list[Extr
     return found
 
 
-def probe(elm: Elm327, ask=None) -> list[dict]:
+def probe(elm: Elm327, ask=None, later: list[str] | None = None) -> list[dict]:
     """Ask for every candidate once. Returns the ones the truck answered sensibly.
 
-    ``ask`` makes each module's reads (default: just call it), see ``report.read_vehicle``."""
+    ``ask`` makes each module's reads (default: just call it), see ``report.read_vehicle``.
+    ``later``: gets the keys of those that answered something impossible. At key on the Jeep's
+    transmission temperature can start at FF40 (1,023 °F) and be right seconds later."""
     found = []
+    later = [] if later is None else later
     candidates = active()
     for module, reply in modules(candidates):
         wanted = [e for e in candidates if (e.module, e.reply) == (module, reply)]
 
         def read(module=module, reply=reply, wanted=wanted, failed=Counter()):
-            return _probe_module(elm, module, reply, wanted, failed)
+            return _probe_module(elm, module, reply, wanted, failed, later)
 
         try:
             found += read() if ask is None else ask(read)
