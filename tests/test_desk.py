@@ -3,6 +3,7 @@
 import csv
 import io
 import json
+import types
 import threading
 
 import pytest
@@ -388,3 +389,12 @@ def test_a_journal_cut_off_by_a_power_loss_still_gives_a_report(tmp_path):
 def test_a_folder_without_a_journal_says_so(tmp_path, capsys):
     assert cli_main(["from-journal", str(tmp_path)]) == 2
     assert "no journal" in capsys.readouterr().out
+
+
+def test_a_value_only_one_report_has_is_different_and_not_moved(tmp_path):
+    """Jeep, 2026-12-29: the logger's report had no transmission temperature, the journal did."""
+    theirs = {"drive": {"miles": 13.84, "trans_max_f": None}, "charging": {"running_s": 3133}, "trans_temp_b010": None}
+    ours = {"drive": {"miles": 13.84, "trans_max_f": 143}, "charging": {"running_s": 3134}, "trans_temp_b010": {"max_f": 143}}
+    (tmp_path / "report.json").write_text(json.dumps(theirs), encoding="utf-8")
+    result = compare.report(tmp_path, types.SimpleNamespace(report=ours))
+    assert result["different"] == ["drive", "trans_temp_b010"] and result["moved"] == ["charging"]
