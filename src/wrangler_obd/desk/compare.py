@@ -112,7 +112,9 @@ def report(folder: Path, drive: build_mod.Drive | None = None) -> dict:
             parts[name] = {"result": "same"}
             continue
         shifts = [r for r in (_relative(a, b) for _, a, b in diffs) if r is not None]
-        part = {"result": "expected" if name in EXPECTED else "moved" if name in FROM_ROWS or (
+        # A value only one of the two has did not move: it is there or it is not.
+        one_sided = any((a in (None, "(missing)")) != (b in (None, "(missing)")) for _, a, b in diffs)
+        part = {"result": "expected" if name in EXPECTED else "different" if one_sided else "moved" if name in FROM_ROWS or (
                     name in TIMED and shifts and len(shifts) == len(diffs) and max(abs(a - b) for _, a, b in diffs) <= 1.0)
                 else "different",
                 "differences": len(diffs), "examples": [{"where": w, "logger": a, "journal": b} for w, a, b in diffs[:5]]}

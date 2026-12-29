@@ -48,6 +48,8 @@ KEEP_LINES = 400       #: lines from before a file is open that are kept for it
 SYNC_S = 5.0           #: how often the file is forced onto the card
 CLOCK_S = 30.0         #: how often the wall clock is noted
 MAX_BYTES = 64 * 1024 * 1024  #: per journal: something that repeats all day must not fill the card
+#: Why a journal stopped at ``MAX_BYTES``. A recorder's recording then carries on in a new one.
+AT_ITS_LIMIT = "stopped: the journal reached its size limit"
 
 log = logging.getLogger(__name__)
 
@@ -70,6 +72,7 @@ class Journal:
         #: Why the journal of the drive being recorded (or the last one) is not whole; None when it is.
         self.error: str | None = None
         self.lines = 0     #: written to the open file (or the last one)
+        self.started: float | None = None  #: this clock at the header of the open file (or the last one)
         self.bytes = 0
         self._lock = threading.RLock()
         self._recent: deque[str] = deque(maxlen=KEEP_LINES)
@@ -97,7 +100,7 @@ class Journal:
                 self._fh = open(path, "a", encoding="utf-8", newline="\n")
                 self._path = path
                 now = self.clock()
-                self._synced = self._clocked = now
+                self._synced = self._clocked = self.started = now
                 header = {"journal": VERSION, "source": self.source, "t": round(now, 3),
                           "wall": round(self.wall(), 3), **about}
                 self._write(json.dumps(header, separators=(",", ":"), default=str))
@@ -188,7 +191,7 @@ class Journal:
         if now - self._synced >= SYNC_S:
             self._sync(now)
             if self.bytes >= self.max_bytes:
-                self._stop("stopped: the journal reached its size limit")
+                self._stop(AT_ITS_LIMIT)
             elif self.min_free_mb and self._path is not None and self._free_mb(self._path.parent) < self.min_free_mb:
                 self._stop("stopped: the card is nearly full")
 

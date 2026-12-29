@@ -136,6 +136,11 @@ def talk(elm: Elm327, req: int, resp: int) -> Iterator[None]:
                 pass
 
 
+class _Nowhere:
+    def write(self, text: str) -> int:
+        return len(text)
+
+
 class ItemWatch:
     """Reads ``per_pass`` hidden items on each pass of a drive. One per drive: ``start``, ``read_some``, ``finish``."""
 
@@ -180,12 +185,13 @@ class ItemWatch:
 
     # -- one drive ----------------------------------------------------------------
 
-    def start(self, folder: Path) -> None:
-        """Begin a drive: ``items.csv`` goes in ``folder``."""
+    def start(self, folder: Path | None) -> None:
+        """Begin a drive: ``items.csv`` goes in ``folder``. With no folder nothing is written here:
+        the recorder's journal has every answer, and the PC makes the file from that."""
         self.state["drives"] += 1
         self.drive = self.state["drives"]
-        self._file = open(Path(folder) / FILE, "w", newline="", encoding="utf-8")
-        self._csv = csv.writer(self._file)
+        self._file = None if folder is None else open(Path(folder) / FILE, "w", newline="", encoding="utf-8")
+        self._csv = csv.writer(self._file if self._file is not None else _Nowhere())
         self._csv.writerow(["elapsed_s", "module", "item", "raw"])
         self.last_save = self.clock()
 
@@ -224,7 +230,7 @@ class ItemWatch:
         if self._file is not None:
             self.flush(to_disk=True)
             self._file.close()
-            self._file = self._csv = None
+        self._file = self._csv = None
         self.save()
         return self.summary()
 

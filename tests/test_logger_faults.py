@@ -267,6 +267,28 @@ def test_cranking_while_the_codes_are_read_is_one_drive_with_its_crank(tmp_path,
         assert crank["crank_s"] < 3 if crank["crank_s"] is not None else crank["crank_s_at_most"] > 0
 
 
+def test_an_engine_that_starts_and_stalls_while_the_codes_are_read_is_not_filed_as_no_start(tmp_path):
+    vehicle = KeyOnVehicle(start_at=1.5)
+    lg = _key_on_logger(tmp_path, vehicle, no_start_min_s=1, crank_wait_s=25)
+    transport = CrankFaultTransport(vehicle, "can", 2.0)
+    slow = transport.read_until_prompt
+    transport.read_until_prompt = lambda timeout: (time.sleep(0.03), slow(timeout))[1]
+    elm = lg._connect()
+    elm.transport = transport
+    stalled_in = []
+
+    def stall():  # as soon as the logger has seen it run: long before the read of the codes is over
+        while not (lg.monitor and lg.monitor.engine_ran):
+            time.sleep(0.02)
+        stalled_in.append(lg.monitor.phase)
+        vehicle.engine_off = True
+    threading.Thread(target=stall, daemon=True).start()
+    doc, meta = _crank_doc(lg.record(elm, key_on=True))
+    assert stalled_in == ["reading"]
+    assert meta["engine_started"] and "kind" not in meta and meta["end_reason"] == "engine off"
+    assert "key_on_no_start" not in doc and doc["cranking"]["before_ready"]
+
+
 def test_no_start_is_not_filed_when_the_engine_turns_out_to_be_running(tmp_path):
     vehicle = KeyOnVehicle(start_at=3)
     lg = _key_on_logger(tmp_path, vehicle, crank_ride_through_s=1, no_start_min_s=1, key_off_probe_s=1)

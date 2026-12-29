@@ -13,6 +13,7 @@ keeps count of while it drives, and that are not worked out from the journal yet
 
 from __future__ import annotations
 
+import bisect
 import json
 import statistics
 from dataclasses import dataclass, field
@@ -30,6 +31,7 @@ from ..transport import TransportError
 from . import decode, replay, rows as rows_mod
 
 #: Report parts the logger makes while it drives that ``build`` does not make yet.
+ITEMS_FILE = "items.csv"  #: what ``decoder.py`` reads
 NOT_YET = ("item_watch", "pid_search")
 #: No engine speed for less than this is one request that failed, not a gap in contact
 #: (the logger waits this long after a miss before it asks again).
@@ -215,14 +217,17 @@ def _self_tests(facts: list[dict], recorded: replay.Recorded, rows: rows_mod.Row
             else:
                 at = looked if looked is not None and f["t"] - looked <= SELF_TEST_GAP_S else f["t"]
                 reads.append([at, done, looks])
-    out = []
+    out, starts = [], [t for t, _ in rows.samples]
     for at, last, _ in reads:
+        # Stamped as the logger stamps it: with the time of the row it was read in, and the clock when it was done.
+        i = bisect.bisect_right(starts, at) - 1
+        row_t = starts[i] if i >= 0 and at - starts[i] <= SELF_TEST_GAP_S else at
         try:
-            reading = report.self_test_reading(recorded.adapter(at), at - rows.zero)
+            reading = report.self_test_reading(recorded.adapter(at), row_t - rows.zero)
         except (ElmError, TransportError):
             continue
         if reading is not None:
-            out.append({**reading, "read_at": _iso(rows.wall(at)), "took_s": round(last - at, 1)})
+            out.append({**reading, "read_at": _iso(rows.wall(last)), "took_s": round(last - at, 1)})
     return out
 
 
@@ -254,7 +259,12 @@ def _build(lines: list[dict], header: dict, car: cars.Car, markers: list[dict]) 
         rows.clock.insert(0, (header["t"], float(header["wall"])))
     data = rows.elapsed()
     speed_factor = float(header.get("speed_factor") or 1.0)
-    key_on = bool(header.get("started_at_key_on"))
+    by_recorder = any(e.get("ev") == "recorder" for e in recorded.events)
+    if "started_at_key_on" in header:
+        key_on = bool(header["started_at_key_on"])
+    else:  # the recorder doesn't say: the first engine speed it read does
+        first_rpm = next((v["rpm"] for _, v in data if "rpm" in v), None)
+        key_on = first_rpm is not None and first_rpm < float(header.get("engine_on_rpm") or battery.RUNNING_RPM)
     end = recorded.last_t or start
 
     first = _vehicle_info(recorded.adapter(start), None)
@@ -264,6 +274,8 @@ def _build(lines: list[dict], header: dict, car: cars.Car, markers: list[dict]) 
     if saving is not None:
         # The logger said where its read at the end begins: a look at the codes after that is it.
         fresh = bool(status_at) and status_at[-1] >= saving
+    elif by_recorder:
+        fresh = bool(status_at)  # no start-up and end read: the codes are looked at all along
     else:
         # One look at the codes in the whole journal is the start-up read, however short the drive was.
         fresh = len(status_at) > 1 and end - status_at[-1] <= END_READ_S
@@ -272,6 +284,8 @@ def _build(lines: list[dict], header: dict, car: cars.Car, markers: list[dict]) 
     if last is not None and last.get("status") is not None and fresh:
         end_read = bool(last.get("tests"))
         info, when, read_t = (_filled_in(last, first) if first else last), "end of recording", status_at[-1:]
+        if by_recorder:
+            when = f"last look at the codes, {end - status_at[-1]:.0f} s before the end of the recording"
     summary = report.summarize_log(data, data[-1][0] - data[0][0] if data else 0.0)
     mpg = economy.summarize(data, speed_factor)
     notes = header.get("notes") or ""
@@ -339,7 +353,30 @@ def _build(lines: list[dict], header: dict, car: cars.Car, markers: list[dict]) 
                                    [[f"{t:.3f}", "" if rpm is None else f"{rpm:.0f}", f"{volts:.2f}"] for t, rpm, volts in trace])
     if code_table:
         files["codes.csv"] = _csv(["elapsed_s", "mil_on", "dtc_count", "pending", "changed"], code_table)
+    items = _items(facts, rows)
+    if items:
+        files[ITEMS_FILE] = _csv(["elapsed_s", "module", "item", "raw"], items)
     return Drive(header, car, rows, doc, files)
+
+
+def _items(facts: list[dict], rows: rows_mod.Rows) -> list[list]:
+    """Every answer of a module to a request for one of its own items, as it came, stamped with the
+    time of the row nearest to it as log.csv writes it (the decoder pairs the two by that; a row's
+    time is that of its engine speed). The readings that are columns of log.csv are in it too:
+    the journal doesn't say who asked."""
+    starts = [t for t, _ in rows.samples]
+    out = []
+    for f in facts:
+        if f["kind"] != "reading" or not f.get("items") or f.get("module") is None:
+            continue
+        at = bisect.bisect_right(starts, f["t"])
+        if not starts:
+            continue  # no row to pair it with
+        if at == len(starts) or (at and f["t"] - starts[at - 1] <= starts[at] - f["t"]):
+            at -= 1
+        for key, raw in f["items"].items():
+            out.append([f"{starts[at] - rows.zero:.3f}", f"{f['module']:03X}", f"{key[:2]}:{key[2:]}", raw])
+    return out
 
 
 def from_folder(folder: Path) -> Drive:
@@ -352,7 +389,22 @@ def from_folder(folder: Path) -> Drive:
         markers = json.loads((folder / "markers.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
         markers = []
-    return build(journal.read(found), markers if isinstance(markers, list) else [])
+    drive = build(journal.read(found), markers if isinstance(markers, list) else [])
+    # What the Pi noted about the hidden items and the PID search comes with the drive.
+    for name in ("pi-drive.json", "meta.json"):
+        try:
+            meta = json.loads((folder / name).read_text(encoding="utf-8"))
+            noted = {part: meta[part] for part in NOT_YET if meta.get(part)}
+            whole = bool(meta.get("recorder"))  # it notes all it did: what is not there was not done on this drive
+        except (OSError, ValueError, AttributeError):
+            continue
+        if noted or whole:
+            doc = {**drive.report, **noted}
+            doc["not_built_from_the_journal_yet"] = [x for x in doc.get("not_built_from_the_journal_yet") or []
+                                                     if x not in noted and not whole]
+            files = {**drive.files, "report.json": report.to_json(doc), "report.md": report.to_markdown(doc)}
+            return Drive(drive.header, drive.car, drive.rows, doc, files)
+    return drive
 
 
 def write(drive: Drive, folder: Path) -> list[Path]:

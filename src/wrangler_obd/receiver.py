@@ -20,6 +20,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import logging
 import os
 import secrets
 import shutil
@@ -33,6 +34,8 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 from . import logbook, sync, vehicles
+
+log = logging.getLogger("wrangler.receiver")
 
 PAIRING_FILE = "pi-pairing.json"
 STATUS_FILE = "pi-status.json"
@@ -61,6 +64,62 @@ def drive_label(data_dir: Path | None) -> str:
 def no_start_label(label: str) -> str:
     """"jeep drive" -> "jeep no start": how a key on whose engine never ran is named."""
     return label.removesuffix("drive") + "no start"
+
+
+NOT_BUILT_FILE = "report-not-built.txt"
+
+
+def build_from_journal(folder: Path) -> list[str]:
+    """Make ``log.csv`` and the report of a drive that arrived as a journal alone. Files that are
+    already there are left as they are. Returns the names written ([] when there was nothing to do)."""
+    from . import journal
+    from .desk import build
+
+    folder = Path(folder)
+    if (folder / "report.json").exists() or journal.find(folder) is None:
+        return []
+    drive = build.from_folder(folder)
+    wanted = {name: text for name, text in drive.files.items() if not (folder / name).exists()}
+    build.write(build.Drive(drive.header, drive.car, drive.rows, drive.report, wanted), folder)
+    (folder / NOT_BUILT_FILE).unlink(missing_ok=True)
+    return sorted(wanted)
+
+
+def build_or_say_why_not(folder: Path) -> bool:
+    """``build_from_journal``, never raising: when it can't, a note in the folder says why. The
+    journal is safe either way, so the files can be made later. True when files were made."""
+    try:
+        made = build_from_journal(folder)
+        if made:
+            log.info("built %s of %s from its journal", ", ".join(made), folder.name)
+        return bool(made)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("could not build %s from its journal: %r", folder.name, exc)
+        try:
+            (folder / NOT_BUILT_FILE).write_text(
+                f"The log and report could not be made from this drive's journal:\n{exc!r}\n\n"
+                "The receiver tries again each time it starts (after every update of the app).\n"
+                f'By hand: wrangler-obd from-journal "{folder}" --write\n', encoding="utf-8")
+        except OSError:
+            pass
+        return False
+
+
+def build_waiting(data_dir: Path) -> int:
+    """Make the files of every recorder's drive in ``data_dir`` that has none yet: the PC went off
+    before it could, or its code could not at the time and has been mended since. Returns how many."""
+    done = 0
+    try:
+        folders = sorted(p for p in Path(data_dir).iterdir() if p.is_dir())
+    except OSError:
+        return 0
+    for folder in folders:
+        if (folder / "report.json").exists() or not _read_json(folder / "pi-drive.json", {}).get("recorder"):
+            continue
+        done += build_or_say_why_not(folder)
+    if done:
+        logbook.update_all_drives(Path(data_dir))
+    return done
 
 
 def _write_json(path: Path, data) -> None:
@@ -190,8 +249,13 @@ class Receiver:
             _write_json(self.data_dir / INDEX_FILE, index)
             self.awake.poke()
         # Beside the answer, so the Pi isn't kept waiting: it may be running on its own battery.
-        threading.Thread(target=logbook.update_all_drives, args=(self.data_dir,), daemon=True).start()
+        threading.Thread(target=self._after_arrival, args=(target,), daemon=True).start()
         return target.name
+
+    def _after_arrival(self, folder: Path) -> None:
+        """A drive that came as a journal alone (the recorder's) gets its log and report made here."""
+        build_or_say_why_not(folder)
+        logbook.update_all_drives(self.data_dir)
 
     def _folder_name(self, meta: dict) -> str:
         try:
@@ -404,6 +468,8 @@ def serve(data_dir: Path | None = None, host: str = "0.0.0.0", port: int = sync.
     garage = Garage(cars)
     handler = type("BoundReceiverHandler", (Handler,), {"garage": garage})
     server = OnePortServer((host, port), handler)
+    for folder in cars.values():  # drives that arrived and never got their files
+        threading.Thread(target=build_waiting, args=(Path(folder),), daemon=True).start()
     udp = None
     if discovery_port is not None:
         udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)

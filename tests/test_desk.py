@@ -3,16 +3,19 @@
 import csv
 import io
 import json
+import types
 import threading
 
 import pytest
 from test_carlogger import logger_for
 from test_checks import KeyOnVehicle, _faulty_key_on, _key_on_logger
+from test_logger_faults import GlitchTransport
 
 from wrangler_obd import cars, extras, journal, pidsearch, pisetup, survey, vehicles
 from wrangler_obd.cli import main as cli_main
 from wrangler_obd.desk import build, compare, decode, replay
 from wrangler_obd.desk import rows as rows_mod
+from wrangler_obd.elm327 import Elm327
 from wrangler_obd.transport import TransportError
 
 JEEP = cars.load("jeep")
@@ -57,8 +60,25 @@ def test_a_reading_says_what_it_was_checked_against():
         cars.load("delorean")
 
 
-def test_the_pi_is_not_sent_the_desk_code():
-    assert not any("desk" in name or "cars" in name for name in pisetup.package_files())
+def test_the_pi_gets_the_car_files_as_one_module_and_none_of_the_desk_code(tmp_path):
+    import importlib.util
+    import sys
+
+    files = pisetup.package_files()
+    assert not any("desk" in name for name in files) and all(n.count("/") == 1 for n in files)
+    # The Pi's own update takes single .py files only, so the car files travel inside cars.py.
+    (tmp_path / "cars_on_the_pi.py").write_bytes(files["wrangler_obd/cars.py"])
+    spec = importlib.util.spec_from_file_location("cars_on_the_pi", tmp_path / "cars_on_the_pi.py")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["cars_on_the_pi"] = module
+    try:
+        spec.loader.exec_module(module)
+        assert module.keys() == cars.keys()
+        for key in cars.keys():
+            assert repr(module.load(key)).replace("cars_on_the_pi.", "") == repr(cars.load(key)).replace(
+                "wrangler_obd.cars.", "")
+    finally:
+        del sys.modules["cars_on_the_pi"]
 
 
 # -- what each exchange says ----------------------------------------------------------------------
@@ -143,6 +163,20 @@ def test_recorded_answers_are_found_by_request_module_and_time():
         rec.adapter(36.0).monitor_status()                   # the adapter itself was silent then
 
 
+def test_what_the_car_has_is_found_when_it_was_asked_before_the_recording_began():
+    # In the car the logger asks which readings there are while it waits for the engine, and never again.
+    rec = replay.Recorded([
+        {"journal": 1, "t": 0.0, "vehicle": "jeep"},
+        ex(1.0, "0100", "4100BFBEB992"), ex(1.2, "010C", "410C0AAC"),
+        {"t": 2.0, "ev": "logger", "what": "recording", "elapsed": 0.0},
+        ex(3.0, "0105", "41055A"),
+    ], JEEP)
+    after = rec.adapter(2.0)
+    assert {0x0C, 0x05} <= after.supported_pids()
+    assert after.read_pid("coolant_temp").value == 50
+    assert after.read_pid("rpm") is None  # a reading from before is not a reading: only the lists stand
+
+
 # -- whole drives, against what the logger in the car wrote ---------------------------------------------
 
 
@@ -189,6 +223,25 @@ def test_a_drive_built_from_its_journal_says_what_the_logger_said(tmp_path):
     assert {p.name: p.read_bytes() for p in folder.iterdir() if p.is_file()} == before
     assert {"log.csv", "report.json", "report.md"} <= {p.name for p in (folder / "from-journal").iterdir()}
     assert json.loads((folder / "from-journal" / "report.json").read_text(encoding="utf-8")) == drive.report
+
+
+def test_a_drive_as_it_goes_in_the_car_is_built_the_same(tmp_path):
+    """The lists asked before the recording begins, and a car that is silent from key off on: the
+    report is then made from the read at the start, here as on the Pi."""
+    lg, vehicle = logger_for(tmp_path, drive_ride_through_s=1, key_off_probe_s=0.5)
+    transport = GlitchTransport(vehicle)
+    lg.open_elm = lambda: Elm327(transport)
+    elm = lg._connect()
+    elm.supported_pids()
+    threading.Timer(4, lambda: transport.bad.extend(["CAN ERROR"] * 9999)).start()
+    folder = lg.record(elm)
+    lines = list(journal.read(journal.find(folder)))
+    began = next(ln["t"] for ln in lines if ln.get("ev") == "logger" and ln.get("what") == "recording")
+    assert not [ln for ln in lines if ln.get("tx", "").startswith("0100") and ln["t"] > began]
+    result, drive = checked(folder)
+    assert {"snapshot", "fuel_system_status", "not_reported", "vehicle_data_read_at"} <= set(result["report"]["same"])
+    assert drive.report["snapshot"] and "snapshot_source" not in drive.report
+    assert "the truck stopped answering before the end" in drive.report["vehicle_data_read_at"]
 
 
 def test_the_pid_search_does_not_change_what_is_built(tmp_path, monkeypatch):
@@ -336,3 +389,12 @@ def test_a_journal_cut_off_by_a_power_loss_still_gives_a_report(tmp_path):
 def test_a_folder_without_a_journal_says_so(tmp_path, capsys):
     assert cli_main(["from-journal", str(tmp_path)]) == 2
     assert "no journal" in capsys.readouterr().out
+
+
+def test_a_value_only_one_report_has_is_different_and_not_moved(tmp_path):
+    """Jeep, 2026-12-29: the logger's report had no transmission temperature, the journal did."""
+    theirs = {"drive": {"miles": 13.84, "trans_max_f": None}, "charging": {"running_s": 3133}, "trans_temp_b010": None}
+    ours = {"drive": {"miles": 13.84, "trans_max_f": 143}, "charging": {"running_s": 3134}, "trans_temp_b010": {"max_f": 143}}
+    (tmp_path / "report.json").write_text(json.dumps(theirs), encoding="utf-8")
+    result = compare.report(tmp_path, types.SimpleNamespace(report=ours))
+    assert result["different"] == ["drive", "trans_temp_b010"] and result["moved"] == ["charging"]

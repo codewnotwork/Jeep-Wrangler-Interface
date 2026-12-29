@@ -8,6 +8,7 @@
  "drive_label": "trax drive",
  "pi_host": "trax-pi",
  "tire_in": 27.3,
+ "recorder": true,
  "bus": {
   "can_protocol": "6",
   "broadcast": "7DF",
