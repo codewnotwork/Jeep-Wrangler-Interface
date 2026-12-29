@@ -10,6 +10,10 @@ from wrangler_obd.simulator import SimulatedTransport
 from test_survey import ParkedVehicle
 
 
+#: An answer of several frames. The simulator, like the real adapter, gives one frame when asked for one.
+LONG = bytes.fromhex("0031701D") + bytes(range(16))
+
+
 class FullJeep(SimulatedTransport):
     """A truck with an item alone in a block the test items miss, a tire module at 600 that answers on
     504, a 29-bit module, and traffic on the second pair of pins. Everything here is made up."""
@@ -45,6 +49,8 @@ class FullJeep(SimulatedTransport):
             if cmd[:6] in self.lose:
                 self.lose.remove(cmd[:6])
                 return "NO DATA"
+            if cmd[:4] == "2173" and len(cmd) <= 5:
+                return self._reply([0x61, 0x73, *LONG])
             if cmd[:6] == "225577" and len(cmd) <= 7:
                 return self._reply([0x62, 0x55, 0x77, 0x01, 0x02])
             if cmd.startswith("22") and len(cmd) in (10, 14):
@@ -62,7 +68,7 @@ def jeep_state(**more):
     del state["places"]
     state["modules"]["7E0"] = {
         "resp": "7E8", "found_by": [], "ident": {}, "dtcs": {}, "refused": {}, "notes": [],
-        "items": {"22:0200": "0002", "22:9E20": "1234", "22:0234": "0245"},
+        "items": {"21:73": "0031701D", "22:0200": "0002", "22:9E20": "1234", "22:0234": "0245"},
         "next": {"21": 256, "22": 512}, "done": {"ident": True, "21": True, "22": True},
         "b22": {"probe": 256, "live": [0x02, 0x9E]}}
     return {**state, **more}
@@ -92,6 +98,7 @@ def test_a_finished_jeep_survey_asks_everything_it_passed_over(tmp_path, quick):
     state, folder, _ = run(tmp_path, truck, jeep_state())
     engine = state["modules"]["7E0"]
     assert engine["items"]["22:5577"] == "0102"     # alone in its block, and its first answer was lost
+    assert engine["items"]["21:73"] == LONG.hex().upper()   # only its first four bytes were kept before
     assert engine["items"]["22:9E20"] == "1234" and all(engine["done"].values())
     asked = {c[2:6] for _, h, c in truck.sent if h == 0x7E0 and c.startswith("22")}
     assert {f"{i:04X}" for i in range(0xA000) if i >> 8 not in (0x02, 0x9E)} <= asked
@@ -119,16 +126,18 @@ def test_the_report_counts_what_was_never_asked():
     rows = {r["where"]: r for r in survey.coverage(survey.migrate_v2(jeep_state(sweep_next=0x5D8)))}
     assert rows["Module addresses (11-bit)"]["of"] - rows["Module addresses (11-bit)"]["asked"] == 0x800 - 0x5D8
     engine = rows["7E0 service 22"]
-    assert engine["asked"] == 2 * 256 + 254 * 4 and engine["note"] == "2 of 256 blocks read in full"
-    assert rows["7E0 service 1A"]["asked"] == 32
+    assert engine["asked"] == 256 * 4 and engine["note"] == "0 of 256 blocks read in full"
+    assert rows["7E0 service 1A"]["asked"] == rows["7E0 service 21"]["asked"] == 0   # cut short before: asked again
     assert rows["29-bit addresses"]["asked"] == 0
 
 
 def test_a_module_that_goes_quiet_is_not_counted_as_asked(tmp_path, quick):
     truck = FullJeep()
     truck.gone_from = "3010"
+    engine = jeep_state()["modules"]["7E0"]
     places = {p: {"result": "done"} for p in survey.OTHER_PLACES}
-    state = survey.migrate_v2(jeep_state())
+    state = survey.migrate_v2(jeep_state(modules={"7E0": {**engine, "b22": {"probe": 256, "live": [0x02]}}}))
+    state["modules"]["7E0"]["done"].update({"ident": True, "1A": True})
     state["places"], state["recheck"] = places, {f"{a:03X}": "done" for a in survey.RECHECK}
     state, _, reason = run(tmp_path, truck, state)
     assert "stopped answering" in reason
@@ -139,7 +148,7 @@ def test_a_module_that_goes_quiet_is_not_counted_as_asked(tmp_path, quick):
 def test_refused_items_are_asked_once_more(tmp_path, quick):
     state = survey.migrate_v2(jeep_state())
     state["modules"]["7E0"]["refused"] = {"22:B010": "22", "22:0777": "22"}
-    state["modules"]["7E0"]["done"].update({"22": True, "1A": True})
+    state["modules"]["7E0"]["done"].update({"ident": True, "21": True, "22": True, "1A": True})
     state["places"], state["recheck"] = ({p: {"result": "done"} for p in survey.OTHER_PLACES},
                                          {f"{a:03X}": "done" for a in survey.RECHECK})
     state, _, _ = run(tmp_path, FullJeep(), state)
@@ -165,6 +174,34 @@ def test_an_adapter_without_a_second_network(tmp_path, quick):
     state["recheck"] = {f"{a:03X}": "done" for a in survey.RECHECK}
     state, _, _ = run(tmp_path, Plain(), state)
     assert state["stage"] == "watch" and "second" in state["places"]
+
+
+def test_a_long_item_is_read_whole_on_a_drive_and_dropped_ones_come_back(tmp_path):
+    from wrangler_obd import itemwatch
+
+    (tmp_path / "survey").mkdir()
+    (tmp_path / "survey" / "state.json").write_text(json.dumps(jeep_state()))
+    (tmp_path / "itemwatch").mkdir()
+    (tmp_path / "itemwatch" / "state.json").write_text(json.dumps(
+        {"schema": itemwatch.SCHEMA, "drives": 4, "tick": 9, "items": {
+            "7E0 21:73": {**itemwatch._entry(), "s": "dropped", "f": 3, "why": "no answer"},
+            "7E0 22:0234": {**itemwatch._entry(), "s": "still", "n": 9}}}))
+    watch = itemwatch.ItemWatch(tmp_path)
+    assert watch.state["items"]["7E0 21:73"]["s"] == "new" and watch.state["items"]["7E0 22:0234"]["s"] == "still"
+    truck = FullJeep()
+    elm = Elm327(truck)
+    elm.connect()
+    elm.fast = True
+    watch.start(tmp_path)
+    for i in range(3):
+        watch.read_some(elm, float(i))
+    watch.finish()
+    assert "7E0,21:73," + LONG.hex().upper() in (tmp_path / "items.csv").read_text()
+    asked = [c for _, _, c in truck.sent if c.startswith("2173")]
+    assert asked[:2] == ["21731", "2173"] and "21731" not in asked[2:]   # once it is known to be long
+    watch.state["items"]["7E0 21:73"]["s"] = "dropped"
+    watch.save()
+    assert itemwatch.ItemWatch(tmp_path).state["items"]["7E0 21:73"]["s"] == "dropped"   # only one second chance
 
 
 # -- readings ---------------------------------------------------------------------

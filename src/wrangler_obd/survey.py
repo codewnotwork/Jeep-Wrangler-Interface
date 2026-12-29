@@ -136,12 +136,15 @@ def migrate_v2(state: dict) -> dict:
     """A second-version survey: keep what it found, and ask what it passed over.
 
     Version 2 read a block of service 22 only when one of four items in it answered, asked 32 of the
-    256 identification codes, and looked only at 11-bit addresses.
+    256 identification codes, and looked only at 11-bit addresses. It also kept only the first frame of
+    a longer answer, so everything is asked again; what it found stays until the new answer is there.
     """
     state["schema"] = SCHEMA
     state["places"], state["recheck"] = {}, {}
     for mod in state["modules"].values():
-        mod["done"]["1A"] = mod["done"]["again"] = False
+        mod["done"].update({"ident": False, "21": False, "1A": False, "again": False})
+        mod["next"].update({"21": 0, "22": 0})
+        mod["tries"] = {}
         b = mod.setdefault("b22", _new_b22())
         if b["live"]:
             mod["done"]["22"] = False
@@ -300,7 +303,7 @@ class Talker:
     def ask(self, request: str) -> tuple[str, object]:
         if time.monotonic() - self.woke > WAKE_EVERY_S:
             self.wake()
-        kind, value = classify(self.elm.query(request + "1"), request)
+        kind, value = classify(self.elm.query_one(f"{self.req:03X}", request), request)
         if kind == "neg" and value == 0x78:  # "busy, answer coming": wait for it
             kind, value = classify(self.elm.query(request, timeout=3.0), request)
         return kind, value

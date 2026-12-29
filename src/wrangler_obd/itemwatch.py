@@ -53,6 +53,7 @@ STILL_EVERY = 20      #: one still item is re-read every this many passes
 SAVE_EVERY_S = 60.0   #: the state is saved this often during a drive (and at the end)
 SCREENED_PER_PASS = 3  #: once every item has been looked at, this many per pass: the drive's own log goes faster
 WAKE_EVERY_S = survey.WAKE_EVERY_S
+BUDGET_S = 0.25       #: no new item in a pass after this long: long answers take 60 to 90 ms each
 SLOW_NRC = 0x78       #: "busy, answer coming"
 
 
@@ -94,13 +95,13 @@ def _entry() -> dict:
     return {"s": "new", "n": 0, "c": 0, "last": None, "d": 0, "ld": 0, "lt": -1, "f": 0}
 
 
-def ask(elm: Elm327, request: str) -> tuple[str, object, bool]:
+def ask(elm: Elm327, request: str, module: str = "") -> tuple[str, object, bool]:
     """Ask the selected module for one item: (kind, value, slow) as in ``survey.classify``.
 
     ``slow`` is True when the module said "busy, answer coming" (7F xx 78). Its answer is
     then waited for, so it cannot turn up later as the answer to the next request.
     """
-    msgs = elm.query(request + ("1" if elm.fast else ""))
+    msgs = elm.query_one(module, request) if elm.fast else elm.query(request)
     kind, value = survey.classify(msgs, request)
     if kind == "neg" and value == SLOW_NRC:
         kind, value = survey.classify(elm.query(request, timeout=3.0), request)
@@ -152,6 +153,13 @@ class ItemWatch:
         #: Reply address of each module that has items.
         self.resp: dict[str, str] = {}
         items = self.state["items"]
+        if not self.state.get("long"):
+            # Until 12/29 only the first frame of an answer was fetched, so items with longer answers
+            # were dropped as not answering. Every dropped one gets another chance, once.
+            self.state["long"] = True
+            for key, entry in items.items():
+                if entry["s"] == "dropped":
+                    items[key] = _entry()
         for module, resp, item in found:
             self.resp[module] = resp
             items.setdefault(f"{module} {item}", _entry())
@@ -200,6 +208,7 @@ class ItemWatch:
         self.passes += 1
         self.state["tick"] += 1
         by_module: dict[str, list[str]] = {}
+        began = self.clock()
         for key in self.pick():
             by_module.setdefault(key.split(" ", 1)[0], []).append(key)
         try:
@@ -207,6 +216,8 @@ class ItemWatch:
                 with talk(elm, int(module, 16), int(self.resp[module], 16)):
                     self._wake(elm, module)
                     for key in keys:
+                        if self.clock() - began >= BUDGET_S:
+                            break  # it was asked longest ago, so it comes first next time
                         self._read_one(elm, key, t)
         except ElmError:
             self.errors += 1  # leave the rest of this pass's items for later
@@ -294,7 +305,7 @@ class ItemWatch:
         e = self.state["items"][key]
         e["lt"] = self.state["tick"]
         try:
-            kind, value, slow = ask(elm, service + ident)
+            kind, value, slow = ask(elm, service + ident, module)
         except ElmError:
             self._failed(e, module, "error")
             raise

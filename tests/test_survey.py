@@ -168,7 +168,7 @@ def test_first_version_survey_is_carried_forward(tmp_path, monkeypatch):
     assert state["stage"] == "watch"
     mod = state["modules"]["7E0"]
     assert 0xB0 in mod["b22"]["live"]
-    assert mod["items"]["22:B010"] and mod["items"]["21:2D"] == "00"
+    assert mod["items"]["22:B010"] and len(mod["items"]["21:2D"]) == 16  # asked again, in full
     assert all(not (0x700 <= int(k, 16) <= 0x7F7) for k in state["modules"] if k not in ("7E0", "740", "7E1"))
 
 

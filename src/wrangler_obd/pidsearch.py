@@ -311,7 +311,7 @@ class PidSearch:
         self.asked_at[e.key] = self.clock()
         self.requests += 1
         try:
-            kind, value, _slow = itemwatch.ask(elm, live.check(e.request))
+            kind, value, _slow = itemwatch.ask(elm, live.check(e.request), e.module)
         except (ElmError, TransportError):
             item["n"] += 1
             item["err"] += 1
