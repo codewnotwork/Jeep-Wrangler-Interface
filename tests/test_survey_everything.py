@@ -156,6 +156,27 @@ def test_refused_items_are_asked_once_more(tmp_path, quick):
     assert mod["refused"] == {"22:0777": "22"} and "22:B010" in mod["items"]
 
 
+def test_a_busy_module_gets_a_second_and_then_the_usual_wait_is_back():
+    class Busy(FullJeep):
+        waits, left = [], 2
+
+        def _handle(self, cmd):
+            if cmd.startswith("ATST"):
+                self.waits.append(cmd)
+            if cmd.startswith("225577") and self.left:
+                self.left -= 1
+                return "7F2278"     # "busy, answer coming", and then nothing in time
+            return super()._handle(cmd)
+
+    truck = Busy()
+    truck.lose = set()
+    elm = Elm327(truck)
+    elm.connect()
+    with survey.Talker(elm, 0x7E0, 0x7E8) as t:
+        assert t.ask("225577") == ("ok", [0x01, 0x02])
+        assert truck.waits[-2:] == ["ATSTFF", "ATST32"]
+
+
 def test_a_module_that_takes_no_service_22_is_left_alone():
     state = jeep_state()
     m = survey._module(state, 0x784, 0x785)
