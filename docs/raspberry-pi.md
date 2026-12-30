@@ -5,7 +5,7 @@ with the key, records every drive with the same recorder the app's dashboard
 uses, and sends each drive to your PC over home WiFi. Drives show up in
 `Documents\jeep-data` as folders named like `2026-11-20 0815 jeep drive`, with
 the usual `report.md` (for you or an LLM), `report.json` and `log.csv`. The
-app's **In-Jeep logger** tab lists them.
+app's **Drives** page lists them.
 
 ## What to buy (about $110)
 
@@ -78,7 +78,7 @@ The original **Zero W** works too, with three differences:
 
 ### 3. Install the logger from the app
 
-1. Open **Wrangler Diagnostics** and go to the **In-Jeep logger** tab.
+1. Open **Wrangler Diagnostics** and go to **The Pi**, then open **Install the logger on a Pi**.
 2. Pi's name: leave `wrangler-pi.local`. Fill in the user name and password from step 1.
    Power board: **LiFePO4wered/Pi+**.
 3. Press **Install on Pi** and wait 5 to 15 minutes (20 to 40 on a Zero W). Progress shows on the page.
@@ -136,20 +136,20 @@ The Trax gets its own Pi and adapter, and sends to the same PC. Follow the steps
 these differences:
 
 1. In Raspberry Pi Imager, use the hostname `trax-pi`.
-2. Install from **Trax Diagnostics** (its **In-Trax logger** tab), not from Wrangler Diagnostics.
+2. Install from **Trax Diagnostics** (its page **The Pi**), not from Wrangler Diagnostics.
    That is what tells the Pi which car it is in and gives it the Trax's own pairing code.
    The Pi's name there is already `trax-pi.local`.
 3. In the router, give `trax-pi` a reserved address, as for the Jeep's Pi.
 
 Nothing changes for the Jeep, and its Pi doesn't need another install. The one receiver on the PC
 serves both cars: Jeep drives go to `Documents\jeep-data`, Trax drives to `Documents\trax-data`.
-Both Pis update themselves from the PC. If the Trax's tab says an older copy of the receiver is
+Both Pis update themselves from the PC. If the Trax's page **The Pi** says an older copy of the receiver is
 running, restart the PC once.
 
 ### Finishing the survey with a driveway idle
 
 The full survey is off: every drive is a normal log. To finish its mapping, with the Pi on
-at home, press **Run the survey at the next idle** on the app's In-Jeep logger tab and wait
+at home, open **Data survey** on the app's page **The Pi**, press **Run at the next idle** and wait
 for "Ready" (the Pi picks it up at its next check-in, within about a minute). Then start the
 engine and let it idle in Park. (By hand: `ssh <user>@<pi address> sudo systemctl start
 wrangler-survey-once`.) The survey runs
@@ -168,11 +168,11 @@ there are, how many were asked, how many never were, and how many answered.
   crank was recorded.
 - Mode 06 (misfire counts included) and readiness are read again about every 10 minutes, at a
   stop when there is one and by 15 minutes at the latest. Logging pauses while they are read.
-- The tab shows when the Pi last checked in, and how many drives are waiting.
+- The page **The Pi** shows when the Pi last checked in, and how many drives are waiting.
 - **The PC updates itself once a day.** The receiver asks GitHub for a newer version, installs it
   only if GitHub's tests passed, and only while no drive is arriving and neither app is open,
   then restarts itself. If the new version won't run, it puts the one before back and doesn't try
-  that version again. The logger tab shows the last check. It needs the receiver running (tick
+  that version again. **Drive receiver** on that page shows the last check. It needs the receiver running (tick
   **Start the receiver when Windows starts**) and "Update automatically" on in both apps.
 - **Updates are automatic.** When the app on the PC has updated, the Pi takes the same
   logger from the PC the next time it is home with every drive sent and no drive
@@ -182,11 +182,11 @@ there are, how many were asked, how many never were, and how many answered.
   boot when the Pi is shutting down on its battery. If it doesn't stay running, the
   old version is put back by itself after 3 tries and that build isn't tried again.
   Only a change to the setup files (the install script or the services) still needs
-  **Install on Pi**; the tab says so. The settings file is never touched.
+  **Install on Pi**; the page says so. The settings file is never touched.
 - Hidden engine data: on every drive the Pi also reads some of the engine computer's
   unlabeled items on each pass (the ones the survey found: ten until each has been looked at
   enough, then three) and sends them along in
-  `items.csv`. The tab's **Hidden engine data** card fits them against the known
+  `items.csv`. **Hidden engine data** in Settings fits them against the known
   readings when you press **Run the decoder**. To turn it off, set `"item_watch": false` in `/etc/wrangler-logger.json`.
 
 - Pi health: each drive also brings `pi-health.jsonl`, how the Pi itself was doing: its
@@ -215,7 +215,7 @@ the PC sleeps on its usual schedule. The Pi only wakes the PC when it has drives
    On Power Management, tick "Allow this device to wake the computer" and "Only allow a magic
    packet to wake the computer". On Advanced, set "Wake on Magic Packet" to Enabled.
 4. Test it: put the PC to sleep and wake it from a free Wake-on-LAN phone app on home WiFi.
-5. In the app on that PC, open **In-Jeep logger**. Under Set up the Pi, press **Use it** next to
+5. In the app on that PC, open **The Pi**, then **Install the logger on a Pi**. Press **Use it** next to
    "This PC's network card address" (or type it in the "Wake this PC" box), then press
    **Install on Pi**.
 
