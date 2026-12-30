@@ -16,6 +16,8 @@ import csv
 import io
 import json
 import math
+import re
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from .. import journal
@@ -39,6 +41,7 @@ TIMED = ("contact_gaps", "crank_contact_gaps", "contact_lost_at_s", "cranking", 
 #: Parts made from the rows: with the rows cut differently their numbers move a little.
 FROM_ROWS = ("log", "fuel_economy", "drive", "charging", "fuel_trims", "coast_down", "trans_temp_b010",
              "segments_between_markers", "sampling", "snapshot")
+WHOLE_SECOND = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\+\d\d:\d\d")
 SLACK_S = 0.002  # both clocks are written to the millisecond
 
 
@@ -53,7 +56,18 @@ def _differences(a, b, path: str = "") -> list[tuple[str, object, object]]:
         return [d for i, (x, y) in enumerate(zip(a, b)) for d in _differences(x, y, f"{path}[{i}]")]
     if isinstance(a, (int, float)) and isinstance(b, (int, float)) and not isinstance(a, bool) and not isinstance(b, bool):
         return [] if math.isclose(a, b, rel_tol=1e-9, abs_tol=1e-9) else [(path, a, b)]
-    return [] if a == b else [(path, a, b)]
+    return [] if a == b or _same_second(a, b) else [(path, a, b)]
+
+
+def _same_second(a, b) -> bool:
+    """Two texts alike but for a time written in whole seconds, one second apart: each side rounded its own
+    look at the clock, and a second can turn between the two."""
+    if not (isinstance(a, str) and isinstance(b, str)):
+        return False
+    x, y = WHOLE_SECOND.match(a), WHOLE_SECOND.match(b)
+    if not (x and y) or a[x.end():] != b[y.end():]:
+        return False
+    return abs(datetime.fromisoformat(x[0]) - datetime.fromisoformat(y[0])) <= timedelta(seconds=1)
 
 
 def _relative(a, b) -> float | None:
