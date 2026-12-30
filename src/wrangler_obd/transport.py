@@ -23,6 +23,17 @@ PROMPT = b">"
 class TransportError(IOError):
     """Raised when the adapter cannot be reached or stops answering."""
 
+    got = 0  #: how many bytes came before the wait for a prompt ran out
+
+
+def _no_prompt(buf: bytes) -> TransportError:
+    """A busy network can fill the whole wait: say how much came, and show only the start of it."""
+    shown = bytes(buf[:80])
+    exc = TransportError(f"timed out waiting for adapter prompt (got {shown!r}"
+                         + (f" and {len(buf) - 80:,} more bytes)" if len(buf) > 80 else ")"))
+    exc.got = len(buf)
+    return exc
+
 
 @contextmanager
 def _link(what: str) -> Iterator[None]:
@@ -126,15 +137,18 @@ class SerialTransport:
                 buf.extend(chunk)
                 if PROMPT in chunk:
                     return bytes(buf)
-        raise TransportError(f"timed out waiting for adapter prompt (got {bytes(buf)!r})")
+        raise _no_prompt(buf)
 
     def read_for(self, seconds: float) -> bytes:
-        """Everything the adapter sends for ``seconds`` (used while it monitors the bus)."""
+        """Everything the adapter sends for ``seconds`` while it monitors the bus, or until it stops by itself."""
         buf = bytearray()
         deadline = time.monotonic() + seconds
         while time.monotonic() < deadline:
             with _link("lost the adapter"):
-                buf.extend(self._ser.read(self._ser.in_waiting or 1))
+                chunk = self._ser.read(self._ser.in_waiting or 1)
+            buf.extend(chunk)
+            if PROMPT in chunk:
+                break
         return bytes(buf)
 
     def close(self) -> None:
@@ -175,7 +189,7 @@ class TcpTransport:
         while True:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                raise TransportError(f"timed out waiting for adapter prompt (got {bytes(buf)!r})")
+                raise _no_prompt(buf)
             self._sock.settimeout(remaining)
             try:
                 chunk = self._sock.recv(1024)
@@ -190,7 +204,7 @@ class TcpTransport:
                 return bytes(buf)
 
     def read_for(self, seconds: float) -> bytes:
-        """Everything the adapter sends for ``seconds`` (used while it monitors the bus)."""
+        """Everything the adapter sends for ``seconds`` while it monitors the bus, or until it stops by itself."""
         buf = bytearray()
         deadline = time.monotonic() + seconds
         while (remaining := deadline - time.monotonic()) > 0:
@@ -201,9 +215,9 @@ class TcpTransport:
                 break
             except OSError as exc:
                 raise TransportError(f"lost the adapter: {exc}") from exc
-            if not chunk:
-                break
             buf.extend(chunk)
+            if not chunk or PROMPT in chunk:
+                break
         return bytes(buf)
 
     def close(self) -> None:
