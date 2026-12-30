@@ -69,6 +69,16 @@ def detect_baud(ser, rates=BAUD_RATES, probe_timeout: float = 0.5) -> int | None
     return None
 
 
+def _low_latency(ser) -> None:
+    """Have the USB chip hand over an answer at once instead of collecting bytes for up to 16 ms.
+
+    Linux only, and only some drivers have it (the OBDLink EX's does). Without it all works as before."""
+    try:
+        ser.set_low_latency_mode(True)
+    except (AttributeError, NotImplementedError, ValueError, OSError, _TermiosError):
+        pass
+
+
 class SerialTransport:
     """USB or Bluetooth (rfcomm / COM port) ELM327 adapter.
 
@@ -98,12 +108,13 @@ class SerialTransport:
                     "check the adapter is plugged in and the key is on"
                 )
         self.baudrate = self._ser.baudrate
+        _low_latency(self._ser)
 
     def write(self, data: bytes) -> None:
         with _link("lost the adapter"):
             self._ser.reset_input_buffer()
+            # No flush(): it waits until the bytes have left, and the answer is waited for anyway.
             self._ser.write(data)
-            self._ser.flush()
 
     def read_until_prompt(self, timeout: float) -> bytes:
         buf = bytearray()

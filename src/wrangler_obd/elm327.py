@@ -236,6 +236,9 @@ def parse_with_headers(raw: str, id_bits: int = 11) -> dict[str, list[list[int]]
     return out
 
 
+COUNT_MISSES = 5   #: see ``Elm327.count_frames``
+
+
 class Elm327:
     """High-level connection to the vehicle through an ELM327 adapter."""
 
@@ -248,6 +251,11 @@ class Elm327:
         self._supported: set[int] | None = None
         self.was_cut = False   #: part of the last ``query_one`` answer never came, even when asked again
         self._long: set[str] = set()  #: "header request" of answers that take more than one frame (``query_one``)
+        #: Say how many frames an answer has, once that is known, so the adapter doesn't wait for more
+        #: after the last one. Turned off after ``COUNT_MISSES`` answers that were cut because of it.
+        self.count_frames = True
+        self.counted = self.count_misses = 0   #: answers asked for that way, and those that were cut
+        self._frames: dict[str, int] = {}
         self._modules = 0  #: how many computers answered the first list request (two on the Trax)
         self._from: dict[str, int] = {}     #: by request: how many computers have answered it at once
         self._missing: dict[str, int] = {}  #: by request: times in a row that one of them didn't
@@ -343,12 +351,31 @@ class Elm327:
             if not got.cut:
                 return got.whole
             self._long.add(key)
-        for _ in range(2):
+        got = self._query_counted(key, request)
+        if got.cut:
             got = self._query(request)
-            if not got.cut:
-                break
         self.was_cut = got.cut
         return got.whole
+
+    def _query_counted(self, key: str, request: str) -> _Parsed:
+        """``request`` with the number of frames its last answer had. Asked again without it when that
+        was too few. For requests that one computer answers."""
+        n = self._frames.get(key) if self.count_frames and self.fast else None
+        if n:
+            got = self._query(f"{request}{n:X}")
+            self.counted += 1
+            if not (got.cut or got.mixed):
+                return got
+            self.count_misses += 1
+            del self._frames[key]
+            self.count_frames = self.count_misses < COUNT_MISSES
+        got = self._query(request)
+        if not got.cut and not got.mixed and len(got.messages) == 1:
+            length = len(got.messages[0])
+            frames = 1 if length <= 7 else 1 + -(-(length - 6) // 7)
+            if frames <= 15:  # the count is one hex digit
+                self._frames[key] = frames
+        return got
 
     def _query(self, cmd: str, timeout: float | None = None) -> _Parsed:
         got = _parse(self.command(cmd, timeout))
@@ -584,7 +611,10 @@ class Elm327:
         the bytes only make sense when every one of them is accounted for."""
         wanted = {PIDS[k].pid: PIDS[k] for k in keys}
         cmd = "01" + "".join(f"{n:02X}" for n in wanted)
-        got = self._query(cmd + (("1" if self.fast else "") if suffix is None else suffix))
+        if suffix == "" and self._modules < 2:
+            got = self._query_counted(cmd, cmd)
+        else:
+            got = self._query(cmd + (("1" if self.fast else "") if suffix is None else suffix))
         if got.cut or got.mixed:  # two computers' frames in between each other: whose is whose is a guess
             raise ElmError(f"the answer to {cmd} was {'cut off' if got.cut else 'mixed with another'}")
         out: dict[str, Reading | None] = {}

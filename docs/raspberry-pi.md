@@ -196,7 +196,7 @@ there are, how many were asked, how many never were, and how many answered.
 - Journal: each drive also brings `journal.jsonl.gz`, every request the Pi sent to the adapter and
   the reply exactly as it came back, with the time. It is kept beside the usual files and changes
   nothing about them. It adds about 4 MB per hour of driving on the Pi while recording and about a
-  tenth of that once the drive is saved (estimates, not yet measured on the truck). It stops by itself at 64 MB or
+  tenth of that once the drive is saved (estimates, not yet measured on the truck). It stops by itself at 192 MB or
   when the card has less than `min_free_mb` free, and a fault in it never stops a recording. To turn
   it off, set `"journal": false` in `/etc/wrangler-logger.json`.
 
