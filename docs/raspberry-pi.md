@@ -176,7 +176,7 @@ there are, how many were asked, how many never were, and how many answered.
   **Start the receiver when Windows starts**) and "Update automatically" on in both apps.
 - **Updates are automatic.** When the app on the PC has updated, the Pi takes the same
   logger from the PC the next time it is home with every drive sent and no drive
-  running (usually in the minutes after the key goes off). Each file is checked
+  running. It always looks at key off, before it shuts down, however short it was on. Each file is checked
   against its SHA-256 and the new version must load before it replaces the old one,
   which is kept. The new version starts right away on outside power, or at the next
   boot when the Pi is shutting down on its battery. If it doesn't stay running, the

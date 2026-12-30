@@ -1503,7 +1503,9 @@ class CarLogger:
         now = time.monotonic() if now is None else now
         if not self.cfg.get("auto_update") or self.restart_pending or not self.idle.is_set():
             return None
-        if self._update_at is not None and now - self._update_at < float(self.cfg.get("update_every_s") or 0):
+        # The key-off round always looks: after it the Pi shuts down, however short it was on.
+        looked = self._update_at is not None and not (self.power_lost_at is not None and self._update_at < self.power_lost_at)
+        if looked and now - self._update_at < float(self.cfg.get("update_every_s") or 0):
             return None
         self._update_at = now
         try:
@@ -1512,6 +1514,8 @@ class CarLogger:
             self.update = {"state": "failed", "error": str(exc), "at": time.time()}
         if self.update["state"] == "updated":
             self.restart_pending = True
+        elif self.update.get("why") == piupdate.JUST_STARTED:
+            self._update_at = None  # that passes within a minute of the start: look again next round
         elif self.update["state"] == "failed":
             log.warning("self-update: %s", self.update.get("error"))
         return self.update
@@ -1580,7 +1584,8 @@ class CarLogger:
     def upload_round(self) -> dict:
         """Find the PC and send whatever it doesn't have yet."""
         with self.upload_lock:
-            result: dict = {"at": time.time(), "found": False, "sent": 0, "error": None}
+            result: dict = {"at": time.time(), "found": False, "sent": 0, "error": None,
+                            "last_one": self.power_lost.is_set() and self.idle.is_set()}
             pending = self.store.pending()
             self.unsendable = {}  # tried again every round
             base = self.uploader.find()
@@ -1714,7 +1719,10 @@ class CarLogger:
             return backstop is None and now - lost >= grace + 60
         if now - lost >= grace:
             return True
-        tried = self.last_upload.get("at") is not None
+        if self.upload_lock.locked():
+            return False  # sending a drive, or taking an update
+        # Only a round begun after the key went off, with the recording saved, has looked at everything.
+        tried = self.last_upload.get("at") is not None and self.last_upload.get("last_one", True)
         if tried and not self.waiting():
             return True  # everything is on the PC
         if self.waiting_for_wake(now):

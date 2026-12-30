@@ -3,8 +3,8 @@
 The PC's receiver offers its copy of the logger (``/update/manifest`` lists every
 Python file with its SHA-256 and the build fingerprint, ``/update/file/<name>``
 serves one). The logger checks when it is home with the PC found, no drive is
-being recorded and every drive has been sent (normally the minutes after the
-key goes off). When the PC's build differs from the one installed here:
+being recorded and every drive has been sent, and once more after every key off,
+before the Pi shuts down (``carlogger.ready_to_power_off`` waits for it). When the PC's build differs from the one installed here:
 
 1. Every file is downloaded into a staging folder and checked against its
    SHA-256, and the staged copy must import cleanly in a separate Python.
@@ -50,6 +50,7 @@ TRIAL_FAILED = "update-trial.failed"            #: recordings in a row that the 
 FAILED_RECORDINGS = 2                           #: after this many the previous version comes back
 STARTS_ALLOWED = 3                              #: the same number as in wrangler-update-check.sh
 GOOD_AFTER_S = 60.0
+JUST_STARTED = "the last update has only just started"
 
 
 def installed(src: Path | None = None) -> dict:
@@ -95,7 +96,7 @@ def check(uploader, state_dir: Path, src: Path | None = None, check_import=None)
     if build in _bad_builds(state_dir):
         return {"state": "skipped", "build": build, "why": "this build was rolled back before"}
     if (state_dir / TRIAL).exists() and (state_dir / TRIAL_COUNT).exists():
-        return {"state": "skipped", "build": build, "why": "the last update has only just started"}
+        return {"state": "skipped", "build": build, "why": JUST_STARTED}
     if want.get("pi_files") != have.get("pi_files"):
         return {"state": "needs Install on Pi", "build": build,
                 "why": "the setup files changed, so the update has to go through Install on Pi"}

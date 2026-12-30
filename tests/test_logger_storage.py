@@ -124,6 +124,8 @@ def test_one_unreadable_file_does_not_hold_up_the_rest(tmp_path, pc, monkeypatch
     assert [p.name for p in lg.store.pending()] == ["pi-1"] and lg.waiting() == []
     assert "Input/output" in json.loads((data / receiver.STATUS_FILE).read_text())["drives_not_sendable"]["pi-1"]
     lg.power_lost_at = 0.0  # key off: nothing left worth staying on for
+    lg.power_lost.set()
+    lg.upload_round()  # the round every key off starts
     assert lg.ready_to_power_off(5.0)
     monkeypatch.setattr(sync, "sha256_file", real)  # readable after all: it goes the next time
     assert lg.upload_round()["sent"] == 1 and lg.store.pending() == [] and not lg.unsendable
