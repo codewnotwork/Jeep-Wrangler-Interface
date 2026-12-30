@@ -89,6 +89,22 @@ RECHECK_ITEMS = {0x600: ("2120", "2121", "2122", "2123", "2124")}
 RECHECK_BY_VEHICLE: dict[str, dict[int, str]] = {"jeep": RECHECK}
 
 
+#: Airbag computers. The Jeep's stopped answering for 5.4 s each time it was asked 1A 00 (12/30), as if it
+#: had restarted. They are asked their readings and the usual identification codes (1A 80-9F), nothing else.
+AIRBAG = {"jeep": (0x6E0,)}
+QUIET_AFTER = 2   #: this many items without a reply from a module that had been answering: is it still there?
+QUIET_WAIT_S = 15.0  #: how long a module that went quiet gets to come back before anything else is asked
+
+
+def careful_with(key: str) -> bool:
+    """Whether this module gets no sessions, memory reads or unusual codes. On a car whose airbag
+    computer isn't known (the Trax), that is every module except the engine and transmission."""
+    car = vehicles.current()
+    if car.key in AIRBAG:
+        return request_id(key) in AIRBAG[car.key]
+    return request_id(key) not in (ENGINE, car.transmission)
+
+
 def recheck_list() -> dict[int, str]:
     """The scan-tool addresses to ask again on the active car (vehicles.py); {} if it has none."""
     return RECHECK_BY_VEHICLE.get(vehicles.current().key, {})
@@ -233,8 +249,8 @@ def again_left(state: dict) -> int:
 def late_left(state: dict) -> list[tuple[str, str]]:
     """(module, step) for the sessions and memory tests not finished yet."""
     late = state.get("late") or {}
-    return [(key, step) for key in sorted(state["modules"]) for step in LATE
-            if not late.get(key, {}).get(step, {}).get("done")]
+    return [(key, step) for key, mod in sorted(state["modules"].items()) for step in LATE
+            if not careful_with(key) and not mod.get("quiet") and not late.get(key, {}).get(step, {}).get("done")]
 
 
 def progress_text(state: dict) -> str:
@@ -312,7 +328,8 @@ def classify(messages: list[list[int]], request: str) -> tuple[str, object]:
     """("ok", data bytes) / ("neg", nrc) / ("none", None) for one request."""
     sid = int(request[:2], 16)
     # Services 18 (codes) and 23 (memory) answer without repeating the question, 19 repeats one byte of it.
-    echo = list(bytes.fromhex(request[2:]))[:{0x18: 0, 0x23: 0, 0x19: 1}.get(sid)]
+    # Most of the Jeep's modules answer a wake-up (3E 01) with a bare 7E.
+    echo = list(bytes.fromhex(request[2:]))[:{0x18: 0, 0x23: 0, 0x3E: 0, 0x19: 1}.get(sid)]
     for m in messages:
         if m and m[0] == sid + 0x40 and m[1:1 + len(echo)] == echo:
             return "ok", m[1 + len(echo):]
@@ -322,12 +339,17 @@ def classify(messages: list[list[int]], request: str) -> tuple[str, object]:
     return "none", None
 
 
+class WentQuiet(Exception):
+    """A module that had been answering stopped, or never got further than "busy": leave this step."""
+
+
 class Talker:
     """Point the adapter at one module (request id ``req``, replies on ``resp``), 11-bit or 29-bit."""
 
     def __init__(self, elm: Elm327, req: int, resp: int):
         self.elm, self.req, self.resp = elm, req, resp
         self.woke = 0.0
+        self.hears = False  #: it has answered a wake-up
 
     def __enter__(self):
         e = self.elm
@@ -346,10 +368,14 @@ class Talker:
     def wake(self) -> None:
         """Tester present, reply wanted. Some modules answer nothing much without it."""
         self.woke = time.monotonic()
+        self.hears |= self.awake()
+
+    def awake(self) -> bool:
+        """Whether it answers a wake-up."""
         try:
-            self.elm.command(WAKE)
+            return classify(self.elm.query(WAKE), WAKE)[0] != "none"
         except ElmError:
-            pass
+            return False
 
     def __exit__(self, *exc):
         e = self.elm
@@ -375,6 +401,13 @@ class Talker:
             if not str(exc).startswith(OVERFLOW):
                 raise
             kind, value, cut = "none", None, True  # longer than the adapter could hold on to
+        except TransportError as exc:
+            if f"7F{request[:2]}78" not in str(exc):
+                raise
+            for _ in range(3):  # the first command only stops what is still coming in
+                if "STOPPED" not in self.elm.command(QUIET):
+                    break
+            raise WentQuiet(f"it only said \"busy\" to {request}") from exc
         if cut and kind != "ok":
             return self._slowly(request)
         if kind == "neg" and value == 0x78:  # "busy, answer coming": wait for it
@@ -577,11 +610,17 @@ class Survey:
         for key in sorted(self.state["modules"]):
             mod = self.state["modules"][key]
             if not all(mod["done"].values()):
-                self.map_module(request_id(key), mod)
+                try:
+                    self.map_module(request_id(key), mod)
+                except WentQuiet as exc:
+                    self._leave_step(key, mod, str(exc))
                 return True
         late = late_left(self.state)
         if late and self.stopped():
-            self.late_step(*late[0])
+            try:
+                self.late_step(*late[0])
+            except WentQuiet as exc:
+                self._leave_step(late[0][0], self.state["modules"][late[0][0]], str(exc))
             return True
         if again_left(self.state) and self.stopped():
             start = again["next"]
@@ -839,6 +878,7 @@ class Survey:
         began = one["next"]
         self._silent = 0
         with Talker(self.elm, request_id(key), int(mod["resp"], 16)) as t:
+            t.hears = mod["hears"] = t.hears or mod.get("hears", False)
             if step == "memory":
                 self._ask_list(t, one, MEMORY_REQUESTS)
             else:
@@ -897,6 +937,8 @@ class Survey:
                 if kind == "none" and self._silent < 4:
                     kind, value = t.ask(request)
                 self._silent = self._silent + 1 if kind == "none" else 0
+                if self._silent:
+                    self._gone_quiet(t, request)
                 if kind == "ok":
                     one["answered"][request] = bytes(value).hex().upper()
                 elif kind == "cut":
@@ -911,7 +953,9 @@ class Survey:
 
     def map_module(self, req: int, mod: dict) -> None:
         resp = int(mod["resp"], 16)
+        self._silent = 0
         with Talker(self.elm, req, resp) as t:
+            t.hears = mod["hears"] = t.hears or mod.get("hears", False)
             if not mod["done"]["ident"]:
                 if not self._another_try(mod, "ident"):
                     mod["done"]["ident"] = True
@@ -977,10 +1021,40 @@ class Survey:
         self.save()
         return tries[what] <= 3
 
+    def _gone_quiet(self, t: Talker, request: str) -> None:
+        """Called after an item without a reply: stop asking a module that no longer answers at all."""
+        if self._silent == 1:
+            self._first_silent = request
+        if self._silent != QUIET_AFTER or not t.hears or t.awake():
+            return
+        self._silent = 16
+        self._still_there(t)  # ends the survey if the engine is silent too: the key was turned off
+        began = time.monotonic()
+        while time.monotonic() - began < QUIET_WAIT_S and self.keep_going():
+            if t.awake():
+                raise WentQuiet(f"it stopped answering at {self._first_silent}, for about "
+                                f"{time.monotonic() - began + 1:.0f} s")
+        raise WentQuiet(f"it stopped answering at {self._first_silent}")
+
+    def _leave_step(self, key: str, mod: dict, why: str) -> None:
+        """A module went quiet: no more of this step, no sessions or memory, and after a second time nothing."""
+        mod.setdefault("quiet", []).append(why)
+        step = next((s for s in ("ident", "1A", "21", "22", "again") if not mod["done"].get(s)), None)
+        if len(mod["quiet"]) > 1:
+            mod["done"] = dict.fromkeys(mod["done"], True)
+        elif step == "22":  # only this block; a block being looked for has been passed already
+            if mod["b22"]["probe"] >= 256 and mod["next"]["22"] < 256 * len(mod["b22"]["live"]):
+                mod["next"]["22"] += 256
+        elif step:
+            mod["done"][step] = True
+        mod["notes"].append(f"{step or 'last step'} left: {why}")
+        self.note(f"{key}: {why}; the rest of this step is left out")
+        self.save()
+
     def _still_there(self, t: Talker) -> None:
         """Silence at the end of a step can be a module without the items, or one that has gone (the key
         turned off). Only the first may count as asked: the engine speed tells them apart."""
-        if self._silent < 16 or t.ask(WAKE)[0] != "none":
+        if self._silent < 16 or t.awake():
             return
         t.__exit__()
         gone = not self.elm.query("010C")
@@ -990,6 +1064,10 @@ class Survey:
 
     def _map_1a(self, t: Talker, req: int, mod: dict) -> None:
         """The identification codes outside 80-9F, which come first."""
+        if careful_with(f"{req:03X}") and vehicles.current().key in AIRBAG:
+            mod["notes"].append("only the usual identification codes (1A 80-9F): an airbag computer")
+            mod["done"]["1A"] = True
+            return
         if self._another_try(mod, "1A"):
             for i in [*range(0x80), *range(0xA0, 0x100)]:
                 if self._record(t, mod, "ident", f"1A{i:02X}") == "unsupported":
@@ -1078,6 +1156,8 @@ class Survey:
         if kind == "none" and self._silent < 4:
             kind, value = t.ask(request)  # one lost reply must not hide an item
         self._silent = self._silent + 1 if kind == "none" else 0
+        if self._silent:
+            self._gone_quiet(t, request)
         key = f"{request[:2]}:{request[2:]}"
         mod.setdefault("cut", {}).pop(key, None)
         if kind == "cut":
@@ -1217,6 +1297,7 @@ def coverage(state: dict) -> list[dict]:
 NOT_ASKED = ("Data behind a security code (service 27): wrong codes can lock a module.",
              "Programming sessions (service 10, 02 and 85), and anything that writes, resets or operates a part.",
              "The rest of a memory that can be read: only a sample of each 64 KB is taken.",
+             "Sessions, memory and unusual codes of an airbag computer, or of one that went quiet.",
              "Traffic between the modules: it does not reach the port on this car unless the listening above heard some.")
 
 
