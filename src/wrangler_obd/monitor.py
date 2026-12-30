@@ -51,6 +51,7 @@ from .pids import PIDS, to_imperial
 from .transport import TransportError
 
 SLOW_EVERY = 10      #: slow readings are read on every Nth pass
+LATER_TRIES = 20     #: a manufacturer reading that began with an impossible answer: given up after this many more
 EXTRAS_EVERY = 20    #: manufacturer extras: the usual pass interval (each one sets its own, ``Extra.every``)
 BUFFER = 40000       #: samples kept in memory for the dashboard
 CODE_CHECK_S = 30.0  #: how often the check engine light, code count and pending codes are read
@@ -220,6 +221,8 @@ class Monitor:
         self.faults = Faults()
         #: Six standard readings in one request, where the truck takes it.
         self.grouping = Grouping()
+        #: Manufacturer readings with only impossible answers so far, and how many more tries each gets.
+        self._later: dict[str, int] = {}
         self._woke: dict[int, float] = {}  #: when each module was last sent tester present
         #: The request that silenced the adapter: counted against it once the truck answers again.
         self._suspect: tuple[str, float, BaseException] | None = None
@@ -348,13 +351,15 @@ class Monitor:
         fast = [k for k in keys if k not in report.SLOW_PIDS]
         slow = [k for k in keys if k in report.SLOW_PIDS]
         self.phase = "reading"
-        manufacturer = extras.probe(self.elm, ask=self._ask)
+        later: list[str] = []
+        manufacturer = extras.probe(self.elm, ask=self._ask, later=later)
         # Save the one-shot data now, so a dropped connection later can't lose it.
         self.start_info = report.read_vehicle(self.elm, manufacturer, ask=self._ask)
         rpm = (self.start_info.get("snapshot") or {}).get("rpm")
         if rpm is not None and rpm.value > battery.RUNNING_RPM:
             self.engine_ran = True
-        answered = {x["key"] for x in manufacturer}
+        answered = {x["key"] for x in manufacturer} | set(later)
+        self._later = {k: LATER_TRIES for k in later if k not in {x["key"] for x in manufacturer}}
         found = [e for e in extras.active() if e.key in answered]
         self.catalog = [{"key": k, "name": PIDS[k].name, "unit": PIDS[k].unit} for k in keys]
         self.catalog += [{"key": f"x_{e.key}", "name": f"{e.name} (unconfirmed)", "unit": e.unit} for e in found]
@@ -416,7 +421,7 @@ class Monitor:
         """The manufacturer readings in ``found`` that answer. One that fails is noted and passed over."""
         values: dict[str, float] = {}
         now = self.clock()
-        found = [e for e in found if not self.faults.resting(f"x_{e.key}", now)]
+        found = [e for e in found if not self.faults.resting(f"x_{e.key}", now) and self._later.get(e.key, 1) > 0]
         for module, reply in extras.modules(found):
             todo = [e for e in found if (e.module, e.reply) == (module, reply)]
             while todo:
@@ -432,6 +437,9 @@ class Monitor:
                             value = e.decode(data) if data is not None else None
                             if value is not None:
                                 values[f"x_{e.key}"] = value
+                                self._later.pop(e.key, None)
+                            elif e.key in self._later:
+                                self._later[e.key] -= 1
                             self.faults.ok(f"x_{e.key}")
                 except ElmError as exc:
                     failed = exc

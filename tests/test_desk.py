@@ -274,6 +274,13 @@ def test_a_crank_that_never_gets_an_answer_back(tmp_path):
     assert mine["cranking"]["cranking_min_v"] == theirs["cranking"]["cranking_min_v"] < 10.8
 
 
+def test_a_time_rounded_to_the_other_second_is_no_difference():
+    at = "2026-12-30T01:24:{} (end of recording)"
+    assert compare._differences(at.format("50+00:00"), at.format("51+00:00")) == []
+    assert compare._differences(at.format("50+00:00"), at.format("52+00:00"))
+    assert compare._differences(at.format("50+00:00"), at.format("51+00:00").replace("end", "start"))
+
+
 def test_a_request_that_always_fails_is_named_and_the_rest_is_read(tmp_path):
     vehicle = KeyOnVehicle(start_at=2.5)
     lg = _key_on_logger(tmp_path, vehicle)

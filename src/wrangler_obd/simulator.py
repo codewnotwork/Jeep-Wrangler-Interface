@@ -241,6 +241,9 @@ class SimulatedTransport:
     def write(self, data: bytes) -> None:
         cmd = data.decode("ascii").strip().upper().replace(" ", "")
         reply = self._handle(cmd)
+        if len(cmd) % 2 and cmd[:2] in ("01", "1A", "21", "22") and "\r0:" in reply:
+            # Like the OBDLink on the Jeep: the last digit counts frames, not answers.
+            reply = "\r".join(reply.split("\r")[: 1 + int(cmd[-1], 16)])
         out = (cmd + "\r" if self.echo else "") + reply + "\r\r>"
         self._pending = out.encode("ascii")
 

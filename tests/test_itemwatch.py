@@ -52,6 +52,9 @@ class ScriptedElm:
             raise answer
         return answer
 
+    def query_one(self, module, request):
+        return self.query(request + "1")
+
     def command(self, cmd, timeout=None):
         self.commands.append(cmd)
         return "OK"

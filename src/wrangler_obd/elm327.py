@@ -246,10 +246,13 @@ class Elm327:
         self.protocol = ""
         self.protocol_code = ""  #: the ATDPN number ``connect`` found (6 on the JK)
         self._supported: set[int] | None = None
+        self.was_cut = False   #: part of the last ``query_one`` answer never came, even when asked again
+        self._long: set[str] = set()  #: "header request" of answers that take more than one frame (``query_one``)
         self._modules = 0  #: how many computers answered the first list request (two on the Trax)
         self._from: dict[str, int] = {}     #: by request: how many computers have answered it at once
         self._missing: dict[str, int] = {}  #: by request: times in a row that one of them didn't
         self._stop_requested = False
+        self._asked = ""  #: the module chosen with ``ecu``
         #: When True, PID reads tell the adapter to stop waiting after one
         #: reply instead of waiting out its timeout, which is much faster.
         self.fast = False
@@ -325,6 +328,26 @@ class Elm327:
         got = self._query(cmd, timeout)
         if got.cut and not cmd.startswith("04"):
             got = self._query(cmd, timeout)
+        return got.whole
+
+    def query_one(self, module: str, request: str) -> list[list[int]]:
+        """Ask one module for one item without waiting out the adapter's timeout.
+
+        "1" behind a request tells the adapter to stop after one frame, not one answer: of a longer
+        answer only the start arrives (on the Jeep 21 2D is 114 bytes, and 4 of them came). Such an
+        item is asked for again in full, and at once in full from then on."""
+        key = f"{module} {request}"
+        self.was_cut = False
+        if key not in self._long:
+            got = self._query(request + "1")
+            if not got.cut:
+                return got.whole
+            self._long.add(key)
+        for _ in range(2):
+            got = self._query(request)
+            if not got.cut:
+                break
+        self.was_cut = got.cut
         return got.whole
 
     def _query(self, cmd: str, timeout: float | None = None) -> _Parsed:
@@ -732,6 +755,7 @@ class Elm327:
         reply_cmd = self.command(f"ATSH{address:03X}")
         if "OK" not in reply_cmd:
             raise ElmError(f"adapter rejected the module address: {reply_cmd!r}")
+        self._asked = f"{address:03X}"
         try:
             if reply is not None:
                 answer = self.command(f"ATCRA{reply:03X}")
@@ -760,7 +784,7 @@ class Elm327:
         else:
             raise ValueError("service must be 0x21 or 0x22")
         want = list(bytes.fromhex(request[2:]))
-        for m in self.query(request + ("1" if self.fast else "")):
+        for m in self.query_one(self._asked, request) if self.fast else self.query(request):
             if m and m[0] == service + 0x40 and m[1:skip] == want:
                 return m[skip:]
         return None
