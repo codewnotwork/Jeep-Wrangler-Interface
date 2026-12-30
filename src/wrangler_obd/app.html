@@ -5,415 +5,247 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Wrangler Diagnostics</title>
 <style>
-  :root {
-    --bg: #f4f2ee; --card: #ffffff; --ink: #1f2328; --muted: #5d636b; --line: #dedad3;
-    --accent: #2f6b3a; --accent-ink: #ffffff; --accent-soft: #e4efe5;
-    --warn: #9a5b00; --warn-soft: #fbf0dc; --bad: #a23b2a; --bad-soft: #f8e3df;
-    --chip: #ece8e1; --mono: ui-monospace, "Cascadia Mono", Consolas, monospace;
-  }
-  @media (prefers-color-scheme: dark) {
-    :root {
-      --bg: #17191c; --card: #212428; --ink: #e8e6e3; --muted: #a2a7ad; --line: #34383d;
-      --accent: #5aa66a; --accent-ink: #0f1a11; --accent-soft: #23362a;
-      --warn: #e0a54a; --warn-soft: #3a2f1c; --bad: #e57a66; --bad-soft: #3d2520; --chip: #2d3135;
-    }
-  }
-  * { box-sizing: border-box; }
+  * { box-sizing: border-box; min-width: 0; }
   [hidden] { display: none !important; }
-  body { margin: 0; background: var(--bg); color: var(--ink);
-         font: 16px/1.5 "Segoe UI", system-ui, -apple-system, sans-serif; }
-  header { position: sticky; top: 0; z-index: 2; background: var(--card); border-bottom: 1px solid var(--line);
-           padding: 12px 20px; display: flex; flex-wrap: wrap; gap: 12px 24px; align-items: center; }
-  header h1 { font-size: 20px; margin: 0; letter-spacing: .2px; }
-  .pill { font-size: 14px; padding: 3px 10px; border-radius: 999px; background: var(--chip); color: var(--muted); }
-  .pill.on { background: var(--accent-soft); color: var(--accent); }
-  .gauges { display: flex; gap: 18px; margin-left: auto; font-variant-numeric: tabular-nums; }
-  .gauge { text-align: right; }
-  .gauge b { display: block; font-size: 20px; line-height: 1.1; }
-  .gauge span { font-size: 12px; color: var(--muted); text-transform: uppercase; letter-spacing: .5px; }
-  main { max-width: 1400px; margin: 0 auto; padding: 20px; display: grid; gap: 20px;
-         grid-template-columns: minmax(0, 1fr) minmax(0, 420px); align-items: start; }
-  @media (max-width: 900px) { main { grid-template-columns: 1fr; } .gauges { margin-left: 0; } }
-  .steps { display: grid; gap: 14px; }
-  .card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 16px 18px; }
-  .card h2 { font-size: 17px; margin: 0 0 4px; display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
-  .num { width: 26px; height: 26px; border-radius: 50%; background: var(--chip); display: inline-grid;
-         place-items: center; font-size: 14px; flex: none; }
-  .done .num { background: var(--accent); color: var(--accent-ink); }
-  .when { font-size: 13px; font-weight: 500; padding: 2px 9px; border-radius: 999px; background: var(--warn-soft); color: var(--warn); }
-  .card p { margin: 6px 0 10px; color: var(--muted); }
-  .row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
-  .sub { border-top: 1px solid var(--line); padding: 10px 0 0; margin-top: 10px; }
-  .sub:first-of-type { border-top: 0; margin-top: 4px; }
-  .sub .label { flex: 1 1 220px; }
-  .result { font-size: 14px; color: var(--accent); }
-  .result.none { color: var(--muted); }
-  button { font: inherit; border-radius: 8px; border: 1px solid var(--line); background: var(--chip); color: var(--ink);
-           padding: 8px 16px; cursor: pointer; }
-  button.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); font-weight: 600; }
+  body { --dark: #20302a; --on: #3d5a4e; --accent: #2d6a4f; --soft: #dcebe3; --two: #b4560f; --three: #5b4b9a;
+         --muted: #53605a; --line: #e5e9e7; --bad: #a2301f; margin: 0; background: #eef0ef; color: #1a211e;
+         color-scheme: light; font: 17px/1.45 "Segoe UI", system-ui, -apple-system, sans-serif; }
+  body.trax { --dark: #22304a; --on: #3c5480; --accent: #2b5ea8; --soft: #dfe8f6; }
+  button, input, select { font: inherit; color: inherit; }
+  button, select, input:not([type=checkbox]) { min-height: 44px; padding: 0 16px; border: 1px solid #c3cbc7; border-radius: 8px; background: #fff; }
+  select { max-width: 100%; }
+  button { cursor: pointer; }
+  button:disabled { opacity: .5; cursor: not-allowed; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
   button.danger { background: var(--bad); border-color: var(--bad); color: #fff; font-weight: 600; }
-  button:disabled { opacity: .45; cursor: not-allowed; }
-  button.link { background: none; border: 0; padding: 0; color: var(--accent); text-decoration: underline; }
-  select, input { font: inherit; padding: 7px 10px; border-radius: 8px; border: 1px solid var(--line);
-                  background: var(--card); color: var(--ink); min-width: 0; }
-  input.notes { flex: 1 1 240px; }
-  input.inch { width: 5.5em; }
-  details.settings { margin-top: 2px; font-size: 14px; color: var(--muted); }
-  details.settings summary { cursor: pointer; }
-  details.settings .row { margin-top: 8px; color: var(--ink); }
-  details.settings p { margin: 8px 0 0; }
-  .vehicle { font-size: 14px; color: var(--muted); margin-top: 8px; }
-  .vehicle b { color: var(--ink); font-weight: 600; }
-  .error { color: var(--bad); font-size: 14px; margin-top: 8px; }
-  main aside { position: sticky; top: 84px; }
-  @media (max-width: 900px) { aside { position: static; } }
-  .bar { height: 10px; border-radius: 999px; background: var(--chip); overflow: hidden; margin: 10px 0 6px; }
-  .bar > div { height: 100%; background: var(--accent); width: 0; transition: width .6s linear; }
-  .bar.unknown > div { width: 30%; animation: slide 1.4s ease-in-out infinite; }
-  @keyframes slide { 0% { margin-left: -30%; } 100% { margin-left: 100%; } }
-  .times { display: flex; justify-content: space-between; font-size: 14px; color: var(--muted); font-variant-numeric: tabular-nums; }
-  pre.log { background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; margin: 12px 0 0;
-            font: 13px/1.45 var(--mono); white-space: pre-wrap; word-break: break-word; max-height: 420px; overflow: auto; }
-
-  .top { max-width: 1400px; margin: 0 auto; padding: 20px 20px 0; }
-  .tabs { display: flex; gap: 4px; margin-top: 16px; border-bottom: 1px solid var(--line); }
-  .tab { border: 0; background: none; border-radius: 8px 8px 0 0; padding: 10px 18px; color: var(--muted); font-weight: 600;
-         border-bottom: 3px solid transparent; }
-  .tab.on { color: var(--ink); border-bottom-color: var(--accent); }
-  .dash { max-width: 1400px; margin: 0 auto; padding: 20px; display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; }
-  .controls { display: grid; gap: 12px; }
-  .dashgrid { display: grid; gap: 16px; grid-template-columns: minmax(0, 1fr) minmax(0, 360px); align-items: start; }
-  @media (max-width: 1000px) { .dashgrid { grid-template-columns: minmax(0, 1fr); } }
-  .tiles { display: grid; gap: 12px; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); }
-  .tile { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 12px 14px 8px;
-          position: relative; cursor: grab; min-width: 0; }
-  .tile.dragging { opacity: .4; }
-  .tile.over { outline: 2px dashed var(--accent); outline-offset: 2px; }
-  .tile .name { font-size: 13px; color: var(--muted); padding-right: 22px; line-height: 1.3; min-height: 34px; }
-  .tile .value { font-size: 30px; font-weight: 600; line-height: 1.15; font-variant-numeric: tabular-nums; }
-  .tile .value small { font-size: 14px; font-weight: 500; color: var(--muted); margin-left: 4px; }
-  .tile .range { font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
-  .tile .x { position: absolute; top: 6px; right: 6px; border: 0; background: none; color: var(--muted);
-             padding: 2px 7px; font-size: 18px; line-height: 1; border-radius: 6px; }
-  .tile .x:hover { background: var(--chip); color: var(--ink); }
-  .tile svg { display: block; width: 100%; height: 56px; margin-top: 6px; overflow: visible; }
-  .tile .line { fill: none; stroke: var(--series); stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; vector-effect: non-scaling-stroke; }
-  .tile .mark { stroke: var(--muted); stroke-width: 1; stroke-dasharray: 3 3; vector-effect: non-scaling-stroke; }
-  .tile .cross { stroke: var(--ink); stroke-width: 1; vector-effect: non-scaling-stroke; }
-  .tile .tip { position: absolute; bottom: 68px; transform: translateX(-50%); background: var(--ink); color: var(--bg);
-               font-size: 12px; padding: 3px 8px; border-radius: 6px; white-space: nowrap; pointer-events: none; z-index: 1; }
-  :root { --series: #2a78d6; }
-  @media (prefers-color-scheme: dark) { :root { --series: #3987e5; } }
-  .history .charts { display: grid; gap: 12px; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); margin-top: 10px; }
-  .hchart { border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px 6px; position: relative; min-width: 0; }
-  .hchart .name { font-size: 13px; color: var(--muted); line-height: 1.3; }
-  .hchart .value { font-size: 22px; font-weight: 600; font-variant-numeric: tabular-nums; }
-  .hchart .value small { font-size: 13px; font-weight: 500; color: var(--muted); margin-left: 4px; }
-  .hchart .legend { font-size: 12px; color: var(--muted); display: flex; gap: 12px; }
-  .hchart .legend i { display: inline-block; width: 10px; height: 10px; border-radius: 50%; margin-right: 4px; vertical-align: -1px; }
-  .hchart svg { display: block; width: 100%; height: 90px; margin-top: 4px; overflow: visible; }
-  .hchart .grid { stroke: var(--line); stroke-width: 1; vector-effect: non-scaling-stroke; }
-  .hchart .axis { font-size: 11px; color: var(--muted); display: flex; justify-content: space-between; font-variant-numeric: tabular-nums; }
-  .hchart .tip { position: absolute; top: 4px; right: 8px; background: var(--ink); color: var(--bg); font-size: 12px;
-                 padding: 3px 8px; border-radius: 6px; pointer-events: none; max-width: 90%; }
-  .history table { border-collapse: collapse; font-size: 13px; margin-top: 8px; font-variant-numeric: tabular-nums; }
-  .history th, .history td { padding: 4px 10px; border-bottom: 1px solid var(--line); text-align: right; white-space: nowrap; }
-  .history th:first-child, .history td:first-child, .history .note { text-align: left; }
-  .history td.note { white-space: normal; color: var(--muted); min-width: 160px; }
-  .history .tablewrap { overflow-x: auto; }
-  .history h3 { font-size: 15px; margin: 18px 0 6px; }
-  .history #rep-table td, .history #rep-table th { text-align: left; }
-  .history #rep-table td:last-child { white-space: normal; }
-  .repair-form { display: flex; flex-wrap: wrap; gap: 10px; align-items: flex-end; margin-bottom: 6px; }
-  .repair-form label { display: flex; flex-direction: column; gap: 4px; font-size: 13px; color: var(--muted); }
-  .repair-form label.wide { flex: 1 1 260px; }
-  .repair-form input { width: 100%; }
-  .repair-form #rep-odo { width: 130px; }
-  input.drivenote { width: 100%; min-width: 200px; font-size: 13px; padding: 6px 8px; }
-  input.drivenote.failed { border-color: var(--bad); }
-  :root { --series-2: #eb6834; }
-  @media (prefers-color-scheme: dark) { :root { --series-2: #d95926; } }
-  .causes h2 { margin-bottom: 8px; }
-  .cause { border-top: 1px solid var(--line); padding: 12px 0; color: var(--ink); }
-  .cause:first-child { border-top: 0; padding-top: 0; }
-  .cause h3 { font-size: 15px; margin: 0 0 6px; }
-  .cause ul { margin: 0 0 6px; padding-left: 18px; font-size: 14px; color: var(--muted); }
-  .empty { grid-column: 1 / -1; padding: 30px; text-align: center; color: var(--muted); border: 1px dashed var(--line); border-radius: 12px; }
-  .muted { color: var(--muted); }
-  .ok { color: var(--accent); } .bad { color: var(--bad); }
-  footer { max-width: 1180px; margin: 0 auto; padding: 0 20px 30px; font-size: 14px; color: var(--muted);
-           display: flex; gap: 16px; flex-wrap: wrap; }
-  .pi { max-width: 1100px; margin: 0 auto; padding: 20px; display: grid; gap: 16px; }
-  .pi .fields { display: grid; gap: 10px; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); margin: 10px 0; }
-  .pi .fields label { display: grid; gap: 4px; font-size: 14px; color: var(--muted); }
-  .pi table { width: 100%; border-collapse: collapse; font-size: 14px; }
-  .pi td, .pi th { text-align: left; padding: 8px 6px; border-top: 1px solid var(--line); }
-  .pi th { color: var(--muted); font-weight: 600; border-top: 0; }
-  .pi ol { margin: 6px 0 10px; padding-left: 22px; color: var(--muted); }
-  .dot { display: inline-block; width: 10px; height: 10px; border-radius: 50%; background: var(--muted); margin-right: 6px; }
-  .dot.on { background: var(--accent); }
-  .pi h3 { font-size: 15px; margin: 16px 0 4px; }
-  .pi code { font-size: 13px; }
-  .pi .tablewrap { overflow-x: auto; }
+  button.link { min-height: 0; padding: 2px 0; background: none; border: 0; color: var(--accent); text-decoration: underline; }
+  button:focus-visible, summary:focus-visible, input:focus-visible, select:focus-visible, circle:focus-visible { outline: 3px solid #e08a00; outline-offset: 2px; }
+  #app { display: flex; flex-wrap: wrap; min-height: 100vh; }
+  nav { background: var(--dark); color: #fff; flex: 1 0 210px; max-width: 240px; padding: 24px 14px; display: flex; flex-direction: column; gap: 4px; }
+  nav h1 { font-size: 20px; line-height: 1.3; margin: 0; padding: 0 14px 16px; }
+  nav button { background: none; border: 0; color: #fff; font-size: 18px; text-align: left; min-height: 50px; }
+  nav button[aria-current=page] { background: var(--on); font-weight: 600; }
+  nav .foot { margin-top: auto; padding: 14px; font-size: 15px; }
+  nav .foot p { margin: 6px 0 0; }
+  main { flex: 999 1 560px; padding: 28px 36px 48px; max-width: 1240px; }
+  h2 { margin: 0 0 18px; font-size: 32px; line-height: 1.1; }
+  h3 { margin: 0 0 8px; font-size: 19px; }
+  .card { background: #fff; border-radius: 12px; padding: 18px 24px; margin-bottom: 16px; }
+  .card.list { padding-block: 6px; }
+  .muted { color: var(--muted); } .ok { color: var(--accent); } .bad, .error { color: var(--bad); }
+  .error:empty { display: none; }
+  .row { display: flex; flex-wrap: wrap; gap: 10px 14px; align-items: center; }
+  label.row { gap: 8px; }
+  input[type=checkbox] { width: 20px; height: 20px; accent-color: var(--accent); }
+  .drive { display: flex; flex-wrap: wrap; gap: 4px 22px; align-items: center; padding: 10px 0; border-top: 1px solid var(--line); }
+  .drive:first-child { border: 0; }
+  .drive .time { flex: 0 0 92px; font-weight: 700; } .drive .what { flex: 1 1 220px; } .drive .mpg { flex: 0 0 112px; font-size: 21px; font-weight: 700; }
+  .drive .mpg small { font-size: 15px; font-weight: 400; }
+  .drive .note { flex: 1 1 100%; } .drive .note input { flex: 1 1 260px; }
+  .seg { display: flex; flex-wrap: wrap; gap: 6px; }
+  .seg button[aria-pressed=true] { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
+  #charts { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(400px, 100%), 1fr)); gap: 16px; }
+  #charts .card { margin: 0; } #charts svg { display: block; width: 100%; height: 210px; } #charts p { margin: 4px 0 0; }
+  .key i { display: inline-block; width: 18px; height: 4px; vertical-align: 4px; margin-right: 6px; }
+  circle { cursor: pointer; }
+  #pick { position: sticky; bottom: 0; background: var(--dark); color: #fff; border-radius: 12px; padding: 14px 20px; margin-top: 16px; }
+  #pick span { flex: 1 1 300px; } #pick button { color: #1a211e; }
+  dl { margin: 0; display: grid; grid-template-columns: repeat(auto-fit, minmax(min(230px, 100%), 1fr)); gap: 22px; }
+  dt { color: var(--muted); } dd { margin: 2px 0 0; font-size: 22px; font-weight: 600; } dd small { display: block; font-size: 15px; font-weight: 400; color: var(--muted); }
+  .meter { display: block; height: 12px; max-width: 180px; border-radius: 6px; background: #dde2df; overflow: hidden; margin: 6px 0 4px; }
+  .meter i { display: block; height: 100%; background: var(--accent); }
+  details { border-top: 1px solid var(--line); } details:first-of-type { border: 0; }
+  summary { display: flex; gap: 16px; align-items: center; cursor: pointer; list-style: none; padding: 12px 0; min-height: 56px; }
+  summary::-webkit-details-marker { display: none; }
+  summary > span:first-child { flex: 1; } summary b { display: block; font-size: 18px; } summary small { font-size: 16px; color: var(--muted); }
+  summary em { font-style: normal; text-align: right; overflow-wrap: anywhere; }
+  summary::after { content: "\25BE"; font-size: 20px; } details[open] > summary::after { content: "\25B4"; }
+  .body { padding: 0 0 18px; } .body > * { margin: 0 0 14px; } .body > :last-child { margin-bottom: 0; } .body p { max-width: 75ch; }
+  .fields { display: flex; flex-wrap: wrap; gap: 12px 16px; align-items: end; }
+  .fields label { display: grid; gap: 4px; font-size: 15px; } .fields .wide { flex: 1 1 260px; } .short { width: 130px; }
+  .scroll { overflow-x: auto; }
+  table { border-collapse: collapse; width: 100%; }
+  th, td { text-align: left; padding: 8px 18px 8px 0; border-top: 1px solid var(--line); } thead th { border: 0; color: var(--muted); font-weight: 600; }
+  #by-trip table { min-width: 700px; } #by-trip .meter { width: 150px; } #by-trip b { font-size: 22px; }
+  .dive table { max-width: 760px; } .dive svg { display: block; width: 100%; max-width: 620px; height: auto; }
+  pre { background: #f4f6f5; border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; font: 14px/1.45 Consolas, ui-monospace, monospace; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 420px; overflow: auto; }
+  #dec-tables h3 { margin-top: 14px; font-size: 16px; } #dec-tables table { font-size: 15px; }
+  #readings { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 0 28px; }
+  #readings div { display: flex; justify-content: space-between; gap: 12px; padding: 6px 0; border-top: 1px solid var(--line); font-variant-numeric: tabular-nums; }
+  #readings { margin-bottom: 16px; }
+  #readings b { flex: none; }
+  @media (max-width: 640px) { nav { max-width: none; flex: 1 1 100%; } main { padding: 20px 16px; } }
 </style>
 </head>
 <body>
-<header>
+<div id="app">
+<nav aria-label="Pages">
   <h1 id="app-title">Wrangler Diagnostics</h1>
-  <span id="conn" class="pill">Not connected</span>
-  <div class="gauges" id="gauges" hidden>
-    <div class="gauge"><b id="g-rpm">–</b><span>RPM</span></div>
-    <div class="gauge"><b id="g-ect">–</b><span>Coolant °F</span></div>
-    <div class="gauge"><b id="g-spd">–</b><span>mph</span></div>
-    <div class="gauge"><b id="g-v">–</b><span>Volts</span></div>
+  <button data-page="drives">Drives</button>
+  <button data-page="trends">Trends</button>
+  <button data-page="dive">Deeper Dive</button>
+  <button data-page="repairs">Repairs</button>
+  <button data-page="pi">The Pi</button>
+  <button data-page="settings">Settings</button>
+  <div class="foot"><p id="foot-pi"></p><p id="foot-busy"></p></div>
+</nav>
+<main>
+<div class="card error" id="stopped" role="alert" hidden>The app has stopped. Close this tab and open the app again.</div>
+<div class="card ok" id="updated-banner" hidden></div>
+
+<section id="page-drives" hidden>
+  <h2>Drives</h2>
+  <div id="drive-list"><p class="muted">Loading…</p></div>
+  <button id="older" hidden>Show older drives</button>
+</section>
+
+<section id="page-trends" hidden>
+  <h2>Trends</h2>
+  <div class="card" id="no-trends" hidden>No drives to compare yet. Each drive of two minutes or more adds a point here.</div>
+  <div id="trends">
+    <div class="card">
+      <div class="row seg" id="groups" role="group" aria-label="What to show"></div>
+      <div class="row" style="margin-top:14px">
+        <label class="row">Trip length <select id="trip"></select></label>
+        <label class="row">Engine at start <select id="start"><option>All</option><option>Cold</option><option>Warm</option></select></label>
+        <label class="row">Compare before and after <select id="repair"></select></label>
+      </div>
+      <p class="muted" id="trend-note" style="margin:12px 0 0"></p>
+    </div>
+    <div class="card" id="by-trip"></div>
+    <div id="charts"></div>
+    <p class="muted" id="no-readings"></p>
+    <div id="pick" class="row" hidden></div>
   </div>
-</header>
+</section>
 
-<div class="top">
-    <section class="card" id="step-connect">
-      <h2>Connect to the truck <span class="when">Key on</span></h2>
-      <p id="connect-hint">Plug the OBDLink into the port under the dash (left of the steering column) and into this laptop, then turn the key to ON.</p>
-      <div class="row">
-        <select id="port"></select>
-        <button id="refresh">Refresh list</button>
-        <button id="connect" class="primary">Connect</button>
-        <button id="disconnect" hidden>Disconnect</button>
-      </div>
-      <div class="vehicle" id="vehicle"></div>
-      <div class="error" id="connect-err"></div>
-    </section>
-  <nav class="tabs" role="tablist">
-    <button role="tab" id="tab-dash" class="tab on" data-tab="dash">Dashboard</button>
-    <button role="tab" id="tab-steps" class="tab" data-tab="steps">Guided steps</button>
-    <button role="tab" id="tab-pi" class="tab" data-tab="pi">In-Jeep logger</button>
-  </nav>
-</div>
+<section id="page-dive" hidden>
+  <h2>Deeper Dive</h2>
+  <div id="dive"></div>
+</section>
 
-<div id="panel-dash" class="dash">
-  <div class="card ok" id="updated-banner" hidden></div>
-  <section class="card controls">
-    <div class="row">
-      <button class="primary" id="mon-start">Start monitoring</button>
-      <button class="danger" id="mon-stop" hidden>Stop and save</button>
-      <span id="mon-status" class="muted">Records every reading the truck supports. Connect first.</span>
-    </div>
-    <div class="row">
-      <input class="notes" id="mon-notes" maxlength="2000" aria-label="Notes for this recording"
-             placeholder="Notes (optional): stereo on, A/C on, route, weather. Saved with the report.">
-    </div>
-    <details class="settings">
-      <summary>Tire size: <span id="tire-summary">loading…</span></summary>
-      <div class="row">
-        <label>Tires on the truck <input class="inch" id="tire-in" type="number" step="0.1" min="20" max="50"> in</label>
-        <label>Size the truck is set for <input class="inch" id="pcm-tire-in" type="number" step="0.1" min="20" max="50"> in</label>
-        <button id="tire-save">Save</button>
-        <span id="tire-msg"></span>
-      </div>
-      <p>Leave both boxes the same if your tires are the size the truck came with or close to it (your
-        255/70R18s are the factory size, 32.1 in). Change them only for a clearly different size, for example
-        35s on a truck still set for stock tires, or if the speedometer reads differently from a GPS. The speed tile, distance and mpg use the
-        correction; log.csv keeps the truck's own numbers.</p>
-    </details>
-    <details class="settings">
-      <summary>App version: <span id="ver-summary">checking…</span></summary>
-      <div class="row">
-        <label><input type="checkbox" id="auto-update"> Update automatically (when the app starts, and once a day in the background)</label>
-        <button id="update-now">Check for updates now</button>
-        <span id="update-msg"></span>
-      </div>
-      <p id="bg-update"></p>
-      <p>Updates come from GitHub and need an internet connection. Without one (in the truck, for example) the
-        app starts as usual. The daily check is done by the drive receiver, for both cars, while no drive is arriving
-        and no app is open; it keeps the version before, and puts it back if the new one won't run. Your recordings and settings in Documents\jeep-data are never changed.</p>
-    </details>
-    <div class="row" id="mon-tools" hidden>
-      <input class="notes" id="marker-text" placeholder="Marker: what did you just change? (e.g. unplugged purge valve)" maxlength="200">
-      <button id="marker-add">Add marker</button>
-      <label>Show last
-        <select id="window"><option value="60">1 min</option><option value="300" selected>5 min</option><option value="900">15 min</option><option value="3600">60 min</option></select>
-      </label>
-    </div>
-    <div class="row">
-      <select id="tile-pick" aria-label="Reading to add"></select>
-      <button id="tile-add">Add tile</button>
-      <button id="tile-all">Show all</button>
-      <button id="tile-reset">Reset tiles</button>
-      <span class="muted" id="tile-hint">Drag a tile to move it. Use × to remove it.</span>
-    </div>
-    <div class="row" id="mon-saved" hidden>
-      <span class="ok" id="mon-saved-text"></span>
-      <button id="mon-view">View report for an LLM</button>
-      <button id="mon-open">Open folder</button>
-    </div>
-  </section>
-
-  <div class="dashgrid">
-    <div class="tiles" id="tiles"></div>
-    <aside class="card causes" id="causes">
-      <h2>Trouble codes during this recording</h2>
-      <div id="causes-body" class="muted">Start monitoring. The check engine light, the stored code count and the
-        pending codes are read every 30 seconds; any change is saved with the codes and the freeze frame.</div>
-    </aside>
-  </div>
-
-  <section class="card history" id="history">
-    <h2>Drive history</h2>
-    <p id="hist-note">Each saved recording becomes one point, so the same commute can be compared from week to week.
-      Miles per gallon comes from the fuel the engine computer says it injects, with nothing added or taken off. Drives
-      without that reading (older ones) show an air flow estimate instead.</p>
-    <div class="charts" id="hist-charts"></div>
-    <details class="settings">
-      <summary>Show as a table, with your notes</summary>
-      <div class="tablewrap"><table id="hist-table"></table></div>
-      <p class="muted">Notes are saved in the drive's folder when you leave the box. Every drive, with these numbers and
-        your notes, is also in <code>all-drives.csv</code> in the data folder.</p>
-    </details>
-    <h3>Repair log</h3>
-    <div class="repair-form">
-      <label>Date <input type="date" id="rep-date"></label>
-      <label>Odometer, miles <input type="text" inputmode="numeric" id="rep-odo" maxlength="12" placeholder="optional"></label>
-      <label class="wide">What was done <input type="text" id="rep-work" maxlength="2000" placeholder="e.g. replaced the alternator and the positive battery clamp"></label>
-      <button id="rep-add">Add</button>
-    </div>
-    <div id="rep-msg" class="muted" role="status"></div>
-    <div class="tablewrap"><table id="rep-table"></table></div>
-  </section>
-</div>
-
-<main id="panel-steps" hidden>
-  <div class="steps">
-    <section class="card" id="step-pedal">
-      <h2><span class="num">1</span>Pedal map <span class="when">Key on, engine off</span></h2>
-      <p>Takes 45 seconds. After pressing Start, slowly press the gas pedal to the floor and let it back up, about 10 seconds each way, until the time runs out. If the truck doesn't report the pedal, that's fine: skip to step 2.</p>
-      <div class="row"><button class="primary" data-step="pedal">Start pedal map</button><span class="result" data-result="pedal"></span></div>
-    </section>
-
-    <section class="card" id="step-drive">
-      <h2><span class="num">2</span>Record a drive <span class="when">Start the engine first</span></h2>
-      <p>Start the engine, press Start, then drive. Include a few minutes of idling, some town driving and some steady highway. Don't look at the laptop while driving: it stops on its own.</p>
-      <div class="row">
-        <label>Length <select id="minutes"><option>15</option><option selected>30</option><option>45</option><option>60</option></select> min</label>
-        <input class="notes" id="drive-notes" placeholder="Notes (optional): route, weather, anything you noticed">
-      </div>
-      <div class="row" style="margin-top:10px"><button class="primary" data-step="drive">Start recording</button><span class="result" data-result="drive"></span></div>
-    </section>
-
-    <section class="card" id="step-idle">
-      <h2><span class="num">3</span>Idle checks <span class="when">Engine warm, parked</span></h2>
-      <p>Right after the drive. Each one takes 3 minutes. Set the truck up as described, press Start, and keep your feet off the gas.</p>
-      <div class="sub row"><span class="label"><b>A.</b> In Park, A/C off, stereo off</span><span class="result" data-result="idle-1"></span><button class="primary" data-step="idle-1">Start</button></div>
-      <div class="sub row"><span class="label"><b>B.</b> In Drive, foot firmly on the brake</span><span class="result" data-result="idle-2"></span><button class="primary" data-step="idle-2">Start</button></div>
-      <div class="sub row"><span class="label"><b>C.</b> In Park, A/C on</span><span class="result" data-result="idle-3"></span><button class="primary" data-step="idle-3">Start</button></div>
-      <div class="sub row"><span class="label"><b>D.</b> In Park, stereo on loud</span><span class="result" data-result="idle-4"></span><button class="primary" data-step="idle-4">Start</button></div>
-    </section>
-
-    <section class="card" id="step-trans">
-      <h2><span class="num">4</span>Transmission temperature <span class="when">Key on, engine off</span></h2>
-      <p id="trans-text">Do the drive first. The drive report tries to read transmission temperature directly.</p>
-      <div id="trans-scans" hidden>
-        <div class="sub row"><span class="label"><b>Hot scan:</b> right after a drive, engine off, key on. About 1 to 2 minutes.</span><span class="result" data-result="scan-hot"></span><button class="primary" data-step="scan-hot">Start</button></div>
-        <div class="sub row"><span class="label"><b>Cold scan:</b> the next morning before driving, engine off, key on.</span><span class="result" data-result="scan-cold"></span><button class="primary" data-step="scan-cold">Start</button></div>
-      </div>
-    </section>
-
-    <section class="card" id="step-send">
-      <h2><span class="num">5</span>Send the results</h2>
-      <p>Makes one ZIP file of everything recorded and opens its folder. Attach that file in the Claude thread.</p>
-      <div class="row"><button class="primary" id="zip">Make ZIP to send</button><button id="open">Open data folder</button><span class="result" id="zip-result"></span></div>
-    </section>
-  </div>
-
-  <aside class="card" id="activity">
-    <h2 id="job-title">Activity</h2>
-    <div id="job-idle" class="muted">Nothing running. Pick a step on the left.</div>
-    <div id="job-box" hidden>
-      <div class="bar" id="bar"><div></div></div>
-      <div class="times"><span id="elapsed"></span><span id="remaining"></span></div>
-      <div class="row" style="margin-top:10px">
-        <button class="danger" id="stop">Stop</button>
-        <button id="job-open" hidden>Open folder</button>
-        <button id="job-view" hidden>View report</button>
-      </div>
-      <pre class="log" id="log"></pre>
-    </div>
-  </aside>
-</main>
-
-<div id="panel-pi" class="pi" hidden>
-  <section class="card">
-    <h2>Drive receiver on this PC</h2>
-    <p>Accepts drives from the Pi over your home WiFi. It runs quietly in the background, so this app doesn't need to be open.</p>
-    <div class="row"><span id="rcv-status"><span class="dot"></span>Checking…</span><button id="rcv-start" hidden>Start it now</button></div>
-    <div class="row" style="margin-top:8px" id="rcv-auto-row"><label><input type="checkbox" id="rcv-auto"> Start the receiver when Windows starts</label></div>
-    <div class="muted" id="rcv-update" style="margin-top:8px"></div>
-    <p style="margin-top:10px">If Windows asks whether to allow Python on your network, click <b>Allow</b> (private networks). That lets the Pi reach this PC.</p>
-  </section>
-
-  <section class="card">
-    <h2><span>The Pi in the <span class="car">Jeep</span></span></h2>
-    <div id="pi-status" class="muted">The Pi hasn't checked in yet. It does whenever it's on and your home WiFi is in range.</div>
-    <h3 style="margin-top:14px">Data survey</h3>
-    <p class="muted" id="sv-text">Asks the <span class="car">Jeep</span> for every data address there is, while it idles in Park. It can take more than one idle: it carries on where it stopped. Press the
-      button while the Pi is on at home, wait for "Ready", then start the <span class="car">Jeep</span> in the driveway and let it idle. The
-      survey stops by itself when the mapping is done or the <span class="car">Jeep</span> moves; that idle is not recorded as a normal drive. Near the end it opens each
-      computer's extended diagnostic session for a few seconds at a time, as a scan tool does. It never writes, resets or clears anything.</p>
-    <div class="row"><button id="sv-arm">Run the survey at the next idle</button><button id="sv-cancel" hidden>Cancel</button>
-      <span id="sv-state" class="muted"></span></div>
-  </section>
-
-  <section class="card">
-    <h2>Set up the Pi</h2>
-    <ol>
-      <li>Prepare the SD card with <b>Raspberry Pi Imager</b> as described in the setup guide (name <b id="pi-name-hint">wrangler-pi</b>, your WiFi, SSH turned on).</li>
-      <li>Put the card in the Pi and power it from any USB charger here at home. Wait 3 minutes.</li>
-      <li>Fill in the user name and password you chose in Imager, then press Install. It takes 5 to 15 minutes, and the Pi restarts at the end.</li>
-    </ol>
+<section id="page-repairs" hidden>
+  <h2>Repairs</h2>
+  <div class="card">
     <div class="fields">
-      <label>Pi's name <input id="pi-host" value="wrangler-pi.local"></label>
-      <label>User name <input id="pi-user" autocomplete="off"></label>
-      <label>Password <input id="pi-pass" type="password" autocomplete="off"></label>
-      <label title="Fill this in on a PC that sleeps between drives (with Wake-on-LAN turned on). The Pi then wakes it when it has drives to send. Leave it empty if this PC stays on.">Wake this PC (network card address) <input id="pi-wake" placeholder="A1-B2-C3-D4-E5-F6" autocomplete="off"></label>
-      <label>Power board <select id="pi-power"><option value="lifepo4wered">LiFePO4wered/Pi+</option><option value="none">None (just a USB charger)</option></select></label>
+      <label>Date <input type="date" id="rep-date"></label>
+      <label>Odometer, miles <input class="short" type="text" inputmode="numeric" id="rep-odo" maxlength="12"></label>
+      <label class="wide">What was done <input type="text" id="rep-work" maxlength="2000"></label>
+      <button class="primary" id="rep-add">Add</button>
     </div>
-    <div class="muted" id="pi-wake-hint" hidden>This PC's network card address is <b id="pi-wake-mac"></b>. <a href="#" id="pi-wake-use">Use it</a> if this PC sleeps and should be woken by the Pi.</div>
-    <div class="row"><button class="primary" id="pi-install">Install on Pi</button><span class="muted">Run it again any time to update the Pi to this app's version.</span></div>
-    <div class="error" id="pi-err"></div>
-    <div id="pi-job" hidden>
-      <div class="times" style="margin-top:10px"><span id="pi-job-state"></span> <button id="pi-stop" hidden>Stop the install</button></div>
-      <pre class="log" id="pi-log"></pre>
-    </div>
-  </section>
+    <div class="error" id="rep-err" role="alert"></div>
+  </div>
+  <div class="card list" id="rep-list"></div>
+  <button id="rep-open" hidden>Change or remove a repair</button>
+</section>
 
-  <section class="card">
-    <h2>Drives from the Pi</h2>
-    <div id="pi-drives" class="muted">None yet.</div>
-  </section>
+<section id="page-pi" hidden>
+  <h2>The Pi</h2>
+  <div class="card" id="pi-problems" hidden></div>
+  <div class="card"><dl id="pi-facts"></dl></div>
+  <div class="error" id="pi-err" role="alert"></div>
+  <div class="card list">
+    <details><summary><span><b>Drive receiver</b><small>Lets this PC accept drives from the <span class="car">Jeep</span>'s Pi. Leave it on.</small></span><em id="rcv-short"></em></summary>
+      <div class="body">
+        <div id="rcv-status"></div>
+        <div class="row"><button id="rcv-start" hidden>Start it now</button></div>
+        <div id="rcv-auto-row"><label class="row"><input type="checkbox" id="rcv-auto"> Start when Windows starts</label></div>
+        <p>If Windows asks whether to allow Python on your network, choose <b>Allow</b> for private networks. The Pi needs it to reach this PC.</p>
+        <p class="muted" id="rcv-update"></p>
+      </div></details>
+    <details><summary><span><b>Data survey</b><small>Asks the <span class="car">Jeep</span> once for every reading it has, to find new ones to record.</small></span><em id="sv-short"></em></summary>
+      <div class="body">
+        <p>Turn this on while the Pi is on at home and wait for "Ready". Then start the <span class="car">Jeep</span> in the driveway and let it idle in Park.
+          It may take more than one idle, and it carries on where it stopped. It stops by itself when it is done or the <span class="car">Jeep</span> moves.
+          That idle is not saved as a normal drive.</p>
+        <p class="muted">Near the end it opens each computer's extended diagnostic session for a few seconds at a time, as a scan tool does. It never writes, resets or clears anything.</p>
+        <div class="row"><button id="sv-arm">Run at the next idle</button><button id="sv-cancel" hidden>Cancel</button><span id="sv-state" class="muted" role="status"></span></div>
+      </div></details>
+    <details id="install"><summary><span><b>Install the logger on a Pi</b><small>Only for a new Pi, a new memory card, or when this page asks for it.</small></span><em id="install-short"></em></summary>
+      <div class="body">
+        <p>Takes 5 to 15 minutes. It keeps the drives already on the Pi, and the Pi restarts at the end.</p>
+        <p class="muted">For a new card: prepare it with Raspberry Pi Imager as in the setup guide (name <b id="pi-name-hint">wrangler-pi</b>, your WiFi, SSH turned on).
+          Put it in the Pi, power the Pi here at home, and wait 3 minutes.</p>
+        <div class="fields">
+          <label>Pi name or address <input id="pi-host" value="wrangler-pi.local"></label>
+          <label>User name <input id="pi-user" autocomplete="off"></label>
+          <label>Password <input id="pi-pass" type="password" autocomplete="off"></label>
+          <label>Power board <select id="pi-power"><option value="lifepo4wered">LiFePO4wered/Pi+</option><option value="none">None (just a USB charger)</option></select></label>
+          <label>Wake this PC (optional) <input id="pi-wake" placeholder="A1-B2-C3-D4-E5-F6" autocomplete="off"></label>
+        </div>
+        <p class="muted" id="pi-wake-hint" hidden>If this PC sleeps, the Pi can wake it to send drives. This PC's address is <b id="pi-wake-mac"></b>. <button class="link" id="pi-wake-use">Use it</button></p>
+        <div class="row"><button class="primary" id="pi-install">Install on Pi</button></div>
+        <div id="pi-job" hidden>
+          <div class="row"><span id="pi-job-state" role="status"></span><button id="pi-stop" hidden>Stop the install</button></div>
+          <pre id="pi-log"></pre>
+        </div>
+      </div></details>
+  </div>
+</section>
 
-  <section class="card" id="decoder">
-    <h2>Hidden engine data</h2>
-    <p>On every drive the Pi also reads a few of the engine computer's 1,800 unlabeled items, next to the normal
-      readings. The decoder is a separate step that runs only when you press the button: it fits each item against
-      the known readings and lists the numbers (which reading, the formula, how close the fit is, how many samples).
-      It does not label anything.</p>
-    <div id="dec-summary" class="muted">No drives with hidden items yet. They start with the first drive after the
-      next Install on Pi.</div>
-    <div id="dec-tables" class="tablewrap"></div>
-    <div class="row" style="margin-top:10px"><button id="dec-run">Run the decoder</button>
-      <button class="link" id="dec-view" hidden>Full report</button><span id="dec-msg" class="muted"></span></div>
-  </section>
+<section id="page-settings" hidden>
+  <h2>Settings</h2>
+  <div class="card list">
+    <details><summary><span><b>App updates</b><small>Gets new versions of the app. The Pi then updates from this PC.</small></span><em id="ver-summary">Checking…</em></summary>
+      <div class="body">
+        <label class="row"><input type="checkbox" id="auto-update"> Update automatically</label>
+        <div class="row"><button id="update-now">Check for updates now</button><span id="update-msg" role="status"></span></div>
+        <p class="muted" id="bg-update"></p>
+      </div></details>
+    <details><summary><span><b>Tire size</b><small>Corrects speed, distance and mpg if you fit a different tire size.</small></span><em id="tire-summary"></em></summary>
+      <div class="body">
+        <p>Leave both boxes the same unless the tires are clearly a different size from what the <span class="car">Jeep</span> is set for.</p>
+        <div class="fields">
+          <label>Tires on the car, inches <input class="short" id="tire-in" type="number" step="0.1" min="20" max="50"></label>
+          <label>Size the car is set for, inches <input class="short" id="pcm-tire-in" type="number" step="0.1" min="20" max="50"></label>
+          <button id="tire-save">Save</button><span id="tire-msg" role="status"></span>
+        </div>
+      </div></details>
+    <details><summary><span><b>Data folder</b><small>Where your drives, notes and repair log are kept.</small></span><em id="datadir"></em></summary>
+      <div class="body">
+        <p>Every drive's numbers are also in <b>all-drives.csv</b>. The app makes that file again each time, so edits to it don't last.</p>
+        <div class="row"><button id="open">Open folder</button><button id="zip">Make a ZIP of everything</button><span id="zip-result" role="status"></span></div>
+      </div></details>
+  </div>
+  <h3>Rarely used</h3>
+  <div class="card list">
+    <details><summary><span><b>Hidden engine data</b><small>Compares unlabeled engine numbers with known readings. Shows numbers only.</small></span><em id="dec-short"></em></summary>
+      <div class="body">
+        <div class="row"><button id="dec-run">Run the decoder</button><button id="dec-view" hidden>Open full report</button><span id="dec-msg" class="muted" role="status"></span></div>
+        <div id="dec-summary" class="muted">No drives with hidden items yet.</div>
+        <div id="dec-tables" class="scroll"></div>
+      </div></details>
+    <details id="cable"><summary><span><b>Read the car with a cable</b><small>A backup if the Pi stops working. Needs a laptop and the OBDLink.</small></span><em id="conn">Not connected</em></summary>
+      <div class="body">
+        <p>Plug the OBDLink into the port under the dash and into this computer, then turn the key to ON.</p>
+        <div class="row"><select id="port" aria-label="Adapter"></select><button id="refresh">Refresh list</button>
+          <button id="connect" class="primary">Connect</button><button id="disconnect" hidden>Disconnect</button></div>
+        <div class="error" id="connect-err" role="alert"></div>
+        <div id="vehicle"></div>
+        <div id="cable-tools" hidden>
+          <div class="fields" style="margin-bottom:14px"><label class="wide">Notes for this recording (optional) <input id="mon-notes" maxlength="2000"></label></div>
+          <div class="row"><button class="primary" id="mon-start">Start recording</button><button class="danger" id="mon-stop" hidden>Stop and save</button>
+            <button data-step="codes">Read trouble codes</button><button data-step="health">Quick health check</button></div>
+          <div class="fields" id="mark-row" style="margin-top:14px" hidden><label class="wide">What did you just change? <input id="marker-text" maxlength="200"></label><button id="marker-add">Add marker</button></div>
+          <p class="muted" id="mon-status" role="status"></p>
+          <div class="row" id="mon-saved" hidden><button id="mon-view">Open report</button><button id="mon-open">Open folder</button></div>
+          <div id="code-changes"></div>
+          <div id="readings"></div>
+          <div id="job-box" hidden>
+            <div class="row"><b id="job-title"></b><span id="job-state" role="status"></span><button class="danger" id="stop">Stop</button><button id="job-view">Open report</button></div>
+            <pre id="log"></pre>
+          </div>
+        </div>
+      </div></details>
+  </div>
+  <button id="quit">Quit app</button><p class="error" id="quit-err" role="alert"></p>
+</section>
+</main>
 </div>
-
-<footer>
-  <span>Other tools:</span>
-  <button class="link" data-step="codes">Read trouble codes</button>
-  <button class="link" data-step="health">Quick health check (no drive)</button>
-  <span id="datadir"></span>
-  <button class="link" id="quit">Quit app</button>
-</footer>
 
 <script>
 const $ = (id) => document.getElementById(id);
-let state = null, ports = [], lastStep = null, carNamed = null;
+let state = null, carNamed = null, page = null;
 
 async function api(path, body) {
   const opts = body === undefined ? {} : { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) };
@@ -429,557 +261,300 @@ function fmt(s) {
   return m ? `${m} min ${String(r).padStart(2, "0")} s` : `${r} s`;
 }
 
-async function loadPorts() {
-  ports = await api("/api/ports").catch(() => []);
-  const sel = $("port"), keep = sel.value;
-  sel.innerHTML = "";
-  for (const p of ports) {
-    const o = document.createElement("option");
-    o.value = p.device; o.textContent = `${p.device}  ${p.description}`;
-    sel.appendChild(o);
-  }
-  const sim = document.createElement("option");
-  sim.value = "sim"; sim.textContent = "Simulator (practice without the truck)";
-  sel.appendChild(sim);
-  if (keep && [...sel.options].some(o => o.value === keep)) sel.value = keep;
-  if (!ports.length) $("connect-err").textContent = "No adapter found. Plug it in, then press Refresh list.";
-  else $("connect-err").textContent = "";
-}
 
-function render() {
-  if (!state) return;
-  const a = state.app || {};
-  if (a.title && $("app-title").textContent !== a.title) {
-    $("app-title").textContent = a.title; document.title = a.title;
-  }
-  if (a.vehicle && a.vehicle !== "jeep") {
-    $("connect-hint").textContent = `Plug the OBDLink into the port under the dash on the driver's side and into this laptop, then turn the key to ON.`;
-  }
-  if (a.name && carNamed !== a.vehicle) {
-    carNamed = a.vehicle;
-    $("tab-pi").textContent = `In-${a.name} logger`;
-    document.querySelectorAll(".car").forEach(e => { e.textContent = a.name; });
-    $("pi-name-hint").textContent = a.pi_host;
-    loadPiForm();
-  }
-  const busy = (state.job && state.job.running) || state.monitoring;
-  const v = state.vehicle || {};
-  $("conn").textContent = state.connected ? (v.simulator ? "Simulator" : `Connected on ${state.port}`) : "Not connected";
-  $("conn").className = "pill" + (state.connected ? " on" : "");
-  $("gauges").hidden = !state.connected;
-  $("connect").hidden = state.connected; $("disconnect").hidden = !state.connected;
-  $("port").disabled = state.connected; $("refresh").disabled = state.connected;
-  $("step-connect").classList.toggle("done", state.connected);
-  $("vehicle").innerHTML = state.connected
-    ? `VIN <b>${v.vin || "not reported"}</b> · ${v.protocol} · battery <b>${v.battery ?? "?"} V</b> · check engine light <b>${v.mil_on ? "ON" : "off"}</b>${v.dtc_count ? ` (${v.dtc_count} code${v.dtc_count > 1 ? "s" : ""})` : ""}${v.simulator ? " · <b>simulated data</b>" : ""}`
-    : "";
-
-  document.querySelectorAll("[data-step]").forEach(b => { b.disabled = !state.connected || busy; });
-  document.querySelectorAll("[data-result]").forEach(el => {
-    const p = state.progress[el.dataset.result];
-    el.textContent = p ? `✓ ${p.when}${p.summary ? " · " + p.summary : ""}` : "";
-  });
-  $("step-connect").querySelector("p").hidden = state.connected;
-  const sections = { "step-pedal": ["pedal"], "step-drive": ["drive"], "step-idle": ["idle-1", "idle-2", "idle-3", "idle-4"], "step-trans": ["scan-cold"] };
-  for (const [id, steps] of Object.entries(sections)) $(id).classList.toggle("done", steps.every(s => state.progress[s]));
-
-  const t = state.trans_temp_found;
-  if (t === true) {
-    $("trans-text").textContent = "Found in your drive report, so nothing to do here.";
-    $("trans-scans").hidden = true; $("step-trans").classList.add("done");
-  } else if (t === false) {
-    $("trans-text").textContent = "Your drive report didn't include it, so we'll find it by comparing a hot scan with a cold scan.";
-    $("trans-scans").hidden = false;
-  } else {
-    $("trans-text").textContent = "Do the drive first. The drive report tries to read transmission temperature directly.";
-    $("trans-scans").hidden = true;
-  }
-  $("datadir").textContent = `Saved in ${state.data_dir}`;
-  renderPiJob();
-
-  const job = state.job;
-  $("job-idle").hidden = !!job; $("job-box").hidden = !job;
-  if (job) {
-    $("job-title").textContent = job.title;
-    const known = job.seconds && job.running;
-    $("bar").classList.toggle("unknown", !!job.running && !job.seconds);
-    $("bar").firstElementChild.style.width = job.running ? (job.seconds ? Math.min(100, job.elapsed / job.seconds * 100) + "%" : "") : "100%";
-    $("elapsed").textContent = job.running ? `Running for ${fmt(job.elapsed)}` : (job.ok ? "Finished" : "Did not finish");
-    $("elapsed").className = job.running ? "" : (job.ok ? "ok" : "bad");
-    $("remaining").textContent = known ? `about ${fmt(job.seconds - job.elapsed)} left` : "";
-    $("stop").hidden = !job.running;
-    $("job-open").hidden = job.running || !job.folder;
-    $("job-view").hidden = job.running || !job.folder;
-    const log = $("log"), atBottom = log.scrollTop + log.clientHeight >= log.scrollHeight - 20;
-    log.textContent = job.log.join("\n");
-    if (atBottom) log.scrollTop = log.scrollHeight;
-  }
-}
-
-async function poll() {
-  try { state = await api("/api/state"); render(); } catch (e) { $("conn").textContent = "App stopped. Start it again."; $("conn").className = "pill"; }
-}
-
-async function pollLive() {
-  if (!state || !state.connected || (state.job && state.job.running) || state.monitoring) return;
-  const r = await api("/api/live").catch(() => ({}));
-  if (r.rpm !== undefined) $("g-rpm").textContent = Math.round(r.rpm);
-  if (r.coolant_temp !== undefined) $("g-ect").textContent = Math.round(r.coolant_temp * 9 / 5 + 32);
-  if (r.speed !== undefined) $("g-spd").textContent = Math.round(r.speed * 0.621371);
-  if (r.module_voltage !== undefined) $("g-v").textContent = r.module_voltage.toFixed(1);
-}
-
-$("refresh").onclick = loadPorts;
-$("connect").onclick = async () => {
-  $("connect-err").textContent = ""; $("connect").disabled = true; $("connect").textContent = "Connecting…";
-  try { await api("/api/connect", { port: $("port").value }); }
-  catch (e) { $("connect-err").textContent = `${e.message}. Check the key is ON and the cable is plugged in, then try again.`; }
-  $("connect").disabled = false; $("connect").textContent = "Connect";
-  poll();
-};
-$("disconnect").onclick = async () => { await api("/api/disconnect", {}); poll(); };
-document.querySelectorAll("[data-step]").forEach(b => b.onclick = async () => {
-  const step = b.dataset.step, body = { step };
-  if (step === "drive") { body.minutes = $("minutes").value; body.notes = $("drive-notes").value; }
-  try { await api("/api/run", body); lastStep = step; } catch (e) { alertBox(e.message); }
-  poll();
-});
-$("stop").onclick = () => api("/api/stop", {}).then(poll);
-$("job-open").onclick = () => api("/api/open", { folder: state.job.folder });
-$("job-view").onclick = () => {
-  const f = state.job.folder, step = state.job.step;
-  const file = step.startsWith("idle") ? "idle-report.md" : step === "pedal" ? "pedal-map.md" : step.startsWith("scan") ? "scan.json" : "report.md";
-  window.open(`/view?f=${encodeURIComponent(f + "/" + file)}`, "_blank");
-};
-$("zip").onclick = async () => {
-  try { const r = await api("/api/zip", {}); $("zip-result").textContent = `Saved ${r.zip.split(/[\\/]/).pop()}`; }
-  catch (e) { $("zip-result").textContent = e.message; }
-};
-$("open").onclick = () => api("/api/open", {});
-$("quit").onclick = async () => {
-  if (state && state.job && state.job.running && state.job.step !== "pi-install") { alertBox("A step is still running. Stop it first."); return; }
-  await api("/api/quit", {}).catch(() => {});
-  document.body.innerHTML = "<p style='padding:40px;font-size:18px'>Wrangler Diagnostics has closed. You can close this tab.</p>";
-};
-function alertBox(msg) { $("job-idle").hidden = false; $("job-idle").textContent = msg; $("job-idle").className = "bad"; }
-
-// ---- Drive history ------------------------------------------------------
-const HIST = [
-  { name: "Miles per gallon", unit: "mpg", lines: [["mpg_pcm", "Engine computer's fuel data"], ["mpg_airflow", "Air flow estimate"]], d: 1,
-    help: "Each drive uses one or the other: the fuel the engine computer says it injects, or an air flow estimate for drives without that reading. Don't compare one kind with the other." },
-  { name: "Warm-up time", unit: "min", lines: [["warmup_min", "Minutes to 176 °F"]], d: 1,
-    help: "Only drives that started cold." },
-  { name: "Fuel used warming up", unit: "%", lines: [["warmup_fuel_pct", "Share of the drive's fuel"]], d: 0,
-    help: "Share of each drive's fuel burned before the engine was warm." },
-  { name: "Long-term fuel correction", unit: "%", lines: [["idle_ltft", "Idle"], ["cruise_ltft", "Cruise"]], d: 1,
-    help: "Average long-term correction, both banks, at warm idle and at steady cruise. Positive = PCM adding fuel." },
-  { name: "Total fuel correction, bank 1", unit: "%", lines: [["idle_total_b1", "Idle"], ["cruise_total_b1", "Cruise"]], d: 1,
-    help: "Short plus long term correction, bank 1 (cylinders 1, 3, 5). Positive = PCM adding fuel." },
-  { name: "Total fuel correction, bank 2", unit: "%", lines: [["idle_total_b2", "Idle"], ["cruise_total_b2", "Cruise"]], d: 1,
-    help: "Short plus long term correction, bank 2 (cylinders 2, 4, 6). Positive = PCM adding fuel." },
-  { name: "Coast-down, 45 to 25 mph", unit: "mph/s", lines: [["coast_mph_s", "Median slow-down"]], d: 2,
-    help: "Median slow-down with the foot off the pedal. Braking (over 2.5 mph/s) left out; no wind or grade data." },
-  { name: "Transmission temperature", unit: "°F", lines: [["trans_max_f", "Highest this drive"]], d: 0,
-    help: "22 B010, scale provisional (raw ÷ 64 = °F)." },
-  { name: "Idle steadiness", unit: "rpm", lines: [["idle_rpm_stdev", "rpm variation at idle"]], d: 1,
-    help: "Standard deviation of rpm at warm idle." },
-  { name: "Battery at the start", unit: "V", lines: [["cranking_min_v", "Lowest while cranking"], ["resting_v", "Resting before"]], d: 1,
-    help: "Voltage at the OBD port before the start, and the lowest while the starter turned. Only drives recorded from key on." },
-  { name: "Time until charging", unit: "s", lines: [["charging_after_s", "Seconds after the start"]], d: 0,
-    help: "From the engine start until the voltage held 13 V or more for 3 seconds. No point when it never did, or when the start wasn't recorded." },
-  { name: "Voltage with the engine running", unit: "V", lines: [["running_avg_v", "Average"], ["running_min_v", "Lowest"]], d: 1,
-    help: "As the engine computer reads it." },
-  { name: "Time below 13 V", unit: "s", lines: [["below_13v_s", "Seconds, engine running"]], d: 0,
-    help: "Total over the drive with the engine running." },
-];
 const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
-function driveLabel(r) {
-  const m = /^(\d{4})-(\d\d)-(\d\d) (\d\d)(\d\d)/.exec(r.when || "");
-  if (!m) return r.folder;
-  const d = new Date(+m[1], +m[2] - 1, +m[3], +m[4], +m[5]);
-  return d.toLocaleDateString(undefined, { month: "short", day: "numeric" }) + " " +
-         d.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
+const num = v => typeof v === "number" && isFinite(v);
+const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
+const openReport = folder => window.open(`/view?f=${encodeURIComponent(folder + "/report.md")}`, "_blank");
+const carName = () => (state && state.app && state.app.name) || "Jeep";
+const typing = box => box.contains(document.activeElement) && document.activeElement.matches("input");
+
+// ---- Pages ----------------------------------------------------------------
+const PAGES = ["drives", "trends", "dive", "repairs", "pi", "settings"];
+function showPage(name) {
+  page = PAGES.includes(name) ? name : "drives";
+  for (const p of PAGES) $("page-" + p).hidden = p !== page;
+  document.querySelectorAll("nav [data-page]").forEach(b => b.dataset.page === page ? b.setAttribute("aria-current", "page") : b.removeAttribute("aria-current"));
+  if (location.hash.slice(1) !== page) history.replaceState(null, "", "#" + page);
+  scrollTo(0, 0);
+  if (page === "drives" || page === "trends") { renderDrives(); renderTrends(); loadDrives(); }
+  if (page === "dive") loadDive();
+  if (page === "repairs") loadRepairs();
+  if (page === "pi") pollPi();
+  if (page === "settings") { loadDecoder(); loadPorts(); }
+}
+document.querySelectorAll("nav [data-page]").forEach(b => b.onclick = () => showPage(b.dataset.page));
+addEventListener("hashchange", () => showPage(location.hash.slice(1)));
+
+// ---- Drives ---------------------------------------------------------------
+let rows = [], piDrives = [], repairs = [], shownDrives = 10, loaded = false, editing = null;
+
+function whenOf(folder) {  // a drive's folder begins with its start, "2026-12-29 1624"
+  const m = /^(\d{4})-(\d\d)-(\d\d) (\d\d)(\d\d)/.exec(folder || "");
+  return m ? new Date(+m[1], +m[2] - 1, +m[3], +m[4], +m[5]) : null;
+}
+const dayText = d => d.toLocaleDateString("en-US", { weekday: "short", month: "short", day: "numeric", ...(d.getFullYear() === new Date().getFullYear() ? {} : { year: "numeric" }) });
+const timeText = d => d.toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit" });
+const shortDay = d => d.toLocaleDateString("en-US", { month: "short", day: "numeric" });
+const COLD_F = 158;  // drives.py works out a warm-up for a start below this
+
+async function loadDrives() {
+  const [h, p] = await Promise.all([api("/api/history").catch(() => null), api("/api/pi").catch(() => null)]);
+  if (h) rows = h.map(r => {
+    const when = whenOf(r.folder);
+    return { ...r, at: when, day: r.folder.slice(0, 10), cold: num(r.start_coolant_f) ? r.start_coolant_f < COLD_F : null,
+             pcm: r.mpg_from === "pcm", moved: (r.miles || 0) >= 0.3 };
+  }).filter(r => r.at);
+  if (p) piDrives = p.drives;
+  loaded = loaded || !!h;
+  if (h && !typing($("drive-list"))) renderDrives();
+  if (h) renderTrends();
 }
 
-async function loadHistory() {
-  let rows;
-  try { rows = await (await fetch("/api/history")).json(); } catch (e) { return; }
-  const box = $("hist-charts");
-  box.innerHTML = "";
-  if (!rows.length) {
-    box.innerHTML = `<div class="empty">No saved drives yet. Each recording you save adds a point here.</div>`;
-    $("hist-table").innerHTML = "";
+function renderDrives() {
+  if (!loaded) return;
+  const all = new Map();
+  for (const d of piDrives) all.set(d.folder, { folder: d.folder, at: whenOf(d.folder), min: num(d.duration_s) ? d.duration_s / 60 : null, pi: d, notes: d.drive_notes, report: d.has_report });
+  for (const r of rows) all.set(r.folder, { ...(all.get(r.folder) || { report: true }), folder: r.folder, at: r.at, min: r.duration_min, row: r, notes: r.drive_notes });
+  const list = [...all.values()].filter(d => d.at).sort((a, b) => b.at - a.at || (a.folder < b.folder ? 1 : -1));
+  let html = "", last = "";
+  for (const d of list.slice(0, shownDrives)) {
+    const day = dayText(d.at), r = d.row || {}, p = d.pi || {};
+    if (day !== last) { html += `${last ? "</div>" : ""}<h3>${day}</h3><div class="card list">`; last = day; }
+    const bits = [];
+    if (p.no_start) bits.push(`Key on, no start${num(p.lowest_v) ? `, lowest ${p.lowest_v} V` : ""}`);
+    else if (num(d.min)) bits.push(d.min < 1 ? "Under 1 min" : `${Math.round(d.min)} min`);
+    if (num(r.miles)) bits.push(r.miles < 0.05 ? "did not move" : `${r.miles.toFixed(1)} mi`);
+    if (p.check_engine_light_on) bits.push(`<b class="bad">check engine light on</b>`);
+    if (p.code_changes) bits.push(plural(p.code_changes, "trouble code change"));
+    const mpg = num(r.mpg_est) && r.moved ? `${r.mpg_est.toFixed(1)} <small class="muted">mpg${r.pcm ? "" : " est."}</small>` : "";
+    const open = editing === d.folder;
+    html += `<div class="drive"><span class="time">${timeText(d.at)}</span><span class="what">${bits.join(", ") || "No drive data"}${d.notes && !open ? `<br><span class="muted">${esc(d.notes)}</span>` : ""}</span>
+      <span class="mpg">${mpg}</span><button class="link" data-note="${esc(d.folder)}">${open ? "Close" : d.notes ? "Edit note" : "Add note"}</button>
+      ${d.report ? `<button data-report="${esc(d.folder)}">Open report</button>` : `<button data-folder="${esc(d.folder)}">Open folder</button>`}
+      ${open ? `<div class="note row"><input class="drivenote" maxlength="2000" data-folder="${esc(d.folder)}" value="${esc(d.notes)}" aria-label="Note on the drive of ${esc(day)}, ${timeText(d.at)}"><button class="primary" data-save>Save</button><button data-folder="${esc(d.folder)}">Open folder</button><span class="error" role="alert"></span></div>` : ""}</div>`;
+  }
+  $("drive-list").innerHTML = html ? html + "</div>" : `<div class="card">No drives yet. They arrive from the Pi when the ${esc(carName())} is home.</div>`;
+  $("older").hidden = list.length <= shownDrives;
+}
+$("older").onclick = () => { shownDrives += 20; renderDrives(); };
+$("drive-list").onclick = async e => {
+  const b = e.target.closest("button"); if (!b) return;
+  if (b.dataset.report) openReport(b.dataset.report);
+  else if (b.dataset.folder) api("/api/open", { folder: b.dataset.folder }).catch(() => {});
+  else if (b.dataset.note) { editing = editing === b.dataset.note ? null : b.dataset.note; renderDrives(); const i = document.querySelector(".drivenote"); if (i) i.focus(); }
+  else if ("save" in b.dataset) saveNote(b.parentElement);
+};
+$("drive-list").onkeydown = e => { if (e.key === "Enter" && e.target.classList.contains("drivenote")) saveNote(e.target.parentElement); };
+async function saveNote(box) {
+  const input = box.querySelector("input");
+  try {
+    const saved = await api("/api/notes", { folder: input.dataset.folder, notes: input.value });
+    for (const r of rows) if (r.folder === input.dataset.folder) r.drive_notes = saved.notes;
+    for (const d of piDrives) if (d.folder === input.dataset.folder) d.drive_notes = saved.notes;
+    editing = null; renderDrives();
+  } catch (err) { box.querySelector(".error").textContent = err.message; }
+}
+
+// ---- Trends ---------------------------------------------------------------
+// Each chart: name, unit, decimals, lines ([field, label]).
+const GROUPS = {
+  "Fuel": [["Miles per gallon", "mpg", 1, [["mpg", ""]]],
+    ["Long-term fuel correction", "%", 1, [["idle_ltft", "Idle"], ["cruise_ltft", "Cruise"]]],
+    ["Total fuel correction, bank 1", "%", 1, [["idle_total_b1", "Idle"], ["cruise_total_b1", "Cruise"]]],
+    ["Total fuel correction, bank 2", "%", 1, [["idle_total_b2", "Idle"], ["cruise_total_b2", "Cruise"]]]],
+  "Warm-up": [["Warm-up time to 176 °F", "min", 1, [["warmup_min", ""]]], ["Fuel used warming up", "% of the drive", 0, [["warmup_fuel_pct", ""]]]],
+  "Battery and charging": [["Battery at the start", "V", 1, [["resting_v", "Resting"], ["cranking_min_v", "Lowest while cranking"]]],
+    ["Time until charging", "seconds", 1, [["charging_after_s", ""]]],
+    ["Voltage with the engine running", "V", 1, [["running_avg_v", "Average"], ["running_min_v", "Lowest"]]],
+    ["Time below 13 V", "seconds", 0, [["below_13v_s", ""]]]],
+  "Engine and transmission": [["Highest transmission temperature", "°F", 0, [["trans_max_f", ""]]], ["Idle steadiness", "rpm variation", 1, [["idle_rpm_stdev", ""]]],
+    ["Coast-down, 45 to 25 mph", "mph per second", 2, [["coast_mph_s", ""]]]],
+};
+const TRIPS = ["All", "Under 5 miles", "5 to 10 miles", "Over 10 miles"];
+const inTrip = (r, t) => t === TRIPS[0] || (num(r.miles) && (t === TRIPS[1] ? r.miles < 5 : t === TRIPS[2] ? r.miles >= 5 && r.miles <= 10 : r.miles > 10));
+let group = "Fuel", trip = "All", start = "All", repair = null, picked = null;
+$("trip").innerHTML = TRIPS.map(t => `<option>${t}</option>`).join("");
+
+/** The mpg to compare. Fuel the engine computer reports and the air flow estimate are never mixed:
+ *  a car with any drive of the first kind shows only those. */
+const usesPcm = () => rows.some(r => r.pcm && num(r.mpg_est));
+const value = (r, key) => key === "mpg" ? (r.moved && num(r.mpg_est) && r.pcm === usesPcm() ? r.mpg_est : null) : num(r[key]) ? r[key] : null;
+const startOk = r => start === "All" || r.cold === (start === "Cold");
+const average = (list, key) => key === "mpg"
+  ? list.reduce((s, r) => s + r.miles, 0) / list.reduce((s, r) => s + (r.gallons_est || r.miles / r.mpg_est), 0)
+  : list.reduce((s, r) => s + value(r, key), 0) / list.length;
+
+function repairDay(text) {  // as the app writes it, or as Excel may have saved it again
+  let m = /^(\d{4})-(\d\d)-(\d\d)$/.exec((text || "").trim());
+  if (m) return m[0];
+  m = /^(\d{1,2})\/(\d{1,2})\/(\d{4})$/.exec((text || "").trim());
+  return m ? `${m[3]}-${m[1].padStart(2, "0")}-${m[2].padStart(2, "0")}` : null;
+}
+const repairAt = () => repair === null || !repairs[repair] ? null : repairDay(repairs[repair].date);
+
+function renderTrends() {
+  if (!loaded || page !== "trends") return;
+  $("no-trends").hidden = rows.length > 0; $("trends").hidden = !rows.length;
+  if (!rows.length) return;
+  $("groups").innerHTML = Object.keys(GROUPS).map(g => `<button data-group="${g}" aria-pressed="${g === group}">${g}</button>`).join("");
+  $("trip").value = trip; $("start").value = start;
+  const dated = repairs.map((r, i) => [i, repairDay(r.date), r]).filter(x => x[1]).sort((a, b) => a[1] < b[1] ? 1 : -1);
+  $("repair").innerHTML = `<option value="">No repair</option>` + dated.map(([i, day, r]) => `<option value="${i}">${shortDay(new Date(day + "T12:00"))}: ${esc(r.work_done.slice(0, 60))}</option>`).join("");
+  $("repair").value = repair === null ? "" : String(repair);
+  const shown = rows.filter(r => inTrip(r, trip) && startOk(r)), day = repairAt();
+  $("trend-note").textContent = `Showing ${shown.length} of ${plural(rows.length, "drive")}, evenly spaced. Filled dot: cold start, coolant under ${COLD_F} °F. Open dot: warm start. ` +
+    `Shaded: the middle half of the drives shown.${day ? " Dashed line: the repair. Drives on the day of the repair are left out of before and after." : ""}`;
+  $("by-trip").hidden = group !== "Fuel";
+  if (group === "Fuel") renderByTrip(day);
+  const known = GROUPS[group].filter(c => c[3].some(([k]) => rows.some(r => value(r, k) !== null)));
+  const missing = GROUPS[group].filter(c => !known.includes(c));
+  $("charts").innerHTML = known.map((c, i) => `<section class="card"><h3>${c[0]}, ${c[1]}</h3>
+    ${c[3].length > 1 ? `<div class="row key">${c[3].map(([, label], j) => `<span><i style="background:var(--${j ? "two" : "accent"})"></i>${label}</span>`).join("")}</div>` : ""}
+    <svg data-chart="${i}" role="group" aria-label="${c[0]}"></svg>${c[0] === "Miles per gallon" ? `<p class="muted">${usesPcm() ? "From the engine computer's own fuel data." : "Estimated from air flow."}</p>` : ""}${beforeAfter(c, shown, day)}</section>`).join("");
+  $("no-readings").textContent = missing.length ? `No readings yet for: ${missing.map(c => c[0].toLowerCase()).join("; ")}.` : "";
+  document.querySelectorAll("svg[data-chart]").forEach(el => drawChart(el, known[+el.dataset.chart], shown, day));
+  renderPick(shown);
+}
+
+function renderByTrip(day) {
+  const base = rows.filter(r => startOk(r) && value(r, "mpg") !== null);
+  const mean = l => l.length ? average(l, "mpg").toFixed(1) : null;
+  const groups = TRIPS.slice(1).map(t => [t, base.filter(r => inTrip(r, t))]), top = Math.max(1, ...groups.map(([, l]) => l.length ? average(l, "mpg") : 0));
+  const side = l => l.length ? `${mean(l)} <span class="muted">(${l.length})</span>` : `<span class="muted">no drives</span>`;
+  $("by-trip").innerHTML = `<h3>Miles per gallon by trip length</h3><div class="scroll"><table><thead><tr><th scope="col">Trip length</th><th scope="col">Average mpg</th><th scope="col">Lowest to highest</th><th scope="col">Drives</th>${day ? `<th scope="col">Before the repair</th><th scope="col">After the repair</th>` : ""}<th></th></tr></thead><tbody>${
+    groups.map(([t, l]) => { const v = l.map(r => r.mpg_est); return `<tr><th scope="row">${t}</th><td>${l.length ? `<b>${mean(l)}</b><span class="meter" aria-hidden="true"><i style="width:${average(l, "mpg") / top * 100}%"></i></span>` : `<span class="muted">no drives</span>`}</td>
+      <td>${l.length ? `${Math.min(...v).toFixed(1)} to ${Math.max(...v).toFixed(1)}` : ""}</td><td>${l.length}</td>${day ? `<td>${side(l.filter(r => r.day < day))}</td><td>${side(l.filter(r => r.day > day))}</td>` : ""}
+      <td>${l.length ? `<button data-trip="${t}">Show these drives</button>` : ""}</td></tr>`; }).join("")}</tbody></table></div>
+    <p class="muted" style="margin:10px 0 0">Average mpg is total miles divided by total gallons.${usesPcm() ? "" : " All of it is estimated from air flow."}</p>`;
+}
+
+function beforeAfter([, , digits, lines], shown, day) {
+  if (!day) return "";
+  const text = l => key => l.length ? `<b>${average(l, key).toFixed(digits)}</b> (${plural(l.length, "drive")})` : "no drives";
+  return lines.map(([key, label]) => {
+    const have = shown.filter(r => value(r, key) !== null);
+    return `<p>${label ? label + ": average" : "Average"} before ${text(have.filter(r => r.day < day))(key)}, after ${text(have.filter(r => r.day > day))(key)}</p>`;
+  }).join("");
+}
+
+function quantile(list, p) { const s = [...list].sort((a, b) => a - b), k = (s.length - 1) * p, f = Math.floor(k); return s[f] + (s[Math.min(f + 1, s.length - 1)] - s[f]) * (k - f); }
+
+function drawChart(el, [name, , digits, lines], shown, day) {
+  const W = el.clientWidth || 400, H = 210, left = 46, right = 16, top = 12, bottom = 26;
+  const all = lines.flatMap(([k]) => shown.map(r => value(r, k)).filter(v => v !== null));
+  if (!all.length) { el.innerHTML = `<text x="${W / 2}" y="${H / 2}" text-anchor="middle" fill="#53605a">No readings in these drives</text>`; return; }
+  let lo = Math.min(...all), hi = Math.max(...all); const pad = (hi - lo || 1) * .12; lo -= pad; hi += pad;
+  const n = shown.length, X = i => n === 1 ? (left + W - right) / 2 : left + 12 + (W - left - right - 24) * i / (n - 1), Y = v => top + (H - top - bottom) * (1 - (v - lo) / (hi - lo));
+  let svg = "";
+  const first = shown.map(r => value(r, lines[0][0])).filter(v => v !== null);
+  if (first.length > 3) { const a = Y(quantile(first, .75)), z = Y(quantile(first, .25)); svg += `<rect x="${left}" y="${a}" width="${W - left - right}" height="${Math.max(1, z - a)}" fill="var(--soft)"/>`; }
+  for (let i = 0; i < 3; i++) { const v = lo + pad + (hi - lo - 2 * pad) * i / 2; svg += `<line x1="${left}" x2="${W - right}" y1="${Y(v)}" y2="${Y(v)}" stroke="#d5dbd8"/><text x="${left - 8}" y="${Y(v) + 5}" text-anchor="end" font-size="14" fill="#53605a">${v.toFixed(digits)}</text>`; }
+  const ticks = n === 1 ? [0] : [...new Set(W < 330 ? [0, n - 1] : [0, Math.round((n - 1) / 3), Math.round((n - 1) * 2 / 3), n - 1])];
+  let lastDay = "";
+  for (const i of ticks) { const t = shortDay(shown[i].at); if (t !== lastDay) svg += `<text x="${X(i)}" y="${H - 6}" text-anchor="${n > 1 && i === n - 1 ? "end" : n > 1 && !i ? "start" : "middle"}" font-size="14" fill="#53605a">${t}</text>`; lastDay = t; }
+  if (day) {
+    const before = shown.filter(r => r.day < day).length, x = !before ? left + 2 : before === n ? W - right - 2 : (X(before - 1) + X(before)) / 2;
+    svg += `<line x1="${x}" x2="${x}" y1="${top}" y2="${H - bottom}" stroke="#1a211e" stroke-width="2" stroke-dasharray="5 4"/>`;
+  }
+  lines.forEach(([key, label], j) => {
+    const color = j ? "var(--two)" : "var(--accent)", pts = shown.map((r, i) => [i, r, value(r, key)]).filter(p => p[2] !== null);
+    svg += `<polyline fill="none" stroke="${color}" stroke-width="2" points="${pts.map(([i, , v]) => X(i) + "," + Y(v)).join(" ")}"/>` +
+      pts.map(([i, r, v]) => `<circle tabindex="0" role="button" data-pick="${esc(r.folder)}" aria-label="${name} ${label}, ${dayText(r.at)}, ${timeText(r.at)}: ${v.toFixed(digits)}" cx="${X(i)}" cy="${Y(v)}" r="${r.folder === picked ? 8 : 5.5}" fill="${r.cold ? color : "#fff"}" stroke="${color}" stroke-width="2.5"><title>${dayText(r.at)}, ${timeText(r.at)}: ${v.toFixed(digits)}</title></circle>`).join("");
+  });
+  el.innerHTML = svg;
+}
+
+function renderPick(shown) {
+  const r = shown.find(x => x.folder === picked);
+  $("pick").hidden = !r;
+  if (!r) return;
+  const bits = [num(r.miles) ? `${r.miles.toFixed(1)} mi` : "", `${Math.round(r.duration_min)} min`, r.cold === null ? "" : r.cold ? "cold start" : "warm start",
+    num(r.mpg_est) && r.moved ? `${r.mpg_est.toFixed(1)} mpg${r.pcm ? "" : " (estimate)"}` : ""].filter(Boolean);
+  $("pick").innerHTML = `<span><b>${dayText(r.at)}, ${timeText(r.at)}</b><br>${bits.join(", ")}${r.drive_notes ? ". " + esc(r.drive_notes) : ""}</span><button data-open-pick>Open report</button>`;
+}
+$("trends").addEventListener("click", e => {
+  const dot = e.target.closest("[data-pick]"), b = e.target.closest("button");
+  if (dot) { picked = dot.dataset.pick; renderTrends(); }
+  else if (b && b.dataset.group) { group = b.dataset.group; renderTrends(); }
+  else if (b && b.dataset.trip) { trip = b.dataset.trip; renderTrends(); }
+  else if (b && "openPick" in b.dataset) openReport(picked);
+});
+$("trends").addEventListener("keydown", e => { if (e.target.matches("[data-pick]") && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); const f = e.target.dataset.pick; picked = f; renderTrends(); const c = [...document.querySelectorAll("[data-pick]")].find(x => x.dataset.pick === f); if (c) c.focus(); } });
+$("trip").onchange = () => { trip = $("trip").value; renderTrends(); };
+$("start").onchange = () => { start = $("start").value; renderTrends(); };
+$("repair").onchange = () => { repair = $("repair").value === "" ? null : +$("repair").value; renderTrends(); };
+let resizing; addEventListener("resize", () => { clearTimeout(resizing); resizing = setTimeout(renderTrends, 150); });
+
+// ---- Deeper Dive ----------------------------------------------------------
+// Conclusions written by Claude from the saved drives, in deeper-dive.json in the data folder.
+// The app only shows them: it works out nothing here. Everything in the file is shown as plain text.
+const DIVE_LIST = {
+  jeep: ["Battery strength at each start", "Fuel correction, bank 1 against bank 2", "Thermostat and cooling", "Torque converter lockup", "Transmission warm-up", "Fuel gauge against fuel burned",
+    "Charging under load", "Catalytic converters", "Cylinder balance", "Idling", "Sensor cross-check", "Dragging brake", "A/C health"],
+  trax: ["Fuel correction at idle and at speed", "Thermostat and cooling", "Torque converter slip", "Transmission warm-up", "Fuel gauge against fuel burned (estimated)", "Charging under load",
+    "Catalytic converter", "Misfires by cylinder", "Idling", "Sensor cross-check", "A/C health", "Slow tire leaks, adjusted for temperature", "Turbo boost"],
+};
+let diveText = null;
+async function loadDive() {
+  if (!loaded) await loadDrives();  // to say how many drives are newer than the conclusions
+  let text = "";
+  try { const r = await fetch("/view?f=deeper-dive.json"); if (r.ok) text = await r.text(); else if (r.status !== 404) return; } catch (e) { return; }
+  const key = `${text}|${rows.length}|${state && state.app.vehicle}`;
+  if (key === diveText) return;  // unchanged: leave the open lines open
+  diveText = key;
+  if (!text) {
+    $("dive").innerHTML = `<div class="card"><h3>No conclusions yet</h3><p style="margin:0">Claude writes these from the ${esc(carName())}'s real drives. They appear here after the first review.</p></div>
+      <h3>What it will look at</h3><div class="card"><ul style="margin:0;padding-left:22px;columns:2 300px">${(DIVE_LIST[state ? state.app.vehicle : "jeep"] || DIVE_LIST.jeep).map(t => `<li style="padding:4px 0">${t}</li>`).join("")}</ul></div>`;
     return;
   }
-  for (const r of rows) r[r.mpg_from === "pcm" ? "mpg_pcm" : "mpg_airflow"] = r.mpg_est;
-  const n = rows.length, xOf = i => n === 1 ? 50 : 4 + i / (n - 1) * 92;
-  for (const spec of HIST) {
-    const series = spec.lines.map(([k]) => rows.map((r, i) => [i, r[k]]).filter(p => typeof p[1] === "number"));
-    const all = series.flat().map(p => p[1]);
-    if (!all.length) continue;
-    let lo = Math.min(...all), hi = Math.max(...all);
-    if (spec.unit === "%" && spec.lines.length > 1) { lo = Math.min(lo, 0); }
-    if (hi - lo < 1e-9) { lo -= 1; hi += 1; }
-    const pad = (hi - lo) * 0.12; hi += pad;
-    // Plain SVG in percentages (no viewBox), so dots stay round at any width.
-    const yOf = v => 92 - (v - lo) / (hi - lo) * 84;
-    const el = document.createElement("div");
-    el.className = "hchart";
-    const color = si => si ? "var(--series-2)" : "var(--series)";
-    const shown = Math.max(0, series.findIndex(s => s.length));
-    const latest = series[shown].length ? series[shown][series[shown].length - 1][1] : null;
-    let svg = `<line class="grid" x1="0" x2="100%" y1="100%" y2="100%"></line>`;
-    if (lo < 0 && hi > 0) svg += `<line class="grid" x1="0" x2="100%" y1="${yOf(0)}%" y2="${yOf(0)}%" stroke-dasharray="3 3"></line>`;
-    series.forEach((pts, si) => {
-      for (let j = 1; j < pts.length; j++)
-        svg += `<line x1="${xOf(pts[j - 1][0])}%" y1="${yOf(pts[j - 1][1])}%" x2="${xOf(pts[j][0])}%" y2="${yOf(pts[j][1])}%"
-          stroke="${color(si)}" stroke-width="2" stroke-linecap="round"></line>`;
-    });
-    series.forEach((pts, si) => pts.forEach(([i, v]) => {
-      svg += `<circle cx="${xOf(i)}%" cy="${yOf(v)}%" r="4" fill="${color(si)}" stroke="var(--card)" stroke-width="2"></circle>
-        <circle class="hit" data-i="${i}" cx="${xOf(i)}%" cy="${yOf(v)}%" r="12" fill="transparent"></circle>`;
-    }));
-    const legend = spec.lines.length > 1
-      ? `<div class="legend">${spec.lines.map(([, label], si) => `<span><i style="background:${color(si)}"></i>${label}</span>`).join("")}</div>` : "";
-    el.innerHTML = `<div class="name">${spec.name}${spec.unit ? " (" + spec.unit + ")" : ""}</div>
-      <div class="value">${latest === null ? "–" : latest.toFixed(spec.d)}<small>latest${spec.lines.length > 1 ? " " + spec.lines[shown][1].toLowerCase() : ""}</small></div>
-      <div class="axis"><span>low ${Math.min(...all).toFixed(spec.d)} · high ${Math.max(...all).toFixed(spec.d)}</span></div>${legend}
-      <svg role="img" aria-label="${spec.name} by drive">${svg}</svg>
-      <div class="axis"><span>${esc(driveLabel(rows[0]))}</span><span>${n > 1 ? esc(driveLabel(rows[n - 1])) : ""}</span></div>
-      <div class="muted" style="font-size:12px">${spec.help}</div><div class="tip" hidden></div>`;
-    const tip = el.querySelector(".tip");
-    el.querySelectorAll(".hit").forEach(h => {
-      h.onmouseenter = () => {
-        const r = rows[+h.dataset.i];
-        const parts = spec.lines.map(([k, label]) => typeof r[k] === "number" ? `${label}: ${r[k].toFixed(spec.d)}` : null).filter(Boolean);
-        tip.hidden = false;
-        tip.textContent = `${driveLabel(r)} · ${parts.join(" · ")}${r.miles ? ` · ${r.miles.toFixed(1)} mi` : ""}${r.notes ? " · " + r.notes : ""}${r.drive_notes ? " · " + r.drive_notes : ""}`;
-      };
-      h.onmouseleave = () => { tip.hidden = true; };
-    });
-    box.appendChild(el);
-  }
-  const cols = [["Drive", r => esc(driveLabel(r))], ["Minutes", r => r.duration_min], ["Miles", r => r.miles],
-    ["Mpg", r => r.mpg_est == null ? null : r.mpg_est + (r.mpg_from === "pcm" ? "" : " est.")], ["Start °F", r => r.start_coolant_f], ["Warm-up min", r => r.warmup_min],
-    ["Warm-up fuel %", r => r.warmup_fuel_pct], ["Idle LTFT %", r => r.idle_ltft], ["Cruise LTFT %", r => r.cruise_ltft],
-    ["Idle total B1/B2 %", r => pair(r.idle_total_b1, r.idle_total_b2)], ["Cruise total B1/B2 %", r => pair(r.cruise_total_b1, r.cruise_total_b2)],
-    ["Coast mph/s", r => r.coast_mph_s], ["Trans max °F", r => r.trans_max_f],
-    ["Idle rpm var.", r => r.idle_rpm_stdev], ["Rest V", r => r.resting_v], ["Crank V", r => r.cranking_min_v],
-    ["Charging after s", r => r.charging_after_s], ["Run avg/low V", r => pair(r.running_avg_v, r.running_min_v)],
-    ["Below 13 V s", r => r.below_13v_s]];
-  if (!$("hist-table").contains(document.activeElement)) $("hist-table").innerHTML = `<tr>${cols.map((c, i) => `<th>${c[0]}</th>${i ? "" : `<th class="note">Notes</th>`}`).join("")}</tr>` +
-    rows.slice().reverse().map(r => `<tr>${cols.map((c, i) => `<td>${c[1](r) ?? "–"}</td>${i ? "" : `<td class="note">${esc(r.notes)}${noteBox(r)}</td>`}`).join("")}</tr>`).join("");
-}
-// The notes box of one drive. Saved when it is left (or on Enter), into the drive's own folder.
-function noteBox(r) {
-  return `<input class="drivenote" type="text" maxlength="2000" data-folder="${esc(r.folder)}" value="${esc(r.drive_notes)}"
-    placeholder="Add a note" aria-label="Notes on the drive of ${esc(driveLabel({ when: r.folder.slice(0, 15), folder: r.folder }))}">`;
-}
-document.addEventListener("keydown", e => { if (e.key === "Enter" && e.target.classList.contains("drivenote")) e.target.blur(); });
-document.addEventListener("change", async e => {
-  const box = e.target;
-  if (!box.classList.contains("drivenote")) return;
-  box.title = "Saving…";
   try {
-    await api("/api/notes", { folder: box.dataset.folder, notes: box.value });
-    box.classList.remove("failed"); box.title = "Saved";
-    // The same drive can be in both lists.
-    document.querySelectorAll(".drivenote").forEach(b => { if (b !== box && b.dataset.folder === box.dataset.folder) b.value = box.value; });
-  } catch (err) { box.classList.add("failed"); box.title = err.message; }
-});
+    const d = JSON.parse(text.replace(/^\ufeff/, "")), written = new Date(d.written_at);
+    if (isNaN(written)) throw new Error("no date");
+    const newer = rows.filter(r => r.at > written).length;
+    $("dive").innerHTML = `<p class="muted" style="margin:-8px 0 20px;max-width:80ch">Written by ${esc(d.written_by || "Claude")} on ${dayText(written)}. ${esc(d.basis)}${newer ? ` ${plural(newer, "newer drive")} not included yet.` : ""}</p>` +
+      d.groups.map(g => `<h3>${esc(g.title)}</h3><div class="card list dive">${g.items.map(x => `<details><summary><span><b>${esc(x.title)}</b>${esc(x.finding)}</span></summary><div class="body">${(x.evidence || []).map(evidence).join("")}
+        ${x.meaning ? `<p><b style="display:inline;font-size:inherit">What it may mean.</b> ${esc(x.meaning)}</p>` : ""}${x.settle ? `<p><b style="display:inline;font-size:inherit">What would settle it.</b> ${esc(x.settle)}</p>` : ""}</div></details>`).join("")}</div>`).join("");
+  } catch (e) { $("dive").innerHTML = `<div class="card error">The file with the conclusions, deeper-dive.json, could not be read.</div>`; }
+}
+function evidence(e) {
+  if (e.type === "table") return `<div class="scroll"><table><thead><tr>${e.columns.map(c => `<th scope="col">${esc(c)}</th>`).join("")}</tr></thead><tbody>${e.rows.map(r => `<tr>${r.map((c, i) => i ? `<td>${esc(c)}</td>` : `<th scope="row">${esc(c)}</th>`).join("")}</tr>`).join("")}</tbody></table></div>`;
+  if (e.type !== "lines") return "";
+  const W = 620, H = 230, [lo, hi] = e.y_range.map(Number), series = e.series.map(s => ({ name: s.name, points: s.points.map(p => p.map(Number)).filter(p => p.every(isFinite)) }));
+  const x1 = Math.max(1e-9, ...series.flatMap(s => s.points.map(p => p[0]))), X = v => 46 + (W - 62) * v / x1, Y = v => 12 + (H - 56) * (1 - (v - lo) / (hi - lo)), color = i => `var(--${["accent", "two", "three"][i % 3]})`;
+  let svg = "";
+  for (let i = 0; i <= 4; i++) { const v = lo + (hi - lo) * i / 4; svg += `<line x1="46" x2="${W - 16}" y1="${Y(v)}" y2="${Y(v)}" stroke="#e5e9e7"/><text x="40" y="${Y(v) + 5}" text-anchor="end">${+v.toFixed(1)}</text>`; }
+  for (const v of e.x_ticks.map(Number)) svg += `<text x="${X(v)}" y="${H - 24}" text-anchor="middle">${v}</text>`;
+  series.forEach((s, i) => { svg += `<polyline fill="none" stroke="${color(i)}" stroke-width="2.5" points="${s.points.map(p => X(p[0]).toFixed(1) + "," + Y(p[1]).toFixed(1)).join(" ")}"/>`; });
+  return `<div>${series.length > 1 ? `<div class="row key">${series.map((s, i) => `<span><i style="background:${color(i)}"></i>${esc(s.name)}</span>`).join("")}</div>` : ""}
+    <svg viewBox="0 0 ${W} ${H}" role="img" aria-label="${esc(e.label)}" fill="#53605a" font-size="14">${svg}<text x="${W / 2}" y="${H - 4}" text-anchor="middle">${esc(e.x_label)}</text></svg></div>`;
+}
 
+// ---- Repairs --------------------------------------------------------------
 function today() { const d = new Date(); return new Date(d - d.getTimezoneOffset() * 60000).toISOString().slice(0, 10); }
 async function loadRepairs() {
-  let rows;
-  try { rows = await api("/api/repairs"); } catch (e) { return; }
-  $("rep-table").innerHTML = rows.length
-    ? "<tr><th>Date</th><th>Odometer</th><th>What was done</th></tr>" + rows.slice().reverse().map(r =>
-      `<tr><td>${esc(r.date)}</td><td>${r.odometer_mi ? esc(r.odometer_mi) + " mi" : "–"}</td><td>${esc(r.work_done)}</td></tr>`).join("") : "";
-  $("rep-msg").className = "muted";
-  $("rep-msg").innerHTML = rows.length
-    ? `Kept in <code>repair-log.csv</code>. To change or remove a line, <button class="link" id="rep-open">open the file's folder</button> and edit it there.`
-    : "Nothing entered yet. Entries go to <code>repair-log.csv</code> in the data folder.";
-  if (rows.length) $("rep-open").onclick = () => api("/api/open", { folder: "repair-log.csv" }).catch(() => {});
+  try { repairs = await api("/api/repairs"); } catch (e) { return; }
+  if (repair !== null && !repairs[repair]) repair = null;
+  $("rep-list").innerHTML = repairs.map((r, i) => [r, i]).reverse().map(([r, i]) => { const day = repairDay(r.date);
+    return `<div class="drive"><span class="time">${day ? shortDay(new Date(day + "T12:00")) : esc(r.date)}</span><span class="what">${esc(r.work_done)}${r.odometer_mi ? `<br><span class="muted">${esc(Number(r.odometer_mi) ? Number(r.odometer_mi).toLocaleString("en-US") : r.odometer_mi)} mi</span>` : ""}</span>${day ? `<button data-compare="${i}">See before and after</button>` : ""}</div>`; }).join("") || `<p>No repairs yet.</p>`;
+  $("rep-open").hidden = !repairs.length;
+  renderTrends();
 }
+$("rep-list").onclick = e => { const b = e.target.closest("[data-compare]"); if (b) { repair = +b.dataset.compare; showPage("trends"); } };
+$("rep-open").onclick = () => api("/api/open", { folder: "repair-log.csv" }).catch(e => { $("rep-err").textContent = e.message; });
 $("rep-date").value = today();
 $("rep-add").onclick = async () => {
-  $("rep-add").disabled = true;
+  $("rep-add").disabled = true; $("rep-err").textContent = "";
   try {
     await api("/api/repairs", { date: $("rep-date").value, odometer: $("rep-odo").value, work: $("rep-work").value });
     $("rep-odo").value = $("rep-work").value = "";
     await loadRepairs();
-  } catch (e) { $("rep-msg").textContent = e.message; $("rep-msg").className = "error"; }
+  } catch (e) { $("rep-err").textContent = e.message; }
   $("rep-add").disabled = false;
 };
 $("rep-work").onkeydown = e => { if (e.key === "Enter") $("rep-add").click(); };
-function pair(a, b) { return a == null && b == null ? null : `${a ?? "–"} / ${b ?? "–"}`; }
-let historyFor = null;
-loadHistory();
-loadRepairs();
 
-// ---- Dashboard ----------------------------------------------------------
-const DEFAULT_TILES = ["rpm", "speed", "coolant_temp", "x_trans_temp_b010", "stft_b1", "ltft_b1", "stft_b2", "ltft_b2",
-                       "map", "engine_load", "timing_advance", "module_voltage", "o2_b1s1", "o2_b2s1", "evap_purge", "throttle"];
-let mon = { catalog: [], samples: [], markers: [], since: -1, folder: null, running: false };
-let tiles = null, windowS = 300, dragKey = null, layoutLoaded = false;
-
-function showTab(name) {
-  for (const t of ["dash", "steps", "pi"]) {
-    $("panel-" + t).hidden = t !== name;
-    $("tab-" + t).classList.toggle("on", t === name);
-  }
-  try { localStorage.setItem("tab", name); } catch (e) {}
-  if (name === "pi") { pollPi(); loadDecoder(); }
-}
-document.querySelectorAll(".tab").forEach(b => b.onclick = () => showTab(b.dataset.tab));
-
-function saveLayout() { api("/api/layout", { tiles, window: windowS }).catch(() => {}); }
-
-function catalogEntry(key) { return mon.catalog.find(c => c.key === key); }
-
-function fmtVal(v, unit) {
-  if (v === undefined || v === null) return "–";
-  const a = Math.abs(v);
-  if (unit === "V" || unit === "ratio") return v.toFixed(2);
-  if (unit === "rpm" || unit === "s" || unit === "count" || a >= 1000) return Math.round(v).toLocaleString();
-  return a >= 100 ? v.toFixed(0) : v.toFixed(1);
-}
-function fmtAgo(s) { return s < 60 ? `${Math.round(s)} s ago` : `${Math.floor(s / 60)} min ${Math.round(s % 60)} s ago`; }
-
-function renderPicker() {
-  const sel = $("tile-pick"), keep = sel.value;
-  sel.innerHTML = "";
-  const free = mon.catalog.filter(c => !(tiles || []).includes(c.key));
-  if (!mon.catalog.length) sel.innerHTML = "<option>Readings appear after monitoring starts</option>";
-  else if (!free.length) sel.innerHTML = "<option>All readings are on screen</option>";
-  for (const c of free) {
-    const o = document.createElement("option");
-    o.value = c.key; o.textContent = `${c.name}${c.unit ? " (" + c.unit + ")" : ""}`;
-    sel.appendChild(o);
-  }
-  if (keep && free.some(c => c.key === keep)) sel.value = keep;
-  $("tile-add").disabled = !free.length;
-}
-
-function buildTiles() {
-  const box = $("tiles");
-  box.innerHTML = "";
-  const shown = (tiles || []).filter(k => catalogEntry(k));
-  if (!shown.length) {
-    box.innerHTML = `<div class="empty">${mon.catalog.length ? "No tiles yet. Pick a reading above and press Add tile." : "Connect, then press Start monitoring. A tile appears for each reading you choose."}</div>`;
-    return;
-  }
-  for (const key of shown) {
-    const c = catalogEntry(key), el = document.createElement("div");
-    el.className = "tile"; el.draggable = true; el.dataset.key = key;
-    el.innerHTML = `<button class="x" title="Remove tile" aria-label="Remove ${c.name}">×</button>
-      <div class="name">${c.name}</div>
-      <div class="value"><span class="v">–</span><small>${c.unit}</small></div>
-      <div class="range">&nbsp;</div>
-      <svg viewBox="0 0 100 40" preserveAspectRatio="none" role="img" aria-label="Trend of ${c.name}">
-        <g class="marks"></g><path class="line" d=""></path><line class="cross" y1="0" y2="40" visibility="hidden"></line>
-      </svg><div class="tip" hidden></div>`;
-    el.querySelector(".x").onclick = () => { tiles = tiles.filter(k => k !== key); saveLayout(); buildTiles(); renderPicker(); drawTiles(); };
-    el.addEventListener("dragstart", e => { dragKey = key; el.classList.add("dragging"); e.dataTransfer.effectAllowed = "move"; });
-    el.addEventListener("dragend", () => { el.classList.remove("dragging"); document.querySelectorAll(".tile.over").forEach(t => t.classList.remove("over")); });
-    el.addEventListener("dragover", e => { e.preventDefault(); el.classList.add("over"); });
-    el.addEventListener("dragleave", () => el.classList.remove("over"));
-    el.addEventListener("drop", e => {
-      e.preventDefault();
-      if (!dragKey || dragKey === key) return;
-      const from = tiles.indexOf(dragKey), to = tiles.indexOf(key);
-      tiles.splice(from, 1); tiles.splice(to, 0, dragKey);
-      saveLayout(); buildTiles(); drawTiles();
-    });
-    const svg = el.querySelector("svg");
-    svg.addEventListener("mousemove", e => hoverTile(el, e));
-    svg.addEventListener("mouseleave", () => { el.querySelector(".cross").setAttribute("visibility", "hidden"); el.querySelector(".tip").hidden = true; });
-    box.appendChild(el);
-  }
-}
-
-function seriesFor(key) {
-  if (!mon.samples.length) return [];
-  const end = mon.samples[mon.samples.length - 1][0], start = end - windowS, pts = [];
-  for (const [t, v] of mon.samples) if (t >= start && v[key] !== undefined) pts.push([t, v[key]]);
-  return pts;
-}
-
-function drawTiles() {
-  if (!mon.samples.length) return;
-  const end = mon.samples[mon.samples.length - 1][0], start = end - windowS;
-  document.querySelectorAll(".tile").forEach(el => {
-    const key = el.dataset.key, c = catalogEntry(key), pts = seriesFor(key);
-    el._pts = pts; el._span = [start, end];
-    if (!pts.length) return;
-    const vals = pts.map(p => p[1]);
-    let lo = Math.min(...vals), hi = Math.max(...vals);
-    el.querySelector(".v").textContent = fmtVal(vals[vals.length - 1], c.unit);
-    el.querySelector(".range").textContent = `low ${fmtVal(lo, c.unit)} · high ${fmtVal(hi, c.unit)}`;
-    if (hi - lo < 1e-9) { lo -= 1; hi += 1; }
-    const pad = (hi - lo) * 0.08; lo -= pad; hi += pad;
-    el._scale = [lo, hi];
-    // Thin to at most ~200 points so drawing stays light.
-    const step = Math.max(1, Math.floor(pts.length / 200));
-    let d = "";
-    for (let i = 0; i < pts.length; i += step) {
-      const x = (pts[i][0] - start) / windowS * 100, y = 40 - (pts[i][1] - lo) / (hi - lo) * 40;
-      d += (d ? "L" : "M") + x.toFixed(2) + " " + y.toFixed(2);
-    }
-    el.querySelector(".line").setAttribute("d", d);
-    el.querySelector(".marks").innerHTML = mon.markers.filter(m => m.t >= start)
-      .map(m => { const x = (m.t - start) / windowS * 100; return `<line class="mark" x1="${x}" x2="${x}" y1="0" y2="40"><title>${m.text.replace(/</g, "&lt;")}</title></line>`; }).join("");
-  });
-  const last = mon.samples[mon.samples.length - 1][1];
-  if (last.rpm !== undefined) $("g-rpm").textContent = Math.round(last.rpm);
-  if (last.coolant_temp !== undefined) $("g-ect").textContent = Math.round(last.coolant_temp);
-  if (last.speed !== undefined) $("g-spd").textContent = Math.round(last.speed);
-  if (last.module_voltage !== undefined) $("g-v").textContent = last.module_voltage.toFixed(1);
-}
-
-function hoverTile(el, e) {
-  const pts = el._pts; if (!pts || !pts.length) return;
-  const box = el.querySelector("svg").getBoundingClientRect(), frac = Math.min(1, Math.max(0, (e.clientX - box.left) / box.width));
-  const t = el._span[0] + frac * windowS;
-  let best = pts[0];
-  for (const p of pts) if (Math.abs(p[0] - t) < Math.abs(best[0] - t)) best = p;
-  const x = (best[0] - el._span[0]) / windowS * 100, c = catalogEntry(el.dataset.key);
-  const cross = el.querySelector(".cross");
-  cross.setAttribute("x1", x); cross.setAttribute("x2", x); cross.setAttribute("visibility", "visible");
-  const tip = el.querySelector(".tip");
-  tip.hidden = false; tip.style.left = Math.min(85, Math.max(15, x)) + "%";
-  tip.textContent = `${fmtVal(best[1], c.unit)} ${c.unit} · ${fmtAgo(el._span[1] - best[0])}`;
-}
-
-function renderCodes(events) {
-  if (!Array.isArray(events) || !mon.running && !events.length) return;
-  const body = $("causes-body");
-  let html = "";
-  for (const e of events) {
-    const b = e.before || {};
-    const codes = e.codes ? Object.entries(e.codes).map(([k, v]) => `${k} ${v.length ? v.join(", ") : "none"}`).join("; ") : "";
-    html += `<div class="cause"><h3>${fmt(e.t)} into the recording</h3><ul>
-      <li>Check engine light ${e.mil_on ? "ON" : "off"} (was ${b.mil_on ? "ON" : "off"})</li>
-      <li>Stored code count ${e.dtc_count} (was ${b.dtc_count})</li>
-      ${codes ? `<li>Now: ${esc(codes)}</li>` : ""}
-      ${e.freeze_frame ? `<li>Freeze frame saved for ${esc(e.freeze_frame.code)}</li>` : ""}</ul></div>`;
-  }
-  if (!events.length) html = `<div class="cause muted">No change in the check engine light, code count or pending codes so far.</div>`;
-  body.className = ""; body.innerHTML = html;
-}
-
-async function pollMonitor() {
-  let r;
-  try { r = await api(`/api/monitor?since=${mon.since}`); } catch (e) { return; }
-  if (!r.exists) { renderMonitorControls(null); return; }
-  if (r.folder !== mon.folder) { mon = { catalog: [], samples: [], markers: [], since: -1, folder: r.folder, running: r.running }; r = await api(`/api/monitor?since=-1`); }
-  const firstCatalog = !mon.catalog.length && r.catalog.length;
-  mon.catalog = r.catalog; mon.markers = r.markers; mon.running = r.running;
-  for (const s of r.samples) mon.samples.push(s);
-  if (mon.samples.length) mon.since = mon.samples[mon.samples.length - 1][0];
-  if (mon.samples.length > 30000) mon.samples.splice(0, mon.samples.length - 30000);
-  if (firstCatalog) {
-    if (!tiles || !tiles.length) tiles = DEFAULT_TILES.filter(k => catalogEntry(k));
-    buildTiles(); renderPicker();
-  }
-  drawTiles(); renderCodes(r.code_events); renderMonitorControls(r);
-}
-
-function renderMonitorControls(r) {
-  const connected = state && state.connected, running = r && r.running;
-  const stepBusy = state && state.job && state.job.running;
-  $("mon-start").hidden = !!running; $("mon-stop").hidden = !running;
-  $("mon-start").disabled = !connected || stepBusy;
-  $("mon-tools").hidden = !running;
-  if (!r) { $("mon-status").textContent = connected ? "Ready. Records every reading the truck supports." : "Records every reading the truck supports. Connect first."; $("mon-saved").hidden = true; return; }
-  if (running) {
-    $("mon-status").textContent = r.phase !== "recording"
-      ? "Reading codes, readiness and on-board test results first…"
-      : `Recording ${r.catalog.length} readings · ${fmt(r.elapsed)} · ${r.count.toLocaleString()} samples (${r.rate} per second)`;
-    $("mon-status").className = "ok"; $("mon-saved").hidden = true;
-  } else {
-    $("mon-status").textContent = r.error || (r.saving ? "Saving…" : "Stopped.");
-    $("mon-status").className = r.error ? "bad" : "muted";
-    $("mon-saved").hidden = false;
-    $("mon-saved-text").textContent = `Saved ${fmt(r.elapsed)} of data in "${r.folder}".`;
-    if (!r.saving && historyFor !== r.folder) { historyFor = r.folder; loadHistory(); }
-  }
-}
-
-$("mon-start").onclick = async () => {
-  try { await api("/api/monitor/start", { notes: $("mon-notes").value }); } catch (e) { $("mon-status").textContent = e.message; $("mon-status").className = "bad"; }
-  pollMonitor(); poll();
-};
-$("mon-stop").onclick = async () => { $("mon-stop").disabled = true; await api("/api/monitor/stop", { notes: $("mon-notes").value }).catch(() => {}); setTimeout(() => { $("mon-stop").disabled = false; }, 3000); };
-$("marker-add").onclick = async () => {
-  const text = $("marker-text").value.trim() || "Marker";
-  try { await api("/api/monitor/marker", { text }); $("marker-text").value = ""; pollMonitor(); } catch (e) { $("mon-status").textContent = e.message; }
-};
-$("marker-text").addEventListener("keydown", e => { if (e.key === "Enter") $("marker-add").click(); });
-$("window").onchange = () => { windowS = +$("window").value; saveLayout(); drawTiles(); };
-$("tile-add").onclick = () => { const k = $("tile-pick").value; if (!catalogEntry(k)) return; tiles = (tiles || []).concat(k); saveLayout(); buildTiles(); renderPicker(); drawTiles(); };
-$("tile-all").onclick = () => { tiles = mon.catalog.map(c => c.key); saveLayout(); buildTiles(); renderPicker(); drawTiles(); };
-$("tile-reset").onclick = () => { tiles = DEFAULT_TILES.filter(k => catalogEntry(k)); saveLayout(); buildTiles(); renderPicker(); drawTiles(); };
-function showTires(t) {
-  $("tire-in").value = t.tire_in; $("pcm-tire-in").value = t.pcm_tire_in;
-  const f = t.tire_in / t.pcm_tire_in;
-  $("tire-summary").textContent = Math.abs(f - 1) < 0.001
-    ? `${t.tire_in} in, no correction`
-    : `${t.tire_in} in on a truck set for ${t.pcm_tire_in} in (speed ×${f.toFixed(3)})`;
-}
-const UPDATE_TEXT = {
-  current: "You have the latest version.",
-  offline: "Could not reach GitHub (no internet?). Using the installed version.",
-  private: "Updates need the GitHub repository to be public.",
-  developer: "This copy is a git checkout, so it is not updated automatically.",
-  undone: "The newest version was tried and would not run on this PC. Using the version before it.",
-};
-function shortDate(iso) { return iso ? new Date(iso).toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" }) : ""; }
-const BG_TEXT = {
-  current: "this is the newest version", "tests running": "a newer version is still being tested on GitHub",
-  "tests failed": "the newest version failed its tests on GitHub, so it was left alone",
-  offline: "GitHub could not be reached; it tries again within the hour",
-};
-function backgroundText(b) {
-  if (!b || !b.checked_at) return "Daily background check: none yet.";
-  const when = new Date(b.checked_at * 1000).toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
-  const short = c => c && c.commit ? c.commit.slice(0, 7) : "";
-  const what = b.status === "updated" ? `updated to ${short(b.installed)} (${(b.installed || {}).message || ""})`
-    : b.status === "undone" ? `version ${short(b.latest)} would not run here, so the version before was put back${b.error ? ` (${b.error})` : ""}`
-    : BG_TEXT[b.status] || `the check failed: ${b.error || "unknown error"}`;
-  return `Last background check, ${when}: ${what}.`;
-}
-function showVersion(v) {
-  $("bg-update").textContent = backgroundText(v.background);
-  const last = v.last_check || {};
-  const inst = (v.installed && v.installed.commit) ? v.installed : (last.installed || {});
-  $("ver-summary").textContent = inst.commit ? `${inst.commit.slice(0, 7)} from ${shortDate(inst.date)}` : "not recorded yet";
-  if (last.status) {
-    $("update-msg").textContent = last.status === "updated" ? "Updated at the last start." : (UPDATE_TEXT[last.status] || `Update failed: ${last.error || "unknown error"}`);
-    $("update-msg").className = last.status === "updated" || last.status === "current" ? "ok" : "muted";
-  }
-  const fresh = last.status === "updated" && Date.now() - new Date(last.checked_at).getTime() < 15 * 60 * 1000;
-  $("updated-banner").hidden = !fresh;
-  if (fresh) $("updated-banner").textContent = `Updated to the newest version: ${(last.installed || {}).message || ""}`;
-}
-$("auto-update").onchange = () => api("/api/settings", { auto_update: $("auto-update").checked }).catch(() => {});
-$("update-now").onclick = async () => {
-  $("update-now").disabled = true; $("update-msg").textContent = "Checking…"; $("update-msg").className = "muted";
-  try {
-    const r = await api("/api/update", {});
-    if (r.status === "updated") { $("update-msg").textContent = "Updated. Close this tab and open the app again to use it."; $("update-msg").className = "ok"; }
-    else { $("update-msg").textContent = UPDATE_TEXT[r.status] || `Update failed: ${r.error || "unknown error"}`; $("update-msg").className = r.status === "current" ? "ok" : "bad"; }
-    $("ver-summary").textContent = r.installed && r.installed.commit ? `${r.installed.commit.slice(0, 7)} from ${shortDate(r.installed.date)}` : $("ver-summary").textContent;
-  } catch (e) { $("update-msg").textContent = e.message; $("update-msg").className = "bad"; }
-  $("update-now").disabled = false;
-};
-$("tire-save").onclick = async () => {
-  try {
-    showTires(await api("/api/settings", { tire_in: +$("tire-in").value, pcm_tire_in: +$("pcm-tire-in").value }));
-    $("tire-msg").textContent = "Saved. Applies to the next recording."; $("tire-msg").className = "ok";
-  } catch (e) { $("tire-msg").textContent = e.message; $("tire-msg").className = "bad"; }
-};
-// ---- In-Jeep logger -------------------------------------------------------
+// ---- The Pi ---------------------------------------------------------------
 function ago(epoch, now) {
   const s = Math.max(0, now - epoch);
   if (s < 90) return "just now";
@@ -987,58 +562,60 @@ function ago(epoch, now) {
   if (s < 129600) return `${Math.round(s / 3600)} hours ago`;
   return `${Math.round(s / 86400)} days ago`;
 }
-const carName = () => (state && state.app && state.app.name) || "Jeep";
+
+// Resting voltage of one LiFePO4 cell against its charge, as published. The power board gives volts
+// only, and this cell's voltage is nearly flat in the middle, so the percentage is rough.
+const CELL = [[2.5, 0], [3.0, 9], [3.13, 14], [3.2, 17], [3.23, 20], [3.25, 30], [3.28, 40], [3.3, 70], [3.33, 90], [3.35, 99], [3.4, 100]];
+function cellPercent(v) {
+  if (v <= CELL[0][0]) return 0;
+  for (let i = 1; i < CELL.length; i++) if (v <= CELL[i][0]) { const [a, p] = CELL[i - 1], [b, q] = CELL[i]; return Math.round((p + (q - p) * (v - a) / (b - a)) / 10) * 10; }
+  return 100;
+}
 async function pollPi() {
-  if ($("panel-pi").hidden) return;
   const r = await api("/api/pi").catch(() => null);
   if (!r) return;
+  const s = r.status || {}, b = s.logger_build || {}, pc = r.pc_build || {}, u = s.update || {}, problems = [];
   // One receiver serves every car. This car's pairing code is made by Install on Pi, so before
   // that a receiver that is up counts as running. After it, one that refuses the code is an old copy.
   const up = r.receiver_running || (r.receiver_other && !r.paired);
-  $("rcv-status").innerHTML = !up && r.receiver_other
-    ? `<span class="dot"></span><span class="bad">An older copy of the receiver is running and doesn't know the ${esc(carName())}. Restart this PC once.</span>`
-    : up
-    ? `<span class="dot on"></span>Running${r.addresses.length ? ` on ${esc(r.addresses.join(", "))}` : ""}`
-    : `<span class="dot"></span>Not running`;
+  $("rcv-short").textContent = up ? "Running" : "Not running";
+  $("rcv-status").textContent = up ? `Running${r.addresses.length ? ` on ${r.addresses.join(", ")}` : ""}.` : r.receiver_other ? "An older copy is running." : "Not running.";
+  if (!up) problems.push(r.receiver_other ? `An older copy of the drive receiver is running and doesn't know the ${carName()}. Restart this PC once.` : "The drive receiver is not running, so drives can't arrive. Open Drive receiver below and start it.");
   $("rcv-start").hidden = up || r.receiver_other;
   $("rcv-auto-row").hidden = !r.autostart_supported;
-  $("rcv-auto").checked = r.autostart;
+  if (document.activeElement !== $("rcv-auto")) $("rcv-auto").checked = r.autostart;
   $("rcv-update").textContent = backgroundText(r.background);
-  $("pi-wake-hint").hidden = !r.mac;
-  $("pi-wake-mac").textContent = r.mac || "";
-  const s = r.status || {};
+  $("pi-wake-hint").hidden = !r.mac; $("pi-wake-mac").textContent = r.mac || "";
+
+  const same = b.build && pc.build && b.build === pc.build;
+  if (u.state === "needs Install on Pi") problems.push("A setup file changed. Open Install the logger on a Pi below and press Install on Pi.");
+  if (u.state === "failed") problems.push(`The Pi could not update itself: ${u.error || "unknown error"}`);
+  if (s.update_rolled_back && s.update_rolled_back.build) problems.push("The Pi's last update kept failing, so it went back to the version before.");
+  if (s.settings_problem) problems.push(`The Pi's settings file has a problem: ${s.settings_problem}.`);
+  if (s.drives_not_sendable) problems.push(`${plural(Object.keys(s.drives_not_sendable).length, "drive")} on the Pi can't be sent: ${Object.values(s.drives_not_sendable)[0]}`);
+  if (s.recordings_set_aside && s.recordings_set_aside.length) problems.push(`${plural(s.recordings_set_aside.length, "damaged recording")} kept aside on the Pi.`);
+  $("pi-problems").hidden = !problems.length;
+  $("pi-problems").innerHTML = problems.length ? `<h3 class="bad">Needs attention</h3>${problems.map(p => `<p style="margin:4px 0 0">${esc(p)}</p>`).join("")}` : "";
+
+  const facts = [];
   if (s.heard_at) {
-    const bits = [`Last checked in <b>${ago(s.heard_at, r.now)}</b>`];
-    if (s.state) bits.push(`it was ${esc(s.state)}`);
-    bits.push(`${s.drives_waiting ?? 0} drive${s.drives_waiting === 1 ? "" : "s"} waiting to be sent`);
-    if (s.board_battery_mv) bits.push(`power board battery ${(s.board_battery_mv / 1000).toFixed(2)} V`);
-    if (s.free_mb) bits.push(`${(s.free_mb / 1000).toFixed(1)} GB free on its card`);
-    const b = s.logger_build || {}, pc = r.pc_build || {};
-    if (b.build) {
-      const same = pc.build && pc.build === b.build;
-      bits.push(`logger build ${esc(b.build)}${b.commit ? ` (commit ${esc(b.commit)})` : ""}` +
-        (pc.build ? (same ? " · same as this PC" : ` · <b>this PC has ${esc(pc.build)}${pc.commit ? ` (commit ${esc(pc.commit)})` : ""}` +
-          (("update" in s) ? ": the Pi updates itself when it's home, parked and has sent every drive</b>" : ": press Install on Pi to update it</b>")) : ""));
-    } else if (s.logger_version) bits.push(`logger ${esc(s.logger_version)} (an older install, from before builds were recorded)`);
-    const u = s.update || {};
-    if (s.update_rolled_back && s.update_rolled_back.build) bits.push(`<span class="bad">the self-update to ${esc(s.update_rolled_back.build)} kept failing and was undone</span>`);
-    if (s.update_waiting_for_restart) bits.push(`updated itself to ${esc(u.build)}: runs from its next start`);
-    else if (u.state === "needs Install on Pi") bits.push(`<b>a setup file changed: press Install on Pi</b>`);
-    else if (u.state === "failed") bits.push(`<span class="bad">self-update failed: ${esc(u.error)}</span>`);
-    $("pi-status").innerHTML = bits.join(" · ");
-    $("pi-status").className = "";
-  }
+    facts.push(["Last checked in", ago(s.heard_at, r.now), s.state ? `It was ${s.state}.` : ""]);
+    facts.push(["Drives waiting to be sent", String(s.drives_waiting ?? 0)]);
+    if (s.board_battery_mv) {
+      const v = s.board_battery_mv / 1000, pct = cellPercent(v), outside = s.board_input_mv > 4000;
+      facts.push(["Backup battery", `About ${pct}%`, `${v.toFixed(2)} V${outside ? ", on outside power, which can make it read high" : ""}. Rough estimate.`, pct]);
+    }
+    const old = s.logger_version && !b.build;
+    facts.push(["Logger version", s.update_waiting_for_restart ? "Updated, runs from its next start" : same ? "Same as this PC" : old ? "Very old" : b.build && pc.build ? "Not the same as this PC yet" : "Unknown",
+      `${b.commit ? `Pi ${b.commit}` : ""}${!same && pc.commit ? `, this PC ${pc.commit}` : ""}${!same && !old && "update" in s ? ". The Pi updates itself." : ""}`]);
+    if (s.free_mb) facts.push(["Free space on its card", `${(s.free_mb / 1000).toFixed(1)} GB`]);
+  } else facts.push(["Last checked in", "Not yet", "It checks in when it is on and your home WiFi is in range."]);
+  facts.push(["Drive receiver on this PC", up ? "Running" : "Not running"]);
+  $("pi-facts").innerHTML = facts.map(([k, v, small, pct]) => `<div><dt>${esc(k)}</dt><dd>${esc(v)}${pct === undefined ? "" : `<span class="meter" aria-hidden="true"><i style="width:${pct}%"></i></span>`}${small ? `<small>${esc(small)}</small>` : ""}</dd></div>`).join("");
+  $("foot-pi").textContent = problems.length ? "The Pi page needs attention" : s.heard_at ? `Pi checked in ${ago(s.heard_at, r.now)}` : "The Pi hasn't checked in yet";
+  $("sv-short").textContent = s.survey_session_armed ? "Ready" : s.survey_mapping_done ? "Finished" : "Not finished";
+  $("install-short").textContent = b.build ? "Installed" : "";
   renderSurvey(s, r.requests || {});
-  if (r.drives.length && !(document.activeElement.classList.contains("drivenote") && $("pi-drives").contains(document.activeElement))) {
-    const rows = r.drives.map(d => `<tr><td>${esc(d.folder.replace(/ \w+ (drive|no start).*$/, ""))}</td>
-      <td>${d.duration_s ? fmt(d.duration_s) : ""}</td><td>${d.no_start ? `no start${d.lowest_v != null ? `, lowest ${d.lowest_v} V` : ""}` : d.mpg ? `about ${d.mpg} mpg` : ""}</td>
-      <td>${d.check_engine_light_on ? "light ON" : d.check_engine_light_on === false ? "light off" : ""}${d.code_changes ? ` · ${d.code_changes} code change${d.code_changes === 1 ? "" : "s"}` : ""}${d.recovered ? " · <span class='muted'>saved after a power cut</span>" : ""}</td>
-      <td>${d.has_report ? `<button class="link" data-view="${esc(d.folder)}">View report</button> · ` : ""}<button class="link" data-open="${esc(d.folder)}">Open folder</button></td><td>${noteBox(d)}</td></tr>`);
-    $("pi-drives").innerHTML = `<table><tr><th>Started</th><th>Length</th><th>Fuel</th><th>Check engine</th><th></th><th>Notes</th></tr>${rows.join("")}</table>`;
-    $("pi-drives").className = "";
-    $("pi-drives").querySelectorAll("[data-view]").forEach(b => b.onclick = () => window.open(`/view?f=${encodeURIComponent(b.dataset.view + "/report.md")}`, "_blank"));
-    $("pi-drives").querySelectorAll("[data-open]").forEach(b => b.onclick = () => api("/api/open", { folder: b.dataset.open }));
-  }
 }
 function renderSurvey(s, req) {
   const armed = !!s.survey_session_armed, done = !!s.survey_mapping_done, want = req.survey;
@@ -1054,6 +631,7 @@ function renderSurvey(s, req) {
 }
 $("sv-arm").onclick = () => api("/api/pi/survey", { arm: true }).then(pollPi).catch(e => { $("pi-err").textContent = e.message; });
 $("sv-cancel").onclick = () => api("/api/pi/survey", { arm: false }).then(pollPi).catch(e => { $("pi-err").textContent = e.message; });
+
 function renderPiJob() {
   const job = state && state.job;
   const mine = job && job.step === "pi-install";
@@ -1076,6 +654,7 @@ $("pi-install").onclick = async () => {
 };
 $("pi-stop").onclick = () => api("/api/stop", {}).then(poll);
 $("pi-wake-use").onclick = (e) => { e.preventDefault(); $("pi-wake").value = $("pi-wake-mac").textContent; };
+
 $("rcv-start").onclick = () => api("/api/pi/receiver", {}).then(() => setTimeout(pollPi, 1500)).catch(e => { $("pi-err").textContent = e.message; });
 $("rcv-auto").onchange = () => api("/api/pi/autostart", { on: $("rcv-auto").checked }).then(() => setTimeout(pollPi, 1500)).catch(e => { $("pi-err").textContent = e.message; });
 // The Pi's name or address as last typed for this car, kept without waiting for an install. A cookie
@@ -1101,8 +680,77 @@ async function loadPiForm() {
     else if (id === "pi-host") $(id).value = `${a.pi_host}.local`;
   }
 }
-setInterval(pollPi, 5000);
-// ---- Hidden engine data (decoder) -------------------------------------------
+
+
+// ---- Settings -------------------------------------------------------------
+const UPDATE_TEXT = {
+  current: "You have the latest version.",
+  offline: "Could not reach GitHub (no internet?). Using the installed version.",
+  private: "Updates need the GitHub repository to be public.",
+  developer: "This copy is a git checkout, so it is not updated automatically.",
+  undone: "The newest version was tried and would not run on this PC. Using the version before it.",
+};
+function shortDate(iso) { return iso ? new Date(iso).toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" }) : ""; }
+const BG_TEXT = {
+  current: "this is the newest version", "tests running": "a newer version is still being tested on GitHub",
+  "tests failed": "the newest version failed its tests on GitHub, so it was left alone",
+  offline: "GitHub could not be reached; it tries again within the hour",
+};
+function backgroundText(b) {
+  if (!b || !b.checked_at) return "Daily background check: none yet.";
+  const when = new Date(b.checked_at * 1000).toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
+  const short = c => c && c.commit ? c.commit.slice(0, 7) : "";
+  const what = b.status === "updated" ? `updated to ${short(b.installed)} (${(b.installed || {}).message || ""})`
+    : b.status === "undone" ? `version ${short(b.latest)} would not run here, so the version before was put back${b.error ? ` (${b.error})` : ""}`
+    : BG_TEXT[b.status] || `the check failed: ${b.error || "unknown error"}`;
+  return `Last background check, ${when}: ${what}.`;
+}
+
+function showVersion(v) {
+  $("bg-update").textContent = backgroundText(v.background);
+  const last = v.last_check || {}, inst = v.installed && v.installed.commit ? v.installed : (last.installed || {});
+  $("ver-summary").textContent = inst.commit ? `${last.status === "current" || last.status === "updated" ? "Up to date, " : ""}${inst.commit.slice(0, 7)} from ${shortDate(inst.date)}` : "Not recorded yet";
+  if (last.status) $("update-msg").textContent = last.status === "updated" ? "Updated at the last start." : (UPDATE_TEXT[last.status] || `Update failed: ${last.error || "unknown error"}`);
+  const fresh = last.status === "updated" && Date.now() - new Date(last.checked_at).getTime() < 15 * 60 * 1000;
+  $("updated-banner").hidden = !fresh;
+  if (fresh) $("updated-banner").textContent = `Updated to the newest version: ${(last.installed || {}).message || ""}`;
+}
+$("auto-update").onchange = () => api("/api/settings", { auto_update: $("auto-update").checked }).catch(e => { $("update-msg").textContent = e.message; });
+$("update-now").onclick = async () => {
+  $("update-now").disabled = true; $("update-msg").textContent = "Checking…"; $("update-msg").className = "";
+  try {
+    const r = await api("/api/update", {});
+    $("update-msg").textContent = r.status === "updated" ? "Updated. Close this tab and open the app again to use it." : UPDATE_TEXT[r.status] || `Update failed: ${r.error || "unknown error"}`;
+    $("update-msg").className = r.status === "updated" || r.status === "current" ? "ok" : "bad";
+    if (r.installed && r.installed.commit) $("ver-summary").textContent = `${r.installed.commit.slice(0, 7)} from ${shortDate(r.installed.date)}`;
+  } catch (e) { $("update-msg").textContent = e.message; $("update-msg").className = "bad"; }
+  $("update-now").disabled = false;
+};
+function showTires(t) {
+  $("tire-in").value = t.tire_in; $("pcm-tire-in").value = t.pcm_tire_in;
+  const f = t.tire_in / t.pcm_tire_in;
+  $("tire-summary").textContent = Math.abs(f - 1) < 0.001 ? `${t.tire_in} in` : `${t.tire_in} in, set for ${t.pcm_tire_in} in`;
+}
+$("tire-save").onclick = async () => {
+  try {
+    showTires(await api("/api/settings", { tire_in: +$("tire-in").value, pcm_tire_in: +$("pcm-tire-in").value }));
+    $("tire-msg").textContent = "Saved. Applies to the next recording made with a cable. For the Pi, run Install on Pi."; $("tire-msg").className = "ok";
+  } catch (e) { $("tire-msg").textContent = e.message; $("tire-msg").className = "bad"; }
+};
+$("open").onclick = () => api("/api/open", {}).catch(() => {});
+$("zip").onclick = async () => {
+  $("zip").disabled = true; $("zip-result").textContent = "Working…";
+  try { const r = await api("/api/zip", {}); $("zip-result").textContent = `Saved ${r.zip.split(/[\\/]/).pop()}`; } catch (e) { $("zip-result").textContent = e.message; }
+  $("zip").disabled = false;
+};
+$("quit").onclick = async () => {
+  if (state && state.monitoring) { $("quit-err").textContent = "A recording is running. Stop and save it first."; return; }
+  if (state && state.job && state.job.running && state.job.step !== "pi-install") { $("quit-err").textContent = "The car is still being read. Stop that first."; return; }
+  const title = $("app-title").textContent;
+  await api("/api/quit", {}).catch(() => {});
+  document.body.innerHTML = `<p style="padding:40px;font-size:18px">${esc(title)} has closed. You can close this tab.</p>`;
+};
+
 let decPolls = 0;
 function decTable(head, rows) {
   return `<table><tr>${head.map(h => `<th>${h}</th>`).join("")}</tr>${rows.map(r => `<tr>${r.map(c => `<td>${c}</td>`).join("")}</tr>`).join("")}</table>`;
@@ -1116,6 +764,7 @@ async function loadDecoder() {
   $("dec-msg").className = r.error ? "bad" : "muted";
   if (r.stale && !r.running && !r.error && r.report) $("dec-msg").textContent = "Newer drives since the last run.";
   const d = r.report;
+  $("dec-short").textContent = r.running ? "Working…" : d ? `Last run ${shortDate(d.generated_at)}` : "";
   $("dec-view").hidden = !d;
   if (!d) {
     if (r.drives_with_items) $("dec-summary").textContent = `${r.drives_with_items} drive${r.drives_with_items === 1 ? "" : "s"} with hidden items so far.`;
@@ -1143,29 +792,120 @@ async function loadDecoder() {
 }
 $("dec-run").onclick = () => { $("dec-msg").textContent = "Working through the drives…"; api("/api/decoder/run", {}).then(() => setTimeout(loadDecoder, 1000)).catch(e => { $("dec-msg").textContent = e.message; }); };
 $("dec-view").onclick = () => window.open(`/view?f=${encodeURIComponent("decoder/decoder-report.md")}`, "_blank");
-setInterval(() => {
-  if ($("panel-pi").hidden) { decPolls = 0; return; }
-  if (decPolls++ % 6 === 0 || $("dec-run").disabled) loadDecoder();  // every 30 s, or every 5 s while it works
-}, 5000);
-$("mon-view").onclick = () => window.open(`/view?f=${encodeURIComponent(mon.folder + "/report.md")}`, "_blank");
-$("mon-open").onclick = () => api("/api/open", { folder: mon.folder });
+
+// ---- The cable ------------------------------------------------------------
+async function loadPorts() {
+  const ports = await api("/api/ports").catch(() => []), sel = $("port"), keep = sel.value;
+  sel.innerHTML = ports.map(p => `<option value="${esc(p.device)}">${esc(p.device)}  ${esc(p.description)}</option>`).join("") || `<option value="">No adapter found</option>`;
+  if (ports.some(p => p.device === keep)) sel.value = keep;
+}
+$("refresh").onclick = loadPorts;
+$("connect").onclick = async () => {
+  $("connect-err").textContent = "";
+  if (!$("port").value) { $("connect-err").textContent = "No adapter found. Plug it in, then press Refresh list."; return; }
+  $("connect").disabled = true; $("connect").textContent = "Connecting…";
+  try { await api("/api/connect", { port: $("port").value }); }
+  catch (e) { $("connect-err").textContent = `${e.message}. Check that the key is on and the cable is plugged in, then try again.`; }
+  $("connect").disabled = false; $("connect").textContent = "Connect";
+  poll();
+};
+$("disconnect").onclick = async () => { await api("/api/disconnect", {}).catch(e => { $("connect-err").textContent = e.message; }); poll(); };
+document.querySelectorAll("[data-step]").forEach(b => b.onclick = async () => {
+  $("connect-err").textContent = "";
+  try { await api("/api/run", { step: b.dataset.step }); } catch (e) { $("connect-err").textContent = e.message; }
+  poll();
+});
+$("stop").onclick = () => api("/api/stop", {}).then(poll);
+$("job-view").onclick = () => openReport(state.job.folder);
+
+function fmtVal(v, unit) {
+  if (v === undefined || v === null) return "–";
+  const a = Math.abs(v);
+  if (unit === "V" || unit === "ratio") return v.toFixed(2);
+  if (unit === "rpm" || unit === "s" || unit === "count" || a >= 1000) return Math.round(v).toLocaleString();
+  return a >= 100 ? v.toFixed(0) : v.toFixed(1);
+}
+
+let mon = null, monFolder = null, latest = {}, since = -1, savedFor = null;
+async function pollMonitor() {
+  const r = await api(`/api/monitor?since=${since}`).catch(() => null);
+  if (!r) return;
+  if (!r.exists) { mon = null; renderMonitor(); return; }
+  if (r.folder !== monFolder) { monFolder = r.folder; latest = {}; since = -1; }
+  for (const [t, v] of r.samples) { Object.assign(latest, v); since = t; }
+  mon = r;
+  if (!r.running && !r.saving && savedFor !== r.folder) { savedFor = r.folder; loadDrives(); }
+  renderMonitor();
+}
+function renderMonitor() {
+  const running = !!(mon && mon.running), connected = !!(state && state.connected), busy = !!(state && state.job && state.job.running);
+  $("mon-start").hidden = running; $("mon-stop").hidden = !running; $("mark-row").hidden = !running;
+  $("mon-start").disabled = !connected || busy;
+  $("mon-saved").hidden = !mon || running || mon.saving || !!mon.error;
+  $("mon-status").className = mon && mon.error ? "bad" : "muted";
+  $("mon-status").textContent = !mon ? "Recording saves every reading until you stop it. Don't watch the screen while driving."
+    : running ? (mon.phase !== "recording" ? "Reading trouble codes and self-tests first…" : `Recording ${mon.catalog.length} readings for ${fmt(mon.elapsed)}.`)
+    : mon.error || (mon.saving ? "Saving…" : `Saved ${fmt(mon.elapsed)} of data.`);
+  $("code-changes").innerHTML = ((mon && mon.code_events) || []).map(e => `<p>${fmt(e.t)}: check engine light ${e.mil_on ? "on" : "off"}, ${plural(e.dtc_count || 0, "stored code")}${e.codes ? `. ${esc(Object.entries(e.codes).map(([k, v]) => `${k}: ${v.length ? v.join(", ") : "none"}`).join("; "))}` : ""}</p>`).join("");
+  $("readings").innerHTML = running ? mon.catalog.filter(c => latest[c.key] !== undefined).map(c => `<div><span>${esc(c.name)}</span><b>${fmtVal(latest[c.key], c.unit)} ${esc(c.unit)}</b></div>`).join("") : "";
+}
+$("mon-start").onclick = async () => { try { await api("/api/monitor/start", { notes: $("mon-notes").value }); } catch (e) { $("connect-err").textContent = e.message; } pollMonitor(); poll(); };
+$("mon-stop").onclick = async () => { $("mon-stop").disabled = true; await api("/api/monitor/stop", { notes: $("mon-notes").value }).catch(() => {}); setTimeout(() => { $("mon-stop").disabled = false; }, 3000); };
+$("marker-add").onclick = async () => {
+  try { await api("/api/monitor/marker", { text: $("marker-text").value.trim() || "Marker" }); $("marker-text").value = ""; } catch (e) { $("connect-err").textContent = e.message; }
+};
+$("marker-text").onkeydown = e => { if (e.key === "Enter") $("marker-add").click(); };
+$("mon-view").onclick = () => openReport(monFolder);
+$("mon-open").onclick = () => api("/api/open", { folder: monFolder }).catch(() => {});
+
+// ---- State ----------------------------------------------------------------
+function render() {
+  const a = state.app || {}, v = state.vehicle || {}, job = state.job && state.job.step !== "pi-install" ? state.job : null;
+  if (carNamed !== a.vehicle) {
+    carNamed = a.vehicle;
+    $("app-title").textContent = document.title = a.title;
+    document.body.classList.toggle("trax", a.vehicle === "trax");
+    document.querySelectorAll(".car").forEach(e => { e.textContent = a.name; });
+    $("pi-name-hint").textContent = a.pi_host;
+    loadPiForm();
+    if (page === "dive") loadDive();
+    if (page === "drives") renderDrives();
+  }
+  $("datadir").textContent = state.data_dir;
+  $("conn").textContent = state.connected ? (v.simulator ? "Simulator: not real data" : `Connected on ${state.port}`) : "Not connected";
+  $("connect").hidden = state.connected; $("disconnect").hidden = !state.connected;
+  $("port").disabled = $("refresh").disabled = state.connected;
+  $("cable-tools").hidden = !state.connected && !mon;
+  $("vehicle").innerHTML = state.connected ? `VIN <b>${esc(v.vin || "not reported")}</b>, battery <b>${v.battery ?? "?"} V</b>, check engine light <b>${v.mil_on ? "on" : "off"}</b>${v.dtc_count ? `, ${plural(v.dtc_count, "code")}` : ""}${v.simulator ? `. <b class="bad">Simulated data, not a real car</b>` : ""}` : "";
+  const busy = (state.job && state.job.running) || state.monitoring;
+  document.querySelectorAll("[data-step]").forEach(b => { b.disabled = !state.connected || busy; });
+  $("foot-busy").textContent = state.monitoring ? "Recording with the cable" : state.job && state.job.running ? state.job.title : "";
+  $("job-box").hidden = !job;
+  if (job) {
+    $("job-title").textContent = job.title; $("job-state").textContent = job.running ? `${fmt(job.elapsed)}…` : job.ok ? "Finished" : "Did not finish";
+    $("stop").hidden = !job.running; $("job-view").hidden = job.running || !job.folder || !job.ok;
+    $("log").textContent = job.log.join("\n");
+  }
+  renderPiJob();
+}
+async function poll() {
+  try { state = await api("/api/state"); $("stopped").hidden = true; render(); } catch (e) { $("stopped").hidden = false; }
+}
 
 (async () => {
+  await poll();
+  await loadRepairs();
+  showPage(location.hash.slice(1));
+  pollPi();
   api("/api/settings").then(t => { showTires(t); $("auto-update").checked = t.auto_update !== false; }).catch(() => {});
   api("/api/version").then(showVersion).catch(() => {});
-  const saved = await api("/api/layout").catch(() => ({}));
-  if (saved.tiles && saved.tiles.length) tiles = saved.tiles;
-  if (saved.window) { windowS = saved.window; $("window").value = String(saved.window); }
-  let tab = "dash"; try { tab = localStorage.getItem("tab") || "dash"; } catch (e) {}
-  showTab(tab);
-  buildTiles(); renderPicker();
-  pollMonitor(); setInterval(pollMonitor, 1000);
+  loadDecoder(); pollMonitor();
+  setInterval(poll, 1000);
+  setInterval(() => { if (page === "settings" || (state && state.monitoring) || (mon && (mon.running || mon.saving))) pollMonitor(); }, 1000);
+  setInterval(pollPi, 5000);
+  setInterval(() => { if (page === "drives" || page === "trends") loadDrives(); if (page === "dive") loadDive(); }, 60000);
+  setInterval(() => { if (page === "settings" && $("dec-run").disabled) loadDecoder(); }, 5000);
 })();
-
-loadPorts();
-poll();
-setInterval(poll, 1000);
-setInterval(pollLive, 2500);
 </script>
 </body>
 </html>

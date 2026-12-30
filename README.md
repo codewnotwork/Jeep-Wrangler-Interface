@@ -20,52 +20,41 @@ and choose Send to > Desktop (create shortcut). If the app fails to start, the `
 the error in a pop-up and saves it to `Documents\jeep-data\last-error.txt`. The `.bat` runs
 the app in a window that stays open, so any error stays on screen.
 
-Press **Connect**, then use the **Dashboard** tab:
+The app has a side menu with six pages:
 
-- **Start monitoring** records every reading the truck answers (all supported standard
-  readings plus the Chrysler extras such as transmission temperature, when the truck
-  reports them) until you press **Stop and save**.
-- **Tiles**: pick a reading from the list and press Add tile. Each tile shows the current
-  value, the low and high, and a trend line. Drag tiles to rearrange them, press the x to
-  remove one. Your layout is remembered. The window selector sets how far back the trend
-  lines go (1 to 60 minutes).
-- **Markers**: type what you just changed ("A/C on", "cleaned throttle body") and press
-  Add marker. It shows as a line on every trend and the saved report compares the
-  readings before and after it.
-- **Trouble codes during this recording**: the check engine light, the stored code count
-  and the pending codes are read every 30 seconds; any change is saved at once with every
-  code and the freeze frame. The app collects and tidies data only: it does not judge what
-  the readings mean. That is left to whoever reads the report (an AI model or a mechanic).
-- **Notes** (optional): anything worth knowing about the recording, such as "stereo on" or "A/C on".
-  You can edit it while recording; it is saved with the report when you press Stop and save.
-- **Tire size**: both boxes match by default (no correction). Change them only if the tires are
-  clearly a different size from what the truck is set up for; speed, distance and mpg are then
-  corrected for the difference.
-- **Battery check**: press Start monitoring with the key on and the engine off, then start the
-  engine. The app watches the voltage while it cranks and saves the resting voltage and the lowest
-  point.
-- **Drive history** (bottom of the Dashboard): one point per saved recording, so the same commute
-  can be compared over weeks: mpg, warm-up time and the share of fuel burned warming
-  up, long-term fuel correction at idle and at cruise, idle steadiness, resting and cranking
-  voltage, and charging (seconds until charging, running average and lowest, time below 13 V).
-  The mpg comes from the fuel the engine computer reports, uncorrected; drives without that
-  reading show an air flow estimate, marked as one. The table under the charts has a notes box for
-  every drive (saved as `drive-notes.txt` in its folder), and below it is the **Repair log**: date,
-  odometer and what was done, kept in `repair-log.csv`. The same numbers for every drive are in
-  `all-drives.csv`, made again each time a drive arrives or the app opens.
-- **Stop and save** writes a folder under `Documents\jeep-data` holding `report.md` and
-  `report.json` (written for an AI model or a mechanic to read: codes, readiness and on-board
-  test results, statistics for every reading, code checks, before/after each marker), `log.csv` (every sample) and
-  `markers.json`.
+- **Drives**: every drive, newest first, with its length, miles, mpg, a note of your own (saved as
+  `drive-notes.txt` in the drive's folder) and its report.
+- **Trends**: one point per drive of two minutes or more, in four groups (fuel, warm-up, battery and
+  charging, engine and transmission). Filter by trip length or by cold and warm start, compare the
+  averages before and after a repair, and click a dot for its drive. Mpg by trip length is total
+  miles divided by total gallons. It comes from the fuel the engine computer reports, uncorrected;
+  a car without that reading shows an air flow estimate, marked as one. The two are never mixed.
+  The same numbers for every drive are in `all-drives.csv`, made again each time a drive arrives or
+  the app opens.
+- **Deeper Dive**: conclusions that Claude writes from the saved drives. The app only shows them,
+  from `deeper-dive.json` in the data folder; it works out nothing itself.
+- **Repairs**: date, odometer and what was done, kept in `repair-log.csv`.
+- **The Pi**: when the logger last checked in, what is waiting, its backup battery, the drive
+  receiver, the data survey, and Install on Pi. A problem shows at the top.
+- **Settings**: updates, tire size (leave both boxes the same unless the tires are clearly a different
+  size from what the car is set for) and the data folder. **Rarely used** holds the hidden engine data
+  decoder and **Read the car with a cable**: connect an OBDLink to record every reading, add markers,
+  read trouble codes or do a quick health check without the Pi.
+
+A recording made with the cable is a folder with `report.md` and `report.json` (written for an AI
+model or a mechanic to read), `log.csv` (every sample) and `markers.json`. The app collects and tidies
+data only: it does not judge what the readings mean.
+
+`deeper-dive.json` holds `written_by`, `written_at` (local time), `basis` (one or two sentences) and
+`groups`, each with a `title` and `items`. An item has `title`, `finding`, `meaning`, `settle` and
+`evidence`: a list of `{"type": "table", "columns", "rows"}` or `{"type": "lines", "label", "x_label",
+"y_range", "x_ticks", "series": [{"name", "points"}]}`. All text is shown as plain text.
 
 **Updates** happen by themselves: each time you open the app with an internet connection, it
 checks GitHub for a newer version and installs it before the window opens (your recordings and
 settings are not touched). The drive receiver also checks once a day in the background
 ([details](docs/raspberry-pi.md#day-to-day)). Offline, it starts as usual. You can turn this off, or check by hand,
-under "App version" on the Dashboard tab. This needs the GitHub repository to be public.
-
-The **Guided steps** tab keeps the one-button procedures (pedal map, record a drive, idle
-checks, transmission temperature scan, make a ZIP to send).
+under **Settings**. This needs the GitHub repository to be public.
 
 The app runs only on this computer (it is a small local web server, nothing is sent
 anywhere) and closes by itself a couple of minutes after its browser tab is closed. The
@@ -87,7 +76,7 @@ of the Wrangler launcher. It is the same app with the Trax profile, so:
   tire pressures (asked of the tire module at 241, which answers on 641). From the
   [OBDb Chevrolet-Trax set](https://github.com/OBDb/Chevrolet-Trax) (CC BY-SA 4.0); **none
   confirmed on the car yet**;
-- its logger tab is **In-Trax logger**, for a second Pi that rides in the Trax. Both Pis send to
+- its page **The Pi** is for a second Pi that rides in the Trax. Both Pis send to
   the same PC: one drive receiver serves both cars and tells them apart by the pairing code each
   Pi was given at Install on Pi. Trax drives arrive in `Documents\trax-data` as `... trax drive`.
   Both apps can be open at once, each showing its own car. Setup:
@@ -120,10 +109,9 @@ data folder and Pi name.
 
 A Raspberry Pi (4 Model B 1 GB, 3, Zero 2 W or Zero W) with a LiFePO4wered/Pi+ power board can live in the Jeep,
 record every drive by itself and send it to the PC over home WiFi. The app's
-**In-Jeep logger** tab installs it on the Pi with one button and lists the drives
-that arrive. Shopping list and setup steps: [docs/raspberry-pi.md](docs/raspberry-pi.md).
+page **The Pi** installs it with one button, and **Drives** lists what arrives. Shopping list and setup steps: [docs/raspberry-pi.md](docs/raspberry-pi.md).
 On every drive it also reads a few of the engine computer's 1,800 unlabeled items, and
-the tab's **Hidden engine data** card says which ones follow rpm, speed, a temperature or
+**Hidden engine data** in Settings says which ones follow rpm, speed, a temperature or
 the gear (`decoder.py`).
 
 ## Gauge test bench
