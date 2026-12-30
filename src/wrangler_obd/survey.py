@@ -59,6 +59,14 @@ OVERFLOW = ("BUFFERFULL", "DATAERROR", "<DATAERROR", "<RXERROR")   #: an answer 
 #: Stored codes, the ways services 18 and 19 give them without naming one. All only read.
 CODE_REQUESTS = ("1800FF00", "1801FF00", "1802FF00", "1803FF00", "1900", "1901FF", "1902FF", "1903", "190A", "190B",
                  "190C", "190D", "190E", "1914", "1915")
+#: Extended diagnostic session: (open, close). The first for older modules (KWP2000), the second for newer
+#: ones (UDS). Never 02 or 85, which are for programming.
+SESSIONS = (("1092", "1081"), ("1003", "1001"))
+SESSION_S = 10.0          #: a session is closed after this long, to look whether the truck still stands
+#: Memory (service 23): 4 bytes at the start of each 64 KB of the first 16 MB, in the older and newer form.
+MEMORY_REQUESTS = tuple(f"{form}{hh:02X}0000{size}" for form, size in (("23", "04"), ("231400", "04"))
+                        for hh in range(256))
+LATE = ("session", "memory")  #: the steps after a module's own items are read
 QUIET, BUSY, BUSY_TRIES = "ATST32", "ATSTFF", 3
 LAST_21, LAST_22 = 0xFF, 0xFFFF
 CHUNK = 256
@@ -211,6 +219,13 @@ def again_left(state: dict) -> int:
     return max(0, a.get("to", 0) - a.get("next", 0))
 
 
+def late_left(state: dict) -> list[tuple[str, str]]:
+    """(module, step) for the sessions and memory tests not finished yet."""
+    late = state.get("late") or {}
+    return [(key, step) for key in sorted(state["modules"]) for step in LATE
+            if not late.get(key, {}).get(step, {}).get("done")]
+
+
 def progress_text(state: dict) -> str:
     """One line on how far the survey has got, for the Pi's check-ins."""
     stage = state["stage"]
@@ -275,6 +290,7 @@ def work_left(state: dict) -> bool:
     if state["stage"] == "done":
         return False
     return (state["sweep_next"] <= SWEEP_LAST or bool(recheck_left(state)) or bool(places_left(state)) or again_left(state) > 0
+            or bool(late_left(state))
             or any(not all(m["done"].values()) for m in state["modules"].values()))
 
 
@@ -284,7 +300,8 @@ def work_left(state: dict) -> bool:
 def classify(messages: list[list[int]], request: str) -> tuple[str, object]:
     """("ok", data bytes) / ("neg", nrc) / ("none", None) for one request."""
     sid = int(request[:2], 16)
-    echo = list(bytes.fromhex(request[2:]))
+    # Services 18 (codes) and 23 (memory) answer without repeating the question, 19 repeats one byte of it.
+    echo = list(bytes.fromhex(request[2:]))[:{0x18: 0, 0x23: 0, 0x19: 1}.get(sid)]
     for m in messages:
         if m and m[0] == sid + 0x40 and m[1:1 + len(echo)] == echo:
             return "ok", m[1 + len(echo):]
@@ -295,7 +312,7 @@ def classify(messages: list[list[int]], request: str) -> tuple[str, object]:
 
 
 class Talker:
-    """Point the adapter at one module (request id ``req``, replies on ``resp``)."""
+    """Point the adapter at one module (request id ``req``, replies on ``resp``), 11-bit or 29-bit."""
 
     def __init__(self, elm: Elm327, req: int, resp: int):
         self.elm, self.req, self.resp = elm, req, resp
@@ -303,7 +320,10 @@ class Talker:
 
     def __enter__(self):
         e = self.elm
-        e.command(f"ATSH{self.req:03X}")
+        if self.req > 0x7FF:
+            for cmd in ("ATSP7", f"ATCP{self.req >> 24:02X}"):
+                e.command(cmd)
+        e.command(f"ATSH{self.req & 0xFFFFFF:03X}")
         e.command(f"ATCRA{self.resp:03X}")
         e.command(f"ATFCSH{self.req:03X}")
         e.command("ATFCSD300000")
@@ -322,6 +342,12 @@ class Talker:
 
     def __exit__(self, *exc):
         e = self.elm
+        if self.req > 0x7FF:
+            try:
+                e.reinit()  # back to the truck's own network
+            except Exception:  # noqa: BLE001 - as below
+                pass
+            return
         for cmd in ("ATFCSM0", "ATCRA", QUIET, f"ATSH{BROADCAST:03X}"):
             try:
                 e.command(cmd)
@@ -540,12 +566,16 @@ class Survey:
             if not all(mod["done"].values()):
                 self.map_module(request_id(key), mod)
                 return True
+        late = late_left(self.state)
+        if late and self.stopped():
+            self.late_step(*late[0])
+            return True
         if again_left(self.state) and self.stopped():
             start = again["next"]
             again["next"] = min(start + 8, again["to"])
             self.sweep([i for i in range(start, again["next"]) if i != ENGINE])
             return True
-        if self.state["sweep_next"] <= SWEEP_LAST or recheck_left(self.state) or places or again_left(self.state):
+        if self.state["sweep_next"] <= SWEEP_LAST or recheck_left(self.state) or places or late or again_left(self.state):
             time.sleep(2)  # the sweep and the recheck wait for the truck to stop
             return True
         return False
@@ -712,7 +742,7 @@ class Survey:
         return out
 
     def _place_long(self) -> dict:
-        """The 256 usual 29-bit addresses, on the same pins. Only who answers is noted."""
+        """The 256 usual 29-bit addresses, on the same pins. Who answers is mapped like any other module."""
         e, found = self.elm, {}
         try:
             if "OK" not in e.command("ATSP7"):
@@ -729,8 +759,12 @@ class Survey:
                         found.setdefault(ident, []).append(f"{target:02X} {probe} {data}")
         finally:
             e.reinit()
+        for ident in found:
+            if ident.startswith("18DAF1"):
+                _module(self.state, int(f"18DA{ident[6:]}F1", 16), int(ident, 16))["found_by"] += found[ident]
+        odd = [i for i in sorted(found) if not i.startswith("18DAF1")]
         return {"asked": 256, "found": found, "result": f"256 asked, {len(found)} answered"
-                + (f" ({', '.join(sorted(found))}): their items are not read yet" if found else "")}
+                + (f"; no known way to ask {', '.join(odd)} for items" if odd else "")}
 
     def _place_second(self) -> dict:
         """Listen on pins 3 and 11 without sending anything (or acknowledging what is heard)."""
@@ -747,6 +781,89 @@ class Survey:
             e.reinit()
         n = sum(h["frames"] for h in heard.values())
         return {"heard": heard, "result": f"{n} frames heard at {len(heard)} speeds"}
+
+    def late_step(self, key: str, step: str) -> None:
+        """Part of one module's session or memory test: a few seconds, then the truck is looked at again."""
+        mod = self.state["modules"][key]
+        one = self.state.setdefault("late", {}).setdefault(key, {}).setdefault(step, {"next": 0, "answered": {}, "refused": {}})
+        one["tries"] = one.get("tries", 0) + 1
+        self.save()
+        if one["tries"] > 3:  # errors three times in a row
+            one.update(done=True, result=f"given up after 3 failed tries, at request {one['next'] + 1}")
+            self.note(f"{key} {step}: {one['result']}")
+            return
+        began = one["next"]
+        self._silent = 0
+        with Talker(self.elm, request_id(key), int(mod["resp"], 16)) as t:
+            if step == "memory":
+                self._ask_list(t, one, MEMORY_REQUESTS)
+            else:
+                self._session(t, mod, one)
+            self._still_there(t)
+        one["tries"] = 0
+        if one.get("done"):
+            self.note(f"{key} {step}: {one['result']}")
+        elif one["next"] == began:
+            one["tries"] = 1
+        self.save()
+
+    def _session(self, t: Talker, mod: dict, one: dict) -> None:
+        """Open the extended session, ask for what the normal one did not give, and close it again."""
+        for enter, leave in [tuple(one["open"])] if one.get("open") else SESSIONS:
+            kind, value = t.ask(enter)
+            if kind == "ok":
+                break
+            one["refused"][enter] = f"{value:02X}" if kind == "neg" else "no answer"
+        else:
+            one.update(done=True, result="the module does not open one" if not one.get("open") else
+                       f"it no longer opened after request {one['next']}")
+            return
+        one["open"] = [enter, leave]
+        try:
+            asks = [f"21{i:02X}" for i in range(LAST_21 + 1)] + [f"1A{i:02X}" for i in range(256)]
+            asks += [r for k in mod["refused"] if (r := k.replace(":", "")) not in asks]
+            asks += [f"22{hh:02X}{lo:02X}" for hh in range(LAST_22 // 256 + 1) for lo in BLOCK_PROBES]
+            asks += [*CODE_REQUESTS, *MEMORY_REQUESTS]
+            if one.get("all_22"):
+                asks += [f"22{i:04X}" for i in range(LAST_22 + 1)]
+            known = {k.replace(":", "") for part in ("items", "ident") for k in mod[part]}
+            self._ask_list(t, one, asks, known)
+            if one.get("done") and not one.get("all_22") and any(k.startswith("22") for k in one["answered"]):
+                one.update(done=False, all_22=True)  # the session opens more of service 22: read all of it
+        finally:
+            for _ in range(3):  # left open, it would end by itself after about 5 s
+                try:
+                    if t.ask(leave)[0] == "ok":
+                        break
+                except ElmError:
+                    break
+
+    def _ask_list(self, t: Talker, one: dict, asks, known=()) -> None:
+        """Go on through ``asks`` for up to ``SESSION_S``. Keeps the answers that are not in ``known``."""
+        until = time.monotonic() + SESSION_S
+        no_service = one.setdefault("no_service", [])
+        while one["next"] < len(asks):
+            if time.monotonic() > until:
+                return
+            if not self.keep_going():
+                raise _DriveOver()
+            request = asks[one["next"]]
+            if request not in known and request[:2] not in no_service:
+                kind, value = t.ask(request)
+                if kind == "none" and self._silent < 4:
+                    kind, value = t.ask(request)
+                self._silent = self._silent + 1 if kind == "none" else 0
+                if kind == "ok":
+                    one["answered"][request] = bytes(value).hex().upper()
+                elif kind == "cut":
+                    one["refused"][request] = "never whole"
+                elif kind == "neg" and value == 0x11:
+                    no_service.append(request[:2])
+                elif kind == "neg" and value not in DULL_NRC:
+                    one["refused"][request] = f"{value:02X}"
+            one["next"] += 1
+        one.update(done=True, result=f"{len(asks):,} requests gone through, {len(one['answered'])} new answers"
+                   + (f", service {', '.join(no_service)} not supported" if no_service else ""))
 
     def map_module(self, req: int, mod: dict) -> None:
         resp = int(mod["resp"], 16)
@@ -821,12 +938,9 @@ class Survey:
         turned off). Only the first may count as asked: the engine speed tells them apart."""
         if self._silent < 16 or t.ask(WAKE)[0] != "none":
             return
-        e = self.elm
-        e.command("ATCRA")
-        e.command(f"ATSH{BROADCAST:03X}")
-        gone = not e.query("010C")
-        e.command(f"ATSH{t.req:03X}")
-        e.command(f"ATCRA{t.resp:03X}")
+        t.__exit__()
+        gone = not self.elm.query("010C")
+        t.__enter__()
         if gone:
             raise ElmError(f"module {t.req:03X} stopped answering, and so did the engine")
 
@@ -1045,6 +1159,10 @@ def coverage(state: dict) -> list[dict]:
         if m.get("cut"):
             rows.append({"where": f"{key}: answers that never came whole", "of": None, "asked": None,
                          "answered": len(m["cut"]), "note": ", ".join(sorted(m["cut"])[:20])})
+        for step, what in (("session", "extended session"), ("memory", "memory, 4 bytes in each 64 KB")):
+            one = (state.get("late") or {}).get(key, {}).get(step, {})
+            rows.append({"where": f"{key} {what}", "of": None, "asked": one.get("next", 0),
+                         "answered": len(one.get("answered", {})), "note": one.get("result", "not finished yet")})
         for n in m["notes"]:
             if "failed tries" in n and "service 22 asked" not in n:
                 rows.append({"where": f"{key}", "of": None, "asked": None, "answered": None, "note": n})
@@ -1052,8 +1170,9 @@ def coverage(state: dict) -> list[dict]:
 
 
 #: Left out on purpose, so that the report says so.
-NOT_ASKED = ("Diagnostic sessions (service 10): they change how a module behaves for a while.",
-             "Memory reads (service 23) and locked data (service 27).",
+NOT_ASKED = ("Data behind a security code (service 27): wrong codes can lock a module.",
+             "Programming sessions (service 10, 02 and 85), and anything that writes, resets or operates a part.",
+             "The rest of a memory that can be read: only a sample of each 64 KB is taken.",
              "Traffic between the modules: it does not reach the port on this car unless the listening above heard some.")
 
 

@@ -81,6 +81,8 @@ def survey_items(survey_state: dict, modules: set[str] | None = None) -> list[tu
         if modules and key.upper() not in modules:
             continue
         mod = survey_state["modules"][key]
+        if survey.request_id(key) > 0x7FF:
+            continue  # 29-bit: reading it means changing the adapter's network in the middle of a drive
         resp = mod.get("resp") or f"{survey.request_id(key) + 8:03X}"
         for item in sorted(mod.get("items", {})):
             if item[:2] in ("21", "22"):

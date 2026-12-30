@@ -355,7 +355,8 @@
     <h3 style="margin-top:14px">Data survey</h3>
     <p class="muted" id="sv-text">Asks the <span class="car">Jeep</span> for every data address there is, while it idles in Park. It can take more than one idle: it carries on where it stopped. Press the
       button while the Pi is on at home, wait for "Ready", then start the <span class="car">Jeep</span> in the driveway and let it idle. The
-      survey stops by itself when the mapping is done or the <span class="car">Jeep</span> moves; that idle is not recorded as a normal drive.</p>
+      survey stops by itself when the mapping is done or the <span class="car">Jeep</span> moves; that idle is not recorded as a normal drive. Near the end it opens each
+      computer's extended diagnostic session for a few seconds at a time, as a scan tool does. It never writes, resets or clears anything.</p>
     <div class="row"><button id="sv-arm">Run the survey at the next idle</button><button id="sv-cancel" hidden>Cancel</button>
       <span id="sv-state" class="muted"></span></div>
   </section>

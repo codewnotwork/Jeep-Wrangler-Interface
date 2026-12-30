@@ -38,7 +38,11 @@ class FullJeep(SimulatedTransport):
         if cmd in ("ATCP18",):
             return "OK"
         if self.protocol == "7" and not cmd.startswith("AT"):
-            return "18DAF1400462F19041" if self.header == 0xDA40F1 and cmd == "22F190" else "NO DATA"
+            if self.header != 0xDA40F1:
+                return "NO DATA"
+            if cmd[:6] == "22F190":
+                return "18DAF1400462F19041" if self.headers else "62F19041"
+            return "61050607" if cmd in ("2105", "21051") else "NO DATA"
         if self.header == 0x600 and not cmd.startswith("AT"):
             return "5040361" + cmd[2:4] + "23" if cmd in ("2120", "2121", "2122", "2123", "2124") and self.headers else "NO DATA"
         if getattr(self, "dead", False) and not cmd.startswith("AT"):
@@ -112,7 +116,7 @@ def test_a_finished_jeep_survey_asks_everything_it_passed_over(tmp_path, quick):
     assert places["together"]["items_per_request"] == 3
     assert places["standard"]["asked"] == 512
     report = (folder / "report.md").read_text(encoding="utf-8")
-    assert "| 7E0 service 22 | 40,960 | 40,960 | 0 |" in report and "Diagnostic sessions" in report
+    assert "| 7E0 service 22 | 40,960 | 40,960 | 0 |" in report and "7E0 extended session" in report
     # The adapter is back on the truck's own network and address.
     assert truck.protocol == "6" and truck.header == 0x7DF and not truck.second and not truck.headers
 
@@ -121,7 +125,9 @@ def test_nothing_but_reading_is_sent(tmp_path, quick):
     truck = FullJeep()
     run(tmp_path, truck, jeep_state())
     services = {c[:2] for _, _, c in truck.sent if c and not c.startswith(("AT", "ST"))}
-    assert services <= {"01", "09", "18", "19", "1A", "21", "22", "3E"}
+    assert services <= {"01", "09", "10", "18", "19", "1A", "21", "22", "23", "3E"}
+    sessions = {c[:4] for _, _, c in truck.sent if c.startswith("10")}
+    assert sessions <= {"1092", "1081", "1003", "1001"}  # never 1002 or 1085: programming
 
 
 def test_the_report_counts_what_was_never_asked():
@@ -156,6 +162,64 @@ def test_refused_items_are_asked_once_more(tmp_path, quick):
     state, _, _ = run(tmp_path, FullJeep(), state)
     mod = state["modules"]["7E0"]
     assert mod["refused"] == {"22:0777": "22"} and "22:B010" in mod["items"]
+
+
+def test_answers_that_do_not_repeat_the_question_are_kept():
+    assert survey.classify([[0x58, 1, 0xC1, 0x21, 0x60]], "1802FF00") == ("ok", [1, 0xC1, 0x21, 0x60])
+    assert survey.classify([[0x59, 2, 0x7B, 1, 2, 3, 9]], "1902FF") == ("ok", [0x7B, 1, 2, 3, 9])
+    assert survey.classify([[0x63, 9, 8]], "2301000002") == ("ok", [9, 8])
+    assert survey.classify([[0x62, 1, 2, 9]], "220103") == ("none", None)
+
+
+class Extended(FullJeep):
+    """An engine computer that gives more in its extended session, and lets some memory be read."""
+
+    def __init__(self):
+        super().__init__()
+        self.open = False
+
+    def _handle(self, cmd):
+        if self.header == 0x7E0 and self.protocol != "7":
+            if cmd[:4] in ("1092", "1081"):
+                self.sent.append((self.protocol, self.header, cmd))
+                self.open = cmd[:4] == "1092"
+                return self._reply([0x50, int(cmd[2:4], 16)])
+            if cmd[:4] == "2199":
+                return self._reply([0x61, 0x99, 0x42] if self.open else [0x7F, 0x21, 0x31])
+            if self.open and cmd[:6] in ("223300", "223377"):
+                return self._reply([0x62, *bytes.fromhex(cmd[2:6]), 0x07])
+            if self.open and cmd[:6] == "1902FF":  # the 2010 engine computer says "not in this session" without it
+                return self._reply([0x59, 0x02, 0x7B])
+            if cmd[:10] == "2301000004":
+                return self._reply([0x63, 1, 2, 3, 4])
+        return super()._handle(cmd)
+
+
+def test_an_extended_session_and_memory_are_read_and_the_session_is_closed(tmp_path, quick, monkeypatch):
+    monkeypatch.setattr(survey, "SESSION_S", 0.1)
+    truck = Extended()
+    state, folder, _ = run(tmp_path, truck, jeep_state())
+    late = state["late"]["7E0"]
+    assert late["session"]["answered"]["2199"] == "42" and "21:99" not in state["modules"]["7E0"]["items"]
+    assert late["session"]["answered"]["223377"] == "07"   # found because 3300 answered: then all is read
+    assert late["session"]["answered"]["1902FF"] == "7B"
+    assert late["memory"]["answered"] == {"2301000004": "01020304"}
+    assert not truck.open and not survey.late_left(state)
+    # Opened anew for each part, and closed each time.
+    sent = [c[:4] for _, h, c in truck.sent if h == 0x7E0 and c[:4] in ("1092", "1081")]
+    assert len(sent) > 4 and all(a != b for a, b in zip(sent, sent[1:]))
+    report = (folder / "report.md").read_text(encoding="utf-8")
+    assert "7E0 extended session" in report and "7E0 memory" in report
+
+
+def test_a_29_bit_module_is_mapped_too(tmp_path, quick):
+    truck = FullJeep()
+    state, _, _ = run(tmp_path, truck, jeep_state())
+    mod = state["modules"]["18DA40F1"]
+    assert mod["resp"] == "18DAF140" and mod["items"] == {"21:05": "0607"} and mod["ident"]["22:F190"] == "41"
+    assert truck.protocol == "6"
+    from wrangler_obd import itemwatch
+    assert not [i for i in itemwatch.survey_items(state) if i[0].startswith("18DA")]
 
 
 class TwoAtOnce(FullJeep):
