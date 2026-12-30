@@ -44,6 +44,7 @@ from typing import Callable
 
 from . import extras, vehicles
 from .elm327 import BROADCAST, ENGINE, Elm327, ElmError
+from .transport import TransportError
 
 SCHEMA = "wrangler-survey/3"
 SWEEP_FIRST, SWEEP_LAST = 0x000, 0x7FF
@@ -98,6 +99,7 @@ OTHER_PLACES = {"standard": "Standard readings and vehicle information, listed b
                 "second": "Second network (port pins 3 and 11), listening only"}
 LONG_PROBES = ("1A87", "22F190")
 SECOND_SPEEDS, SECOND_LISTEN_S = (125_000, 83_333, 500_000), 4.0
+FLOOD = 1000          #: this many bytes and still no end of an answer: other modules' traffic
 SILENT_ROW = 64       #: this many items without any reply: is the module still there?
 CONTEXT_FILE = "survey-context.csv"  #: speed, rpm and temperatures during a survey drive
 RECHECK_PROBE, RECHECK_TRIES, RECHECK_GAP_S = "1A87", 3, 0.5
@@ -176,11 +178,20 @@ def migrate_v2(state: dict) -> dict:
     return state
 
 
+def _listen_again(state: dict) -> dict:
+    """Until 12/30 a busy bus was taken for a quiet one (the adapter stopped listening within a second,
+    and its count was spread over 30 s), and the sweep then drowned. Do both again on such a car."""
+    bus = state["bus"]
+    if bus.get("frames") and "heard_s" not in bus and state["stage"] == "map" and state["sweep_mode"] == "all":
+        state.update(stage="listen", sweep_next=SWEEP_FIRST)
+    return state
+
+
 def load_state(path: Path) -> dict:
     try:
         state = json.loads(path.read_text(encoding="utf-8"))
         if state.get("schema") == SCHEMA:
-            return state
+            return _listen_again(state)
         if state.get("schema") == "wrangler-survey/2":
             return migrate_v2(state)
         if state.get("schema") == "wrangler-survey/1":
@@ -532,11 +543,13 @@ class Survey:
                 if data not in entry["samples"] and len(entry["samples"]) < 16:
                     entry["samples"].append(data)
             bus["frames"] = len(lines)
-        bus["frames_per_s"] = round(bus["frames"] / self.listen_s, 1)
+        bus["heard_s"], bus["overflows"] = round(self.elm.heard_s, 2), self.elm.overflows
+        bus["frames_per_s"] = round(bus["frames"] / max(self.elm.heard_s, 0.01), 1)
         self.state["bus"] = bus
         # A quiet bus at the port: listen to every reply during the sweep. A busy one:
-        # only to the usual reply address (request + 8), or the traffic would drown it.
-        self.state["sweep_mode"] = "all" if bus["frames_per_s"] < 20 else "plus8"
+        # only to the usual reply addresses (``_reply_filters``), or the traffic would drown it.
+        quiet = bus["frames_per_s"] < 20 and not bus["overflows"]
+        self.state["sweep_mode"] = "all" if quiet else "plus8"
         self.state["stage"] = "map"
         self.note(f"listened {self.listen_s:.0f}s: {bus['frames']} frames on {len(bus['ids'])} ids")
 
@@ -583,7 +596,7 @@ class Survey:
     def sweep(self, ids: list[int]) -> None:
         busy = {int(i, 16) for i in self.state["bus"].get("ids", {})}
         self.save()  # move on first, so an id that upsets the adapter is not retried forever
-        e = self.elm
+        e, flooded = self.elm, False
         e.command("ATH1")
         e.command(QUIET)
         try:
@@ -591,26 +604,58 @@ class Survey:
                 if req == BROADCAST or req in busy or 0x7E8 <= req <= 0x7EF:
                     continue
                 e.command(f"ATSH{req:03X}")
-                if self.state["sweep_mode"] == "all":
-                    e.command("ATCF000")
-                    e.command("ATCM000")
-                else:
-                    e.command(f"ATCRA{req + 8:03X}")
-                for probe in SWEEP_PROBES:
+                asks = [(f, probe) for f in self._reply_filters(req, busy) for probe in SWEEP_PROBES]
+                chosen = None
+                for only, probe in asks:
+                    if only != chosen:
+                        for cmd in only:
+                            e.command(cmd)
+                        chosen = only
                     try:
                         raw = e.command(probe)
                     except ElmError as exc:
                         self.this_drive["errors"].append(f"sweep {req:03X} {probe}: {exc}")
                         continue
+                    except TransportError as exc:
+                        if exc.got < FLOOD:
+                            raise
+                        self.this_drive["errors"].append(f"sweep {req:03X} {probe}: {exc}")
+                        flooded = True
+                        break
                     for resp, kind, value in headed_replies(raw, probe):
                         if resp in busy or resp == req:
                             continue
                         mod = _module(self.state, req, resp)
                         mod["found_by"].append(f"{probe}:{kind}:{value}")
                         self.note(f"module answers at {req:03X} (replies on {resp:03X}) to {probe}")
+                if flooded:
+                    break
         finally:
-            for cmd in ("ATCRA", "ATH0", QUIET, f"ATSH{BROADCAST:03X}"):
-                e.command(cmd)
+            self._hear_normally()
+        if flooded:
+            left = ids[ids.index(req):]
+            if self.state["sweep_mode"] == "all":
+                self.state["sweep_mode"] = "plus8"
+                self.note("the bus is busier than it seemed: from here on only the usual reply addresses are heard")
+            else:
+                left = left[1:]  # its reply address carries traffic the listening had not heard
+            self.sweep(left)
+
+    def _reply_filters(self, req: int, busy: set[int]) -> list[tuple[str, ...]]:
+        """What to let through while ``req`` is asked. On a busy bus: request + 8, and for 200-2FF also
+        request + 400 (GM's body computers, 241 answers on 641). Never an id that carries traffic."""
+        if self.state["sweep_mode"] == "all":
+            return [("ATCF000", "ATCM000")]
+        replies = [req + 8] + ([req + 0x400] if 0x200 <= req <= 0x2FF else [])
+        return [(f"ATCRA{r:03X}",) for r in replies if r <= 0x7FF and r not in busy]
+
+    def _hear_normally(self) -> None:
+        """Back to the usual settings. A command sent while traffic still pours in only stops it
+        ("STOPPED") and is not carried out, so each is repeated until the adapter takes it."""
+        for cmd in ("ATCRA", "ATH0", QUIET, f"ATSH{BROADCAST:03X}"):
+            for _ in range(3):
+                if "STOPPED" not in self.elm.command(cmd):
+                    break
 
     def recheck(self, req: int) -> None:
         """Ask one scan-tool address again: identify, up to three tries, a reply on any id."""
@@ -661,8 +706,7 @@ class Survey:
                     items[ask] = got
                     answer = answer or (1, got)
         finally:
-            for cmd in ("ATCRA", "ATH0", QUIET, f"ATSH{BROADCAST:03X}"):
-                e.command(cmd)
+            self._hear_normally()
         if answer is None:
             results[f"{req:03X}"] = f"{name}: no answer to {RECHECK_PROBE} in {RECHECK_TRIES} tries"
             self.note(f"recheck {req:03X} ({name}): no answer")
@@ -1204,7 +1248,7 @@ def report_markdown(state: dict, drive: dict) -> str:
                      f"{len(obd.get('mode09', {}))} vehicle information items.")
     bus = state.get("bus") or {}
     if bus:
-        lines.append(f"- Bus listen: {bus.get('frames', 0)} frames in {bus.get('listened_s', 0):.0f} s "
+        lines.append(f"- Bus listen: {bus.get('frames', 0)} frames in {bus.get('heard_s', bus.get('listened_s', 0)):.0f} s "
                      f"on {len(bus.get('ids', {}))} ids.")
     swept, total_ids = sweep_counts(state)
     lines.append(f"- Address sweep: {swept} of {total_ids} addresses checked "

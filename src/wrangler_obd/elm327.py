@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import time
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 
@@ -261,6 +262,7 @@ class Elm327:
         self._missing: dict[str, int] = {}  #: by request: times in a row that one of them didn't
         self._stop_requested = False
         self._asked = ""  #: the module chosen with ``ecu``
+        self.heard_s, self.overflows = 0.0, 0  #: how the last ``monitor`` went
         #: When True, PID reads tell the adapter to stop waiting after one
         #: reply instead of waiting out its timeout, which is much faster.
         self.fast = False
@@ -824,19 +826,35 @@ class Elm327:
 
         Returns one line per frame, "IIIDDDD..." (11-bit id, then data bytes in
         hex), or None if this connection cannot listen.
+
+        A busy bus fills the adapter's memory in a fraction of a second, and it then stops by itself
+        ("BUFFER FULL"). It is started again until the time is up. ``heard_s`` is how long it really
+        listened, ``overflows`` how often it stopped.
         """
+        self.heard_s, self.overflows = 0.0, 0
         read_for = getattr(self.transport, "read_for", None)
         if read_for is None:
             return None
         self.command("ATH1")
         try:
-            self._send(b"ATMA\r")
-            raw = self._receive(seconds, read_for)
-            self._send(b"\r")  # any character stops monitoring
-            try:
-                raw += self._receive(3.0)
-            except TransportError:
-                pass
+            raw = b""
+            while self.heard_s < seconds:
+                self._send(b"ATMA\r")
+                began = time.monotonic()
+                part = self._receive(seconds - self.heard_s, read_for)
+                raw += part
+                if b">" not in part:  # still listening when the time was up
+                    self.heard_s = seconds
+                    self._send(b"\r")  # any character stops it (one sent after it has stopped starts it again)
+                    try:
+                        raw += self._receive(3.0)
+                    except TransportError:
+                        pass
+                    break
+                self.heard_s += time.monotonic() - began
+                if b"BUFFER FULL" not in part:
+                    break
+                self.overflows += 1
         finally:
             self.command("ATH0")
         lines = []
