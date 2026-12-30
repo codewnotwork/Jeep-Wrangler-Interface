@@ -52,6 +52,10 @@ WAKE = "3E01"         #: tester present, reply wanted
 WAKE_EVERY_S = extras.WAKE_EVERY_S
 #: Items asked in each 22 block (hh00..hhFF) to see whether the block exists.
 BLOCK_PROBES = (0x00, 0x01, 0x02, 0x80)
+#: How long the adapter waits in silence before it gives up; every frame that arrives starts it again, so
+#: a long answer is never cut by it. The Jeep's slowest whole answer on the 12/28 and 12/29 drives took
+#: 143 ms, so about 200 ms; about a second once a module has said "busy, answer coming".
+QUIET, BUSY, BUSY_TRIES = "ATST32", "ATSTFF", 3
 LAST_21, LAST_22 = 0xFF, 0xFFFF
 CHUNK = 256
 #: Negative answers that only mean "no such item"; anything else is worth noting.
@@ -280,7 +284,7 @@ class Talker:
         e.command(f"ATFCSH{self.req:03X}")
         e.command("ATFCSD300000")
         e.command("ATFCSM1")
-        e.command("ATST32")  # wait at most about 200 ms for an answer
+        e.command(QUIET)
         self.wake()
         return self
 
@@ -294,7 +298,7 @@ class Talker:
 
     def __exit__(self, *exc):
         e = self.elm
-        for cmd in ("ATFCSM0", "ATCRA", "ATST32", f"ATSH{BROADCAST:03X}"):
+        for cmd in ("ATFCSM0", "ATCRA", QUIET, f"ATSH{BROADCAST:03X}"):
             try:
                 e.command(cmd)
             except Exception:  # noqa: BLE001 - restoring is best effort; the caller handles the error
@@ -305,7 +309,14 @@ class Talker:
             self.wake()
         kind, value = classify(self.elm.query_one(f"{self.req:03X}", request), request)
         if kind == "neg" and value == 0x78:  # "busy, answer coming": wait for it
-            kind, value = classify(self.elm.query(request, timeout=3.0), request)
+            self.elm.command(BUSY)
+            try:
+                for _ in range(BUSY_TRIES):
+                    kind, value = classify(self.elm.query(request), request)
+                    if kind == "ok" or value != 0x78:
+                        break
+            finally:
+                self.elm.command(QUIET)
         return kind, value
 
 
@@ -489,7 +500,7 @@ class Survey:
         self.save()  # move on first, so an id that upsets the adapter is not retried forever
         e = self.elm
         e.command("ATH1")
-        e.command("ATST19")
+        e.command(QUIET)
         try:
             for req in ids:
                 if req == BROADCAST or req in busy or 0x7E8 <= req <= 0x7EF or _skipped(self.state, req):
@@ -513,7 +524,7 @@ class Survey:
                         mod["found_by"].append(f"{probe}:{kind}:{value}")
                         self.note(f"module answers at {req:03X} (replies on {resp:03X}) to {probe}")
         finally:
-            for cmd in ("ATCRA", "ATH0", "ATST32", f"ATSH{BROADCAST:03X}"):
+            for cmd in ("ATCRA", "ATH0", QUIET, f"ATSH{BROADCAST:03X}"):
                 e.command(cmd)
 
     def recheck(self, req: int) -> None:
@@ -536,7 +547,7 @@ class Survey:
         answer, items = None, {}
         try:
             e.command("ATH1")
-            e.command("ATST32")  # wait about 200 ms for an answer
+            e.command(QUIET)
             e.command(f"ATSH{req:03X}")
             e.command("ATCF000")
             e.command("ATCM000")
@@ -565,7 +576,7 @@ class Survey:
                     items[ask] = got
                     answer = answer or (1, got)
         finally:
-            for cmd in ("ATCRA", "ATH0", "ATST32", f"ATSH{BROADCAST:03X}"):
+            for cmd in ("ATCRA", "ATH0", QUIET, f"ATSH{BROADCAST:03X}"):
                 e.command(cmd)
         if answer is None:
             results[f"{req:03X}"] = f"{name}: no answer to {RECHECK_PROBE} in {RECHECK_TRIES} tries"
@@ -651,7 +662,7 @@ class Survey:
         try:
             if "OK" not in e.command("ATSP7"):
                 return {"result": "the adapter does not take 29-bit addresses"}
-            for cmd in ("ATH1", "ATST19", "ATCP18", "ATSHDB33F1"):
+            for cmd in ("ATH1", QUIET, "ATCP18", "ATSHDB33F1"):
                 e.command(cmd)
             for ident, data in _long_replies(e.command("0100")):
                 found[ident] = [f"0100 {data}"]
