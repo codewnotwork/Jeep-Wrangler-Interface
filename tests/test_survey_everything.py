@@ -41,10 +41,12 @@ class FullJeep(SimulatedTransport):
             return "18DAF1400462F19041" if self.header == 0xDA40F1 and cmd == "22F190" else "NO DATA"
         if self.header == 0x600 and not cmd.startswith("AT"):
             return "5040361" + cmd[2:4] + "23" if cmd in ("2120", "2121", "2122", "2123", "2124") and self.headers else "NO DATA"
+        if getattr(self, "dead", False) and not cmd.startswith("AT"):
+            return "NO DATA"
         if self.header == 0x7E0:
             if self.gone_from and cmd.startswith("22") and cmd[2:6] >= self.gone_from:
                 self.dead = True
-            if getattr(self, "dead", False) and not cmd.startswith("AT"):
+            if getattr(self, "dead", False):
                 return "NO DATA"
             if cmd[:6] in self.lose:
                 self.lose.remove(cmd[:6])
@@ -154,6 +156,53 @@ def test_refused_items_are_asked_once_more(tmp_path, quick):
     state, _, _ = run(tmp_path, FullJeep(), state)
     mod = state["modules"]["7E0"]
     assert mod["refused"] == {"22:0777": "22"} and "22:B010" in mod["items"]
+
+
+class TwoAtOnce(FullJeep):
+    """01C as on the Jeep: 504 and 514 both answer the wake-up, and only 514 has items."""
+
+    def _handle(self, cmd):
+        if self.header == 0x01C and not cmd.startswith("AT"):
+            hears = {0x504, 0x514} if self.cra is None else {self.cra}
+            if cmd == "3E01" and self.headers:
+                return "\r".join(f"{i:03X}017E" for i in sorted(hears))
+            if 0x514 in hears and cmd in ("2107", "21071"):
+                return "61070911"
+            return "7E01" if cmd == "3E01" else "NO DATA"
+        return super()._handle(cmd)
+
+
+def test_both_modules_behind_one_address_are_asked(tmp_path, quick):
+    old = jeep_state()
+    old["modules"]["01C"] = {**survey._module(survey.new_state(), 0x01C, 0x504), "notes": []}
+    state, folder, _ = run(tmp_path, TwoAtOnce(), old)
+    assert state["modules"]["01C"]["resp"] == "504" and not state["modules"]["01C"]["items"]
+    assert state["modules"]["01C/514"]["items"] == {"21:07": "0911"}
+    assert not survey.again_left(state)   # and every address was asked a second time
+    assert "01C/514 service 21 | 256 | 256 | 0 | 1" in (folder / "report.md").read_text(encoding="utf-8")
+    from wrangler_obd import itemwatch
+    assert ("01C/514", "514", "21:07") in itemwatch.survey_items(state)
+
+
+@pytest.mark.parametrize("answer, kept", [("BUFFER FULL", True), ("018\r0:617300317", True), ("BUFFER FULL", False)])
+def test_an_answer_that_keeps_coming_in_damaged_is_read_slowly_or_reported(tmp_path, quick, answer, kept):
+    class Overrun(FullJeep):
+        slow = False
+
+        def _handle(self, cmd):
+            if cmd.startswith("ATFCSD"):
+                self.slow = cmd != "ATFCSD300000"
+            if cmd[:4] == "2173" and self.header == 0x7E0 and not (self.slow and kept):
+                return answer
+            return super()._handle(cmd)
+
+    state, folder, _ = run(tmp_path, Overrun(), jeep_state())
+    engine = state["modules"]["7E0"]
+    if kept:
+        assert engine["items"]["21:73"] == LONG.hex().upper() and not engine["cut"]
+    else:
+        assert "21:73" in engine["cut"]
+        assert "7E0: answers that never came whole" in (folder / "report.md").read_text(encoding="utf-8")
 
 
 def test_a_busy_module_gets_a_second_and_then_the_usual_wait_is_back():

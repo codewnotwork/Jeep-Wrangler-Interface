@@ -246,6 +246,7 @@ class Elm327:
         self.protocol = ""
         self.protocol_code = ""  #: the ATDPN number ``connect`` found (6 on the JK)
         self._supported: set[int] | None = None
+        self.was_cut = False   #: part of the last ``query_one`` answer never came, even when asked again
         self._long: set[str] = set()  #: "header request" of answers that take more than one frame (``query_one``)
         self._modules = 0  #: how many computers answered the first list request (two on the Trax)
         self._from: dict[str, int] = {}     #: by request: how many computers have answered it at once
@@ -336,12 +337,18 @@ class Elm327:
         answer only the start arrives (on the Jeep 21 2D is 114 bytes, and 4 of them came). Such an
         item is asked for again in full, and at once in full from then on."""
         key = f"{module} {request}"
+        self.was_cut = False
         if key not in self._long:
             got = self._query(request + "1")
             if not got.cut:
                 return got.whole
             self._long.add(key)
-        return self.query(request)
+        for _ in range(2):
+            got = self._query(request)
+            if not got.cut:
+                break
+        self.was_cut = got.cut
+        return got.whole
 
     def _query(self, cmd: str, timeout: float | None = None) -> _Parsed:
         got = _parse(self.command(cmd, timeout))

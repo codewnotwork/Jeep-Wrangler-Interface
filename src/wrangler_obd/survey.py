@@ -55,6 +55,10 @@ BLOCK_PROBES = (0x00, 0x01, 0x02, 0x80)
 #: How long the adapter waits in silence before it gives up; every frame that arrives starts it again, so
 #: a long answer is never cut by it. The Jeep's slowest whole answer on the 12/28 and 12/29 drives took
 #: 143 ms, so about 200 ms; about a second once a module has said "busy, answer coming".
+OVERFLOW = ("BUFFERFULL", "DATAERROR", "<DATAERROR", "<RXERROR")   #: an answer that came in damaged
+#: Stored codes, the ways services 18 and 19 give them without naming one. All only read.
+CODE_REQUESTS = ("1800FF00", "1801FF00", "1802FF00", "1803FF00", "1900", "1901FF", "1902FF", "1903", "190A", "190B",
+                 "190C", "190D", "190E", "1914", "1915")
 QUIET, BUSY, BUSY_TRIES = "ATST32", "ATSTFF", 3
 LAST_21, LAST_22 = 0xFF, 0xFFFF
 CHUNK = 256
@@ -145,6 +149,10 @@ def migrate_v2(state: dict) -> dict:
     """
     state["schema"] = SCHEMA
     state["places"], state["recheck"] = {}, {}
+    # The sweep gave each address one try and 100 ms, and took down one reply address only. Those that
+    # answered are asked again first, and all the others last.
+    state["again"] = {"first": [request_id(k) for k in state["modules"] if k != f"{ENGINE:03X}"],
+                      "next": SWEEP_FIRST, "to": state["sweep_next"]}
     for mod in state["modules"].values():
         mod["done"].update({"ident": False, "21": False, "1A": False, "again": False})
         mod["next"].update({"21": 0, "22": 0})
@@ -179,12 +187,28 @@ def _skipped(state: dict, ident: int) -> bool:
 
 
 def _module(state: dict, req: int, resp: int) -> dict:
-    return state["modules"].setdefault(f"{req:03X}", {
+    """The module asked at ``req`` that answers from ``resp``. When two answer at one address (01C on the
+    2010 Jeep: 504 and 514), the second is kept as "01C/514", or its items would never be asked for."""
+    key = f"{req:03X}"
+    if state["modules"].get(key, {}).get("resp", f"{resp:03X}") != f"{resp:03X}":
+        key += f"/{resp:03X}"
+    return state["modules"].setdefault(key, {
         "resp": f"{resp:03X}", "found_by": [], "ident": {}, "dtcs": {}, "items": {}, "refused": {},
         "next": {"21": 0, "22": 0}, "done": {"ident": False, "21": False, "22": False, "1A": False, "again": False},
         "notes": [],
         "b22": _new_b22(),
     })
+
+
+def request_id(key: str) -> int:
+    """The address a module is asked at, from its key: "7E0", or "01C/514"."""
+    return int(key.split("/")[0], 16)
+
+
+def again_left(state: dict) -> int:
+    """Addresses still to be asked a second time, more slowly (``migrate_v2``)."""
+    a = state.get("again") or {}
+    return max(0, a.get("to", 0) - a.get("next", 0))
 
 
 def progress_text(state: dict) -> str:
@@ -250,7 +274,7 @@ def work_left(state: dict) -> bool:
         return True
     if state["stage"] == "done":
         return False
-    return (state["sweep_next"] <= SWEEP_LAST or bool(recheck_left(state)) or bool(places_left(state))
+    return (state["sweep_next"] <= SWEEP_LAST or bool(recheck_left(state)) or bool(places_left(state)) or again_left(state) > 0
             or any(not all(m["done"].values()) for m in state["modules"].values()))
 
 
@@ -307,7 +331,15 @@ class Talker:
     def ask(self, request: str) -> tuple[str, object]:
         if time.monotonic() - self.woke > WAKE_EVERY_S:
             self.wake()
-        kind, value = classify(self.elm.query_one(f"{self.req:03X}", request), request)
+        try:
+            kind, value = classify(self.elm.query_one(f"{self.req:03X}/{self.resp:03X}", request), request)
+            cut = self.elm.was_cut
+        except ElmError as exc:
+            if not str(exc).startswith(OVERFLOW):
+                raise
+            kind, value, cut = "none", None, True  # longer than the adapter could hold on to
+        if cut and kind != "ok":
+            return self._slowly(request)
         if kind == "neg" and value == 0x78:  # "busy, answer coming": wait for it
             self.elm.command(BUSY)
             try:
@@ -318,6 +350,20 @@ class Talker:
             finally:
                 self.elm.command(QUIET)
         return kind, value
+
+
+    def _slowly(self, request: str) -> tuple[str, object]:
+        """An answer that keeps arriving with parts missing: have the module pause between its frames."""
+        self.elm.command("ATFCSD30000A")  # 10 ms
+        try:
+            kind, value = classify(self.elm.query(request), request)
+        except ElmError as exc:
+            if not str(exc).startswith(OVERFLOW):
+                raise
+            kind, value = "none", None
+        finally:
+            self.elm.command("ATFCSD300000")
+        return (kind, value) if kind != "none" else ("cut", None)
 
 
 # -- the survey of one drive ---------------------------------------------------
@@ -343,6 +389,7 @@ class Survey:
         self.context_csv = csv.writer(self.context_file)
         self.context_csv.writerow(["elapsed_s", "stage", *CONTEXT])
         self.ctx: dict[str, float] = {}
+        self._silent = 0  #: items in a row without any reply
 
     # bookkeeping
 
@@ -472,7 +519,13 @@ class Survey:
     def map_step(self) -> bool:
         """Do one small piece of mapping. False when there is nothing left."""
         if self.state["sweep_next"] <= SWEEP_LAST and self.stopped():
-            self.sweep(8)
+            start = self.state["sweep_next"]
+            self.state["sweep_next"] = min(start + 8, SWEEP_LAST + 1)
+            self.sweep([i for i in range(start, self.state["sweep_next"]) if not _skipped(self.state, i)])
+            return True
+        again = self.state.get("again") or {}
+        if again.get("first") and self.stopped():
+            self.sweep([again["first"].pop(0)])
             return True
         left = recheck_left(self.state)
         if left and self.stopped():
@@ -485,25 +538,27 @@ class Survey:
         for key in sorted(self.state["modules"]):
             mod = self.state["modules"][key]
             if not all(mod["done"].values()):
-                self.map_module(int(key, 16), mod)
+                self.map_module(request_id(key), mod)
                 return True
-        if self.state["sweep_next"] <= SWEEP_LAST or recheck_left(self.state) or places:
+        if again_left(self.state) and self.stopped():
+            start = again["next"]
+            again["next"] = min(start + 8, again["to"])
+            self.sweep([i for i in range(start, again["next"]) if i != ENGINE])
+            return True
+        if self.state["sweep_next"] <= SWEEP_LAST or recheck_left(self.state) or places or again_left(self.state):
             time.sleep(2)  # the sweep and the recheck wait for the truck to stop
             return True
         return False
 
-    def sweep(self, count: int) -> None:
+    def sweep(self, ids: list[int]) -> None:
         busy = {int(i, 16) for i in self.state["bus"].get("ids", {})}
-        start = self.state["sweep_next"]
-        ids = [r for r in range(start, min(start + count, SWEEP_LAST + 1))]
-        self.state["sweep_next"] = start + len(ids)
         self.save()  # move on first, so an id that upsets the adapter is not retried forever
         e = self.elm
         e.command("ATH1")
         e.command(QUIET)
         try:
             for req in ids:
-                if req == BROADCAST or req in busy or 0x7E8 <= req <= 0x7EF or _skipped(self.state, req):
+                if req == BROADCAST or req in busy or 0x7E8 <= req <= 0x7EF:
                     continue
                 e.command(f"ATSH{req:03X}")
                 if self.state["sweep_mode"] == "all":
@@ -697,14 +752,18 @@ class Survey:
         resp = int(mod["resp"], 16)
         with Talker(self.elm, req, resp) as t:
             if not mod["done"]["ident"]:
+                if not self._another_try(mod, "ident"):
+                    mod["done"]["ident"] = True
+                    return
                 for i in range(0x80, 0xA0):
                     self._record(t, mod, "ident", f"1A{i:02X}")
                 for i in range(0xF180, 0xF1A0):
                     self._record(t, mod, "ident", f"22{i:04X}")
-                for req_text in ("1802FF00", "1902FF", "1900"):
+                for req_text in CODE_REQUESTS:
                     kind, value = t.ask(req_text)
-                    if kind != "none":
+                    if kind in ("ok", "neg"):
                         mod["dtcs"][req_text] = bytes(value).hex().upper() if kind == "ok" else f"7F {value:02X}"
+                self._still_there(t)
                 mod["done"]["ident"] = True
                 self.note(f"{req:03X}: identification and codes read")
                 return
@@ -738,10 +797,7 @@ class Survey:
                         answered += 1
                     if kind == "unsupported":
                         break
-                    if ident - start == 63 and answered == 0 and start == 0:
-                        mod["notes"].append(f"service {service}: no answer to the first 64 items, skipped")
-                        kind = "unsupported"
-                        break
+                self._still_there(t)
                 if kind == "unsupported":
                     mod["done"][service] = True
                 else:
@@ -751,15 +807,36 @@ class Survey:
                           f"{answered} answered, {len(mod['items'])} items so far")
                 return
 
+    def _another_try(self, mod: dict, what: str) -> bool:
+        """False when this step has ended in an error three times: it is given up, and the report says so."""
+        tries = mod.setdefault("tries", {})
+        tries[what] = tries.get(what, 0) + 1
+        if tries[what] > 3:
+            mod["notes"].append(f"{what} given up after 3 failed tries")
+        self.save()
+        return tries[what] <= 3
+
+    def _still_there(self, t: Talker) -> None:
+        """Silence at the end of a step can be a module without the items, or one that has gone (the key
+        turned off). Only the first may count as asked: the engine speed tells them apart."""
+        if self._silent < 16 or t.ask(WAKE)[0] != "none":
+            return
+        e = self.elm
+        e.command("ATCRA")
+        e.command(f"ATSH{BROADCAST:03X}")
+        gone = not e.query("010C")
+        e.command(f"ATSH{t.req:03X}")
+        e.command(f"ATCRA{t.resp:03X}")
+        if gone:
+            raise ElmError(f"module {t.req:03X} stopped answering, and so did the engine")
+
     def _map_1a(self, t: Talker, req: int, mod: dict) -> None:
         """The identification codes outside 80-9F, which come first."""
-        answered = 0
-        for n, i in enumerate([*range(0x80), *range(0xA0, 0x100)]):
-            kind = self._record(t, mod, "ident", f"1A{i:02X}")
-            answered += kind != "none"
-            if kind == "unsupported" or (n + 1 == SILENT_ROW and not answered):
-                mod["notes"].append("service 1A: codes outside 80-9F not taken")
-                break
+        if self._another_try(mod, "1A"):
+            for i in [*range(0x80), *range(0xA0, 0x100)]:
+                if self._record(t, mod, "ident", f"1A{i:02X}") == "unsupported":
+                    break
+            self._still_there(t)
         mod["done"]["1A"] = True
         self.note(f"{req:03X}: all identification codes asked, {len(mod['ident'])} answered")
 
@@ -775,18 +852,14 @@ class Survey:
 
     def _read_block(self, t: Talker, mod: dict, hh: int) -> tuple[int, bool]:
         """Every item of one block: (how many answered, whether anything got a reply)."""
-        answered, replied, silent = 0, False, 0
+        answered, replied = 0, False
         for lo in range(256):
             request = f"22{hh:02X}{lo:02X}"
             kind = self._record(t, mod, "items", request)
-            if kind == "none" and silent < 4:
-                kind = self._record(t, mod, "items", request)  # one lost reply must not hide an item
             answered += kind == "ok"
             replied |= kind != "none"
-            silent = silent + 1 if kind == "none" else 0
-            if silent == SILENT_ROW:
-                if t.ask(WAKE)[0] == "none":
-                    raise ElmError(f"module {t.req:03X} stopped answering")
+            if lo and self._silent and self._silent % SILENT_ROW == 0:
+                self._still_there(t)
                 if not replied:
                     return 0, False
         return answered, replied
@@ -844,8 +917,14 @@ class Survey:
         if not self.keep_going():
             raise _DriveOver()
         kind, value = t.ask(request)
+        if kind == "none" and self._silent < 4:
+            kind, value = t.ask(request)  # one lost reply must not hide an item
+        self._silent = self._silent + 1 if kind == "none" else 0
         key = f"{request[:2]}:{request[2:]}"
-        if kind == "ok":
+        mod.setdefault("cut", {}).pop(key, None)
+        if kind == "cut":
+            mod["cut"][key] = "an answer came, but never whole"
+        elif kind == "ok":
             mod[where][key] = bytes(value).hex().upper()
         elif kind == "neg":
             if value == 0x11:
@@ -864,7 +943,7 @@ class Survey:
             if not mod["items"]:
                 continue
             items = {}
-            with Talker(self.elm, int(key, 16), int(mod["resp"], 16)) as t:
+            with Talker(self.elm, request_id(key), int(mod["resp"], 16)) as t:
                 for item in mod["items"]:
                     if not self.keep_going():
                         raise _DriveOver()
@@ -926,6 +1005,10 @@ def coverage(state: dict) -> list[dict]:
     swept, total_ids = sweep_counts(state)
     rows = [{"where": "Module addresses (11-bit)", "of": total_ids, "asked": swept,
              "answered": len(state["modules"]), "note": "the usual reply addresses and busy ones are passed over"}]
+    again = state.get("again")
+    if again:
+        rows.append({"where": "The same addresses a second time, slower", "of": again["to"], "asked": again["next"],
+                     "answered": None, "note": "those that answered the first time are asked first"})
     done = state.get("recheck") or {}
     if recheck_list():
         rows.append({"where": "Scan-tool addresses, slower", "of": len(recheck_list()), "asked": len(done),
@@ -959,8 +1042,11 @@ def coverage(state: dict) -> list[dict]:
         rows.append({"where": f"{key} service 22", "of": LAST_22 + 1,
                      "asked": 256 * read + probed - (256 - SILENT_ROW) * len(b.get("silent") or []),
                      "answered": sum(k.startswith("22") for k in m["items"]), "note": "; ".join(note)})
+        if m.get("cut"):
+            rows.append({"where": f"{key}: answers that never came whole", "of": None, "asked": None,
+                         "answered": len(m["cut"]), "note": ", ".join(sorted(m["cut"])[:20])})
         for n in m["notes"]:
-            if "failed tries" in n:
+            if "failed tries" in n and "service 22 asked" not in n:
                 rows.append({"where": f"{key}", "of": None, "asked": None, "answered": None, "note": n})
     return rows
 
