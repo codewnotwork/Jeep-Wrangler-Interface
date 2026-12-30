@@ -81,10 +81,14 @@ def survey_items(survey_state: dict, modules: set[str] | None = None) -> list[tu
         if modules and key.upper() not in modules:
             continue
         mod = survey_state["modules"][key]
-        resp = mod.get("resp") or f"{int(key, 16) + 8:03X}"
+        resp = mod.get("resp") or f"{survey.request_id(key) + 8:03X}"
         for item in sorted(mod.get("items", {})):
             if item[:2] in ("21", "22"):
                 out.append((key.upper(), resp.upper(), item.upper()))
+    # Standard readings the engine computer gives without listing them.
+    unlisted = ((survey_state.get("places") or {}).get("standard") or {}).get("unlisted", {})
+    if not modules or "7E0" in modules:
+        out += [("7E0", "7E8", item) for item in sorted(unlisted) if item.startswith("01:")]
     return out
 
 
@@ -213,7 +217,7 @@ class ItemWatch:
             by_module.setdefault(key.split(" ", 1)[0], []).append(key)
         try:
             for module, keys in by_module.items():
-                with talk(elm, int(module, 16), int(self.resp[module], 16)):
+                with talk(elm, survey.request_id(module), int(self.resp[module], 16)):
                     self._wake(elm, module)
                     for key in keys:
                         if self.clock() - began >= BUDGET_S:

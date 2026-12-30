@@ -249,6 +249,7 @@ class Elm327:
         self.protocol = ""
         self.protocol_code = ""  #: the ATDPN number ``connect`` found (6 on the JK)
         self._supported: set[int] | None = None
+        self.was_cut = False   #: part of the last ``query_one`` answer never came, even when asked again
         self._long: set[str] = set()  #: "header request" of answers that take more than one frame (``query_one``)
         #: Say how many frames an answer has, once that is known, so the adapter doesn't wait for more
         #: after the last one. Turned off after ``COUNT_MISSES`` answers that were cut because of it.
@@ -344,6 +345,7 @@ class Elm327:
         answer only the start arrives (on the Jeep 21 2D is 114 bytes, and 4 of them came). Such an
         item is asked for again in full, and at once in full from then on."""
         key = f"{module} {request}"
+        self.was_cut = False
         if key not in self._long:
             got = self._query(request + "1")
             if not got.cut:
@@ -352,6 +354,7 @@ class Elm327:
         got = self._query_counted(key, request)
         if got.cut:
             got = self._query(request)
+        self.was_cut = got.cut
         return got.whole
 
     def _query_counted(self, key: str, request: str) -> _Parsed:
