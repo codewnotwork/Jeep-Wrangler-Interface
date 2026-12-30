@@ -12,4 +12,5 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
       - run: pip install -e .[dev]
-      - run: pytest -q
+      # Most tests wait on timers, so more run at once than there are processors.
+      - run: pytest -q -n 8 --dist worksteal --durations 10
