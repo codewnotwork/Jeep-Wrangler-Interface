@@ -134,7 +134,7 @@ def test_the_report_counts_what_was_never_asked():
     rows = {r["where"]: r for r in survey.coverage(survey.migrate_v2(jeep_state(sweep_next=0x5D8)))}
     assert rows["Module addresses (11-bit)"]["of"] - rows["Module addresses (11-bit)"]["asked"] == 0x800 - 0x5D8
     engine = rows["7E0 service 22"]
-    assert engine["asked"] == 256 * 4 and engine["note"] == "0 of 256 blocks read in full"
+    assert engine["asked"] == 256 * len(survey.BLOCK_PROBES) and engine["note"] == "0 of 256 blocks read in full"
     assert rows["7E0 service 1A"]["asked"] == rows["7E0 service 21"]["asked"] == 0   # cut short before: asked again
     assert rows["29-bit addresses"]["asked"] == 0
 

@@ -12,9 +12,9 @@ got to in ``<data_dir>/survey/state.json``. Stages:
    slower (``RECHECK``), then ask each module that answers for every item it has:
    identification, stored codes, service 0x21 (00-FF) and service 0x22.
    For 0x22 it first finds which blocks of 256 (hh00-hhFF) answer, by asking
-   a few items in each, reads those in full, and then every other block too:
-   an item can sit alone in a block that looked empty. Saved in 256-item
-   chunks, so it carries on next drive. It also looks in the places a car
+   a few items in each, and reads those in full. The blocks that looked empty
+   come after every module's likely data (``map_order``), because an item can
+   sit alone in one. Saved in 256-item chunks, so it carries on next drive. It also looks in the places a car
    seldom uses (``OTHER_PLACES``): standard readings the truck does not list,
    29-bit addresses, and the port's second pair of network pins.
 4. ``watch``: one drive that re-reads every item found, cold to warm, so
@@ -52,7 +52,10 @@ SWEEP_PROBES = ("3E01", "1A87", "22F190")
 WAKE = "3E01"         #: tester present, reply wanted
 WAKE_EVERY_S = extras.WAKE_EVERY_S
 #: Items asked in each 22 block (hh00..hhFF) to see whether the block exists.
-BLOCK_PROBES = (0x00, 0x01, 0x02, 0x80)
+#: The first four are enough for the Jeep. On the Trax's 241 they missed four blocks with 101 of its 615
+#: answers (40, 81, 82 and 84, 12/30); the other four find them. The session tests ask the first four only.
+BLOCK_PROBES = (0x00, 0x01, 0x02, 0x80, 0x05, 0x08, 0x20, 0x38)
+SESSION_PROBES = BLOCK_PROBES[:4]
 #: How long the adapter waits in silence before it gives up; every frame that arrives starts it again, so
 #: a long answer is never cut by it. The Jeep's slowest whole answer on the 12/28 and 12/29 drives took
 #: 143 ms, so about 200 ms; about a second once a module has said "busy, answer coming".
@@ -113,6 +116,7 @@ OTHER_PLACES = {"standard": "Standard readings and vehicle information, listed b
                 "together": "Several engine items in one request",
                 "long": "29-bit addresses",
                 "second": "Second network (port pins 3 and 11), listening only"}
+TOO_FEW = "fewer than three two-byte items are known yet"
 LONG_PROBES = ("1A87", "22F190")
 SECOND_SPEEDS, SECOND_LISTEN_S = (125_000, 83_333, 500_000), 4.0
 FLOOD = 1000          #: this many bytes and still no end of an answer: other modules' traffic
@@ -200,6 +204,9 @@ def _listen_again(state: dict) -> dict:
     bus = state["bus"]
     if bus.get("frames") and "heard_s" not in bus and state["stage"] == "map" and state["sweep_mode"] == "all":
         state.update(stage="listen", sweep_next=SWEEP_FIRST)
+    # Until 12/30 "together" ran before any engine item was known, so it couldn't be tried.
+    if TOO_FEW in ((state.get("places") or {}).get("together") or {}).get("result", ""):
+        del state["places"]["together"]
     return state
 
 
@@ -267,8 +274,10 @@ def progress_text(state: dict) -> str:
         asked, total = asked + a, total + t
     found = sum(len(m["items"]) for m in state["modules"].values())
     pct = f" ({100 * asked / total:.0f}%)" if total else ""
+    ready = sum(not likely_left(m) for m in state["modules"].values())
+    likely = f", likely data read from {ready} of {len(state['modules'])}" if state["modules"] else ""
     return (f"mapping: addresses {swept}/{total_ids} checked, {len(state['modules'])} modules, "
-            f"items asked {asked:,}/{total:,}{pct}, {found:,} answered")
+            f"items asked {asked:,}/{total:,}{pct}, {found:,} answered{likely}")
 
 
 def sweep_counts(state: dict) -> tuple[int, int]:
@@ -300,9 +309,30 @@ def _takes_22(b: dict) -> bool:
     return bool(b["live"] or b.get("answers"))
 
 
+def likely_left(mod: dict) -> bool:
+    """Whether a module still has its likely data to give: its codes, service 21, and the blocks of
+    service 22 in which a test item answered. The blocks that looked empty come after everyone's."""
+    if not all(mod["done"].get(step, False) for step in ("ident", "1A", "21")):
+        return True
+    b = mod.get("b22") or _new_b22()
+    likely = len(b["live"]) if b.get("found") is None else b["found"]
+    return not mod["done"]["22"] and (b["probe"] < 256 or mod["next"]["22"] < 256 * likely)
+
+
+def map_order(state: dict) -> list[str]:
+    """The modules with something left, in the order to ask them: likely data first, and the engine and
+    transmission before the others."""
+    first = (ENGINE, vehicles.current().transmission)
+    left = [k for k, m in state["modules"].items() if not all(m["done"].values())]
+    return sorted(left, key=lambda k: (not likely_left(state["modules"][k]), request_id(k) not in first, k))
+
+
 def places_left(state: dict) -> list[str]:
+    """The other places not looked at yet. "together" needs some engine items, so it waits for them."""
     done = state.get("places") or {}
-    return [p for p in OTHER_PLACES if p not in done]
+    engine = state["modules"].get(f"{ENGINE:03X}")
+    waits = engine is not None and likely_left(engine)
+    return [p for p in OTHER_PLACES if p not in done and not (p == "together" and waits)]
 
 
 def recheck_left(state: dict) -> list[int]:
@@ -607,14 +637,13 @@ class Survey:
         if places and self.stopped():
             self.other_place(places[0])
             return True
-        for key in sorted(self.state["modules"]):
+        for key in map_order(self.state)[:1]:
             mod = self.state["modules"][key]
-            if not all(mod["done"].values()):
-                try:
-                    self.map_module(request_id(key), mod)
-                except WentQuiet as exc:
-                    self._leave_step(key, mod, str(exc))
-                return True
+            try:
+                self.map_module(request_id(key), mod)
+            except WentQuiet as exc:
+                self._leave_step(key, mod, str(exc))
+            return True
         late = late_left(self.state)
         if late and self.stopped():
             try:
@@ -804,7 +833,7 @@ class Survey:
         mod = self.state["modules"].get(f"{ENGINE:03X}") or {}
         known = [k[3:] for k, v in mod.get("items", {}).items() if k.startswith("22:") and len(v) == 4]
         if len(known) < 3:
-            raise ElmError("fewer than three two-byte items are known yet")
+            raise ElmError(TOO_FEW)
         out: dict = {"tried": {}}
         best = 1
         with Talker(self.elm, ENGINE, ENGINE + 8) as t:
@@ -906,7 +935,7 @@ class Survey:
         try:
             asks = [f"21{i:02X}" for i in range(LAST_21 + 1)] + [f"1A{i:02X}" for i in range(256)]
             asks += [r for k in mod["refused"] if (r := k.replace(":", "")) not in asks]
-            asks += [f"22{hh:02X}{lo:02X}" for hh in range(LAST_22 // 256 + 1) for lo in BLOCK_PROBES]
+            asks += [f"22{hh:02X}{lo:02X}" for hh in range(LAST_22 // 256 + 1) for lo in SESSION_PROBES]
             asks += [*CODE_REQUESTS, *MEMORY_REQUESTS]
             if one.get("all_22"):
                 asks += [f"22{i:04X}" for i in range(LAST_22 + 1)]
