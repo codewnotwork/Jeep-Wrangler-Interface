@@ -237,6 +237,16 @@ def parse_with_headers(raw: str, id_bits: int = 11) -> dict[str, list[list[int]]
     return out
 
 
+def _answers(message: list[int], request: str) -> bool:
+    """Whether a message is an answer to ``request``: the item it asked for, or a refusal. Only these
+    services name the item in their answer (a group of standard readings can come in another order)."""
+    asked = bytes.fromhex(request[: len(request) // 2 * 2])
+    if message[:1] == [0x7F]:
+        return message[1:2] == [asked[0]]
+    same = {0x09: 2, 0x1A: 2, 0x21: 2, 0x22: 3}.get(asked[0], 1)
+    return message[:same] == [asked[0] + 0x40, *asked[1:same]]
+
+
 COUNT_MISSES = 5   #: see ``Elm327.count_frames``
 
 
@@ -372,7 +382,11 @@ class Elm327:
             del self._frames[key]
             self.count_frames = self.count_misses < COUNT_MISSES
         got = self._query(request)
-        if not got.cut and not got.mixed and len(got.messages) == 1:
+        if got.messages and not any(_answers(m, request) for m in got.messages):
+            # The last frame of the answer that was stopped a moment ago came late. Taken for this answer
+            # it gave the wrong count, and the Jeep logged a whole recording at a third of its speed (12/30).
+            got = self._query(request)
+        if not got.cut and not got.mixed and len(got.messages) == 1 and _answers(got.messages[0], request):
             length = len(got.messages[0])
             frames = 1 if length <= 7 else 1 + -(-(length - 6) // 7)
             if frames <= 15:  # the count is one hex digit
