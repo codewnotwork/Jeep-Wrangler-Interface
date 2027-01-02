@@ -478,6 +478,8 @@ def requests(data_dir: Path | None = None) -> dict:
 
 def request_survey(data_dir: Path | None, arm: bool) -> dict:
     """Ask the Pi to run (or not run) the one-time survey session at its next engine start."""
+    if arm and not vehicles.current().survey:
+        raise RuntimeError(f"The survey is blocked on the {vehicles.current().name}.")
     path = Path(data_dir or default_data_dir()) / REQUESTS_FILE
     req = {**_read_json(path, {}), "survey": "arm" if arm else "disarm", "survey_asked_at": time.time()}
     _write_json(path, req)

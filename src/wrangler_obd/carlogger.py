@@ -1295,6 +1295,9 @@ class CarLogger:
 
     def _survey_session(self) -> bool:
         """A one-time session is armed (the survey is otherwise off) and mapping is left."""
+        if not vehicles.current().survey:
+            self._survey_armed().unlink(missing_ok=True)
+            return False
         if self.cfg.get("survey") or not self._survey_armed().exists():
             return False
         state = survey_mod.load_state(self._survey_state())
@@ -1308,8 +1311,9 @@ class CarLogger:
         return state["stage"] in ("obd", "listen", "map") and survey_mod.work_left(state)
 
     def arm_survey(self) -> bool:
-        """Run the survey once at the next engine start. False when the mapping is already done."""
-        if not self._survey_mapping_left():
+        """Run the survey once at the next engine start. False when the mapping is already done, and on a
+        car where it must not run (``Vehicle.survey``)."""
+        if not vehicles.current().survey or not self._survey_mapping_left():
             return False
         armed = self._survey_armed()
         armed.parent.mkdir(parents=True, exist_ok=True)
@@ -1323,7 +1327,7 @@ class CarLogger:
             if self.arm_survey():
                 log.info("survey session armed from the app: it runs at the next engine start")
             else:
-                log.info("the app asked for a survey session, but the mapping is already done")
+                log.info("the app asked for a survey session, but the mapping is done or this car must not be surveyed")
         elif want == "disarm" and self._survey_armed().exists():
             self._survey_armed().unlink(missing_ok=True)
             log.info("survey session disarmed from the app")
@@ -1336,7 +1340,7 @@ class CarLogger:
     def _survey_wanted(self) -> bool:
         if self._survey_session():
             return True
-        if not self.cfg.get("survey"):
+        if not self.cfg.get("survey") or not vehicles.current().survey:
             return False
         return survey_mod.work_left(survey_mod.load_state(self._survey_state()))
 

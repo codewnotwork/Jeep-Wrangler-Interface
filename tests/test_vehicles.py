@@ -66,7 +66,8 @@ def test_trax_app_keeps_its_own_folder_and_title(tmp_path):
     assert default_data_dir().name == "trax-data"
     app = App(tmp_path / "trax-data")
     state = app.state()
-    assert state["app"] == {"title": "Trax Diagnostics", "vehicle": "trax", "name": "Trax", "pi_host": "trax-pi"}
+    assert state["app"] == {"title": "Trax Diagnostics", "vehicle": "trax", "name": "Trax", "pi_host": "trax-pi",
+                            "survey": False}
     assert app.settings()["tire_in"] == app.settings()["pcm_tire_in"]  # no speed correction by default
     assert app.speed_factor() == pytest.approx(1.0)
     assert app.make_zip().name.startswith("trax-data ")
@@ -74,5 +75,6 @@ def test_trax_app_keeps_its_own_folder_and_title(tmp_path):
 
 def test_jeep_app_state_is_unchanged(tmp_path):
     app = App(tmp_path / "jeep-data")
-    assert app.state()["app"] == {"title": "Wrangler Diagnostics", "vehicle": "jeep", "name": "Jeep", "pi_host": "wrangler-pi"}
+    assert app.state()["app"] == {"title": "Wrangler Diagnostics", "vehicle": "jeep", "name": "Jeep", "pi_host": "wrangler-pi",
+                                  "survey": True}
     assert app.settings()["tire_in"] == 32.1

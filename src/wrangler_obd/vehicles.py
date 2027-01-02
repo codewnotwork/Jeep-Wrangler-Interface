@@ -34,6 +34,10 @@ class Vehicle:
     #: The adapter's number for the car's CAN setting (``elm327.PROTOCOLS``), used without a search.
     #: 6 is 11-bit addresses at 500 kbaud: what the Jeep has, and GM's cars of the Trax's years.
     can_protocol: str = "6"
+    #: Whether the full survey may run. It sends test messages to every address, which is only safe where
+    #: the port is shut off from the network the car's computers talk on. On the Trax it is not: on 12/30 its
+    #: check engine light came on, and its code memory was erased, while the survey went through them.
+    survey: bool = False
 
 
 VEHICLES: dict[str, Vehicle] = {
@@ -42,7 +46,7 @@ VEHICLES: dict[str, Vehicle] = {
         # Tires: Milestar Patagonia A/T Pro 255/70R18, 32.1 in (647 revolutions per mile), the factory size.
         key="jeep", name="Jeep", description="2010 Jeep Wrangler JK Sahara 2-door, 3.8L V6",
         app_title="Wrangler Diagnostics", data_folder="jeep-data", drive_label="jeep drive", pi_host="wrangler-pi",
-        engine=0x7E0, transmission=0x7E1, tire_in=32.1, verified=True,
+        engine=0x7E0, transmission=0x7E1, tire_in=32.1, verified=True, survey=True,
     ),
     # Not yet checked on the car: engine, transmission and addresses are the usual ones for
     # this model (see TRAX in extras.py). Confirm with the VIN and a first connection.

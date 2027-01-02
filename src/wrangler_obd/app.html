@@ -155,10 +155,10 @@
       </div></details>
     <details><summary><span><b>Data survey</b><small>Asks the <span class="car">Jeep</span> once for every reading it has, to find new ones to record.</small></span><em id="sv-short"></em></summary>
       <div class="body">
-        <p>Turn this on while the Pi is on at home and wait for "Ready". Then start the <span class="car">Jeep</span> in the driveway and let it idle in Park.
+        <div id="sv-how"><p>Turn this on while the Pi is on at home and wait for "Ready". Then start the <span class="car">Jeep</span> in the driveway and let it idle in Park.
           It may take more than one idle, and it carries on where it stopped. It stops by itself when it is done or the <span class="car">Jeep</span> moves.
           That idle is not saved as a normal drive.</p>
-        <p class="muted">Near the end it opens each computer's extended diagnostic session for a few seconds at a time, as a scan tool does. It never writes, resets or clears anything.</p>
+        <p class="muted">Near the end it opens each computer's extended diagnostic session for a few seconds at a time, as a scan tool does. It never writes, resets or clears anything.</p></div>
         <div class="row"><button id="sv-arm">Run at the next idle</button><button id="sv-cancel" hidden>Cancel</button><span id="sv-state" class="muted" role="status"></span></div>
       </div></details>
     <details id="install"><summary><span><b>Install the logger on a Pi</b><small>Only for a new Pi, a new memory card, or when this page asks for it.</small></span><em id="install-short"></em></summary>
@@ -619,12 +619,15 @@ async function pollPi() {
 }
 function renderSurvey(s, req) {
   const armed = !!s.survey_session_armed, done = !!s.survey_mapping_done, want = req.survey;
+  const blocked = !!(state && state.app) && state.app.survey === false;
   let text = "", showArm = !armed && !done && want !== "arm", showCancel = armed || want === "arm";
   if (done && !armed) text = "The mapping is done: there is nothing left to survey.";
   else if (want === "arm") text = "Waiting for the Pi to check in (about every 30 seconds while it's on at home)…";
   else if (want === "disarm") text = "Cancelling: waiting for the Pi to check in…";
   else if (armed) text = `Ready. Start the ${carName()} where it can idle, and leave it parked.`;
   if (want === "disarm") { showArm = false; showCancel = false; }
+  $("sv-how").hidden = blocked;
+  if (blocked) { showArm = false; $("sv-short").textContent = "Blocked"; text = `Blocked on the ${carName()}: its test messages reach the network the car's computers use, and warning lights came on after it ran.`; }
   $("sv-arm").hidden = !showArm; $("sv-cancel").hidden = !showCancel;
   $("sv-state").textContent = text;
   $("sv-state").className = armed && !want ? "ok" : "muted";

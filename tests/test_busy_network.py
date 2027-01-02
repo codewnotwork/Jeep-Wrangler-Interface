@@ -1,4 +1,5 @@
-"""The survey on a car whose network is always busy at the port, like the Trax on 12/30.
+"""The survey on a car whose network is always busy at the port, like the Trax on 12/30: it must stop
+before it sends a single test message, because the car's warning lights came on during that survey.
 
 The adapter's memory fills in a fraction of a second while it listens ("BUFFER FULL"), and a question
 asked with every id let through never ends. A carriage return on its own repeats the last command, and
@@ -39,7 +40,7 @@ class BusyCar(SimulatedTransport):
             self.everything = True
         elif cmd.startswith("ATCRA"):
             self.everything, self.only = False, int(cmd[5:], 16) if cmd[5:] else None
-        elif cmd == "ATMA" or (not cmd.startswith("AT") and (self.everything or self.only in self.traffic)):
+        elif cmd == "ATMA" or (not cmd.startswith("AT") and (self.everything and self.traffic or self.only in self.traffic)):
             self.pouring = True
             return
         super().write(data if data.strip() else cmd.encode())
@@ -75,24 +76,43 @@ def run(car, tmp_path, state=None, last=0x24F, monkeypatch=None):
     return json.loads(path.read_text()), reason, elm
 
 
-def test_a_busy_network_is_seen_as_busy_and_the_sweep_gets_through(tmp_path, monkeypatch):
+def asked_unknown(car):
+    """Addresses a test message was sent to, other than the usual broadcast."""
+    return [c for c in car.sent if c.startswith("ATSH") and c not in ("ATSH7DF", "ATSH7E0")]
+
+
+def test_nothing_is_sent_to_unknown_addresses_on_a_busy_network(tmp_path, monkeypatch):
     car = BusyCar()
     state, reason, elm = run(car, tmp_path, monkeypatch=monkeypatch)
-    assert reason == "stopped" and car.floods == 0
-    assert state["sweep_mode"] == "plus8" and state["bus"]["overflows"] > 1
-    assert state["bus"]["heard_s"] >= 0.1 and state["bus"]["frames_per_s"] > 1000
-    assert state["modules"]["241"]["resp"] == "641"  # GM's body computers answer 400 higher
+    assert reason == survey.LIVE and not asked_unknown(car) and car.floods == 0
+    assert state["modules"] == {} and not survey.work_left(state)
     assert elm.query("010C")  # and the adapter is back on its usual settings
 
 
-def test_a_survey_that_took_it_for_quiet_listens_again(tmp_path, monkeypatch):
-    """What is on the Trax's Pi since 12/30: 189 frames "in 30 s", and the first 8 addresses given up."""
-    old = {**survey.new_state(), "stage": "map", "sweep_mode": "all", "sweep_next": 0x240,
-           "bus": {"listened_s": 30.0, "frames": 189, "frames_per_s": 6.3, "ids": {"0AA": {}}}}
-    state, reason, _ = run(BusyCar(), tmp_path, old, monkeypatch=monkeypatch)
-    assert reason == "stopped" and state["sweep_mode"] == "plus8" and "241" in state["modules"]
-    assert state["drives"] == 1 and "listened" in " ".join(json.loads(
-        (tmp_path / "d" / "survey-drive.json").read_text())["did"])
+def test_a_few_frames_are_enough_to_stop_it(tmp_path, monkeypatch):
+    car = BusyCar()
+    car.read_for = lambda seconds: FRAME.encode()
+    monkeypatch.setattr(car, "read_until_prompt", lambda timeout: SimulatedTransport.read_until_prompt(car, timeout))
+    state, reason, _ = run(car, tmp_path, monkeypatch=monkeypatch)
+    assert state["bus"]["frames"] == 1 and reason == survey.LIVE and not asked_unknown(car)
+
+
+def test_lines_the_adapter_marks_as_errors_count_as_traffic():
+    """On the Trax 23 addresses were only ever heard on such lines, and were then sent test messages."""
+    car = BusyCar()
+    elm = Elm327(car)
+    elm.connect()
+    car.read_for = lambda seconds: b"1E544FFDB10<DATA ERROR\rBUFFER FULL\r\r>"
+    assert set(elm.monitor(0.001)) == {"1E544FFDB10"}
+
+
+@pytest.mark.parametrize("stage", ["map", "watch"])
+def test_a_survey_already_under_way_on_such_a_car_goes_no_further(tmp_path, monkeypatch, stage):
+    old = {**survey.new_state(), "stage": stage, "sweep_mode": "plus8", "sweep_next": 0x240,
+           "bus": {"listened_s": 30.0, "heard_s": 30.0, "overflows": 100, "frames": 9000, "ids": {"0AA": {}}}}
+    car = BusyCar()
+    _, reason, _ = run(car, tmp_path, old, monkeypatch=monkeypatch)
+    assert not asked_unknown(car) and (reason == survey.LIVE or stage == "watch")
 
 
 def test_a_quiet_survey_under_way_is_left_alone():
@@ -102,23 +122,17 @@ def test_a_quiet_survey_under_way_is_left_alone():
     assert survey._listen_again(json.loads(json.dumps(state))) == state
 
 
-def test_a_network_that_gets_busy_later_changes_the_way_of_asking(tmp_path, monkeypatch):
+def test_traffic_that_starts_later_stops_it_at_once(tmp_path, monkeypatch):
     car = BusyCar()
     car.quiet_while_listening = True
     state, reason, elm = run(car, tmp_path, monkeypatch=monkeypatch)
-    assert reason == "stopped" and car.floods == 1
-    assert state["sweep_mode"] == "plus8" and "241" in state["modules"]
+    assert reason == survey.LIVE and car.floods == 1 and asked_unknown(car) == ["ATSH238"]
     assert elm.query("010C")
 
 
-def test_traffic_on_a_reply_address_costs_only_that_address(tmp_path, monkeypatch):
-    car = BusyCar(hidden=(0x248,))  # not heard while listening; 240 + 8
-    state, reason, _ = run(car, tmp_path, monkeypatch=monkeypatch)
-    assert reason == "stopped" and car.floods == 1 and "241" in state["modules"]
-
-
 def test_a_dead_adapter_still_ends_the_survey(tmp_path, monkeypatch):
-    car = BusyCar()
+    car = BusyCar(traffic=())
+    car.quiet_while_listening = True
     real = car.read_until_prompt
 
     def dies(timeout):

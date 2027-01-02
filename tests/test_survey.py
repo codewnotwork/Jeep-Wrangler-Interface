@@ -38,6 +38,7 @@ def test_survey_maps_modules_then_watches(tmp_path, monkeypatch):
     monkeypatch.setattr(survey, "LAST_22", 0x12FF)
     vehicle = ParkedVehicle()
     elm = connected(vehicle)
+    elm.transport.bus_frames = []  # the Jeep's port carries none of its own traffic
     state_path = tmp_path / "state.json"
     state_path.write_text(json.dumps({**survey.new_state(), "sweep_next": 0x738}))
 
@@ -51,7 +52,7 @@ def test_survey_maps_modules_then_watches(tmp_path, monkeypatch):
     assert reason == "stopped"
     state = json.loads(state_path.read_text())
     assert state["stage"] == "watch"
-    assert state["obd"]["mode01"] and state["bus"]["frames"] == 3 and "1A0" in state["bus"]["ids"]
+    assert state["obd"]["mode01"] and state["bus"]["frames"] == 0
     mods = state["modules"]
     assert set(mods) >= {"740", "7E0"}
     assert mods["740"]["resp"] == "748" and mods["740"]["items"]["22:1234"]
@@ -59,7 +60,7 @@ def test_survey_maps_modules_then_watches(tmp_path, monkeypatch):
     assert "21:2D" in mods["7E0"]["items"] and "22:022A" in mods["7E0"]["items"]
     assert mods["7E0"]["ident"]  # 1A answers
     names = {p.name for p in folder.iterdir()}
-    assert {"survey-catalog.json", "survey-drive.json", "survey-context.csv", "report.md", "bus-listen.txt"} <= names
+    assert {"survey-catalog.json", "survey-drive.json", "survey-context.csv", "report.md"} <= names
     assert "Modules found" in (folder / "report.md").read_text(encoding="utf-8")
 
     # The next drive re-reads everything; three passes finish the survey.

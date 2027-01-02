@@ -115,6 +115,7 @@ def test_key_off_probe_reads_only_rpm_and_speed(tmp_path):
 def test_survey_report_and_meta_agree_on_a_key_off(tmp_path, monkeypatch):
     monkeypatch.setattr(survey, "SWEEP_LAST", 0x7FF)
     lg, vehicle, transport, elm = make_logger(tmp_path, survey=True, survey_listen_s=1)
+    transport.bus_frames = []  # the Jeep's port carries none of its own traffic
     threading.Timer(2, lambda: setattr(transport, "quiet", True)).start()
     folder = lg.survey(elm)
     meta = json.loads((folder / "meta.json").read_text())
@@ -127,6 +128,7 @@ def test_survey_report_and_meta_agree_on_a_key_off(tmp_path, monkeypatch):
 def test_survey_rewrites_its_report_when_the_power_goes_after(tmp_path, monkeypatch):
     monkeypatch.setattr(survey, "SWEEP_LAST", 0x7FF)
     lg, vehicle, transport, elm = make_logger(tmp_path, survey=True, survey_listen_s=1)
+    transport.bus_frames = []  # the Jeep's port carries none of its own traffic
     real = lg.end_reason
 
     def then_power_goes(*a, **k):
