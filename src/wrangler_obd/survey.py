@@ -140,6 +140,7 @@ def new_state() -> dict:
             "recheck": {}, "places": {}}
 
 
+LIVE = "stopped: this car's own network is at the port, so the survey must not send test messages there"
 NO_22 = "service 22 not supported"
 
 
@@ -341,7 +342,16 @@ def recheck_left(state: dict) -> list[int]:
     return [a for a in sorted(recheck_list()) if f"{a:03X}" not in done]
 
 
+def live_traffic(state: dict) -> bool:
+    """The car's own network is at the port, so the modules see everything sent there. A test message to an
+    unknown address can then be taken for a real one: on 12/30 the Trax's warning lights came on during it."""
+    bus = state["bus"]
+    return bool(bus.get("frames") or bus.get("overflows"))
+
+
 def work_left(state: dict) -> bool:
+    if live_traffic(state):
+        return False
     if state["stage"] in ("obd", "listen", "watch"):
         return True
     if state["stage"] == "done":
@@ -537,6 +547,10 @@ class Survey:
                     self.stage_obd()
                 elif stage == "listen":
                     self.stage_listen()
+                elif live_traffic(self.state):  # whatever the stage: nothing more is asked on this car
+                    reason = LIVE
+                    self.note(LIVE)
+                    break
                 elif stage == "map":
                     if not self.map_step():
                         self.state["stage"] = "watch"
@@ -609,10 +623,7 @@ class Survey:
         bus["heard_s"], bus["overflows"] = round(self.elm.heard_s, 2), self.elm.overflows
         bus["frames_per_s"] = round(bus["frames"] / max(self.elm.heard_s, 0.01), 1)
         self.state["bus"] = bus
-        # A quiet bus at the port: listen to every reply during the sweep. A busy one:
-        # only to the usual reply addresses (``_reply_filters``), or the traffic would drown it.
-        quiet = bus["frames_per_s"] < 20 and not bus["overflows"]
-        self.state["sweep_mode"] = "all" if quiet else "plus8"
+        self.state["sweep_mode"] = "all"  # every reply is listened to
         self.state["stage"] = "map"
         self.note(f"listened {self.listen_s:.0f}s: {bus['frames']} frames on {len(bus['ids'])} ids")
 
@@ -672,13 +683,9 @@ class Survey:
                 if req == BROADCAST or req in busy or 0x7E8 <= req <= 0x7EF:
                     continue
                 e.command(f"ATSH{req:03X}")
-                asks = [(f, probe) for f in self._reply_filters(req, busy) for probe in SWEEP_PROBES]
-                chosen = None
-                for only, probe in asks:
-                    if only != chosen:
-                        for cmd in only:
-                            e.command(cmd)
-                        chosen = only
+                e.command("ATCF000")
+                e.command("ATCM000")
+                for probe in SWEEP_PROBES:
                     try:
                         raw = e.command(probe)
                     except ElmError as exc:
@@ -701,21 +708,7 @@ class Survey:
         finally:
             self._hear_normally()
         if flooded:
-            left = ids[ids.index(req):]
-            if self.state["sweep_mode"] == "all":
-                self.state["sweep_mode"] = "plus8"
-                self.note("the bus is busier than it seemed: from here on only the usual reply addresses are heard")
-            else:
-                left = left[1:]  # its reply address carries traffic the listening had not heard
-            self.sweep(left)
-
-    def _reply_filters(self, req: int, busy: set[int]) -> list[tuple[str, ...]]:
-        """What to let through while ``req`` is asked. On a busy bus: request + 8, and for 200-2FF also
-        request + 400 (GM's body computers, 241 answers on 641). Never an id that carries traffic."""
-        if self.state["sweep_mode"] == "all":
-            return [("ATCF000", "ATCM000")]
-        replies = [req + 8] + ([req + 0x400] if 0x200 <= req <= 0x2FF else [])
-        return [(f"ATCRA{r:03X}",) for r in replies if r <= 0x7FF and r not in busy]
+            self.state["bus"]["overflows"] = self.state["bus"].get("overflows", 0) + 1  # ``live_traffic``
 
     def _hear_normally(self) -> None:
         """Back to the usual settings. A command sent while traffic still pours in only stops it

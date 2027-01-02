@@ -570,7 +570,8 @@ class App:
     def state(self) -> dict:
         v = vehicles.current()
         return {
-            "app": {"title": v.app_title, "vehicle": v.key, "name": v.name, "pi_host": v.pi_host},
+            "app": {"title": v.app_title, "vehicle": v.key, "name": v.name, "pi_host": v.pi_host,
+                    "survey": v.survey},
             "connected": self.elm is not None, "port": self.port, "vehicle": self.vehicle,
             "job": self.job.as_dict() if self.job else None,
             "progress": self.progress, "data_dir": str(self.data_dir),

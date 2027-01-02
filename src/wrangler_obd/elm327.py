@@ -874,6 +874,7 @@ class Elm327:
         lines = []
         for line in raw.decode("ascii", errors="replace").replace("\r", "\n").split("\n"):
             line = line.replace(" ", "").replace(">", "").strip().upper()
+            line = line.removesuffix("<DATAERROR")  # traffic too: it only isn't laid out like a diagnostic answer
             if len(line) >= 3 and _HEX_LINE.match(line):
                 lines.append(line)
         return lines

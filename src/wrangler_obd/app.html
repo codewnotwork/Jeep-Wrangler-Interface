@@ -619,12 +619,14 @@ async function pollPi() {
 }
 function renderSurvey(s, req) {
   const armed = !!s.survey_session_armed, done = !!s.survey_mapping_done, want = req.survey;
+  const blocked = !!(state && state.app) && state.app.survey === false;
   let text = "", showArm = !armed && !done && want !== "arm", showCancel = armed || want === "arm";
   if (done && !armed) text = "The mapping is done: there is nothing left to survey.";
   else if (want === "arm") text = "Waiting for the Pi to check in (about every 30 seconds while it's on at home)…";
   else if (want === "disarm") text = "Cancelling: waiting for the Pi to check in…";
   else if (armed) text = `Ready. Start the ${carName()} where it can idle, and leave it parked.`;
   if (want === "disarm") { showArm = false; showCancel = false; }
+  if (blocked) { showArm = false; $("sv-short").textContent = "Blocked"; text = `Blocked on the ${carName()}: its test messages reach the network the car's computers use, and warning lights came on after it ran.`; }
   $("sv-arm").hidden = !showArm; $("sv-cancel").hidden = !showCancel;
   $("sv-state").textContent = text;
   $("sv-state").className = armed && !want ? "ok" : "muted";
